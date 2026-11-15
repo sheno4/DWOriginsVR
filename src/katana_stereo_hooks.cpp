@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <span>
 
 namespace dwvr {
@@ -42,12 +43,21 @@ struct CameraRequest {
     const std::byte* source = nullptr;
     std::array<std::byte, 16 * sizeof(float)> viewMatrix{};
     std::array<float, 16> projection{};
+    KatanaCameraBasis basis{};
+};
+
+struct MatchedLeftEye {
+    KatanaCameraBasis basis;
+    std::uint64_t present;
+    std::uint64_t trackingOrigin;
 };
 
 SRWLOCK requestLock = SRWLOCK_INIT;
 CameraRequest request{};
+std::optional<MatchedLeftEye> matchedLeftEye;
 bool installed = false;
 bool loggedPrepared = false;
+bool loggedSharedBasis = false;
 bool loggedIndexedConsumption = false;
 bool loggedDirectConsumption = false;
 bool loggedCameraRejected = false;
@@ -112,8 +122,13 @@ void PrepareCamera(SafetyHookContext& context) noexcept {
         float farPlane = 0.0f;
         std::memcpy(&farPlane, camera + cameraFarOffset, sizeof(farPlane));
         if (farPlane == 250000.0f) {
+            const bool isLeft = request.frame.eye == 0;
+            if (isLeft) {
+                std::memcpy(request.basis.data(), camera, request.basis.size());
+            }
             if (ApplyKatanaEye({camera, cameraExtent}, request.anchor,
-                               request.frame.views[request.frame.eye], unitsPerMetre)) {
+                               request.frame.views[request.frame.eye], unitsPerMetre,
+                               isLeft ? nullptr : &request.basis)) {
                 request.collection = collection;
                 request.assemblyThread = GetCurrentThreadId();
                 std::memcpy(request.viewMatrix.data(), camera + viewMatrixOffset, request.viewMatrix.size());
@@ -122,6 +137,10 @@ void PrepareCamera(SafetyHookContext& context) noexcept {
                 if (!loggedPrepared) {
                     loggedPrepared = true;
                     Log("Prepared an OpenXR eye in Katana's unpublished slot 0 camera.");
+                }
+                if (!isLeft && !loggedSharedBasis) {
+                    loggedSharedBasis = true;
+                    Log("Prepared a right eye from the preceding verified left eye's native camera.");
                 }
             } else if (!loggedCameraRejected) {
                 loggedCameraRejected = true;
@@ -171,6 +190,16 @@ void ArmKatanaStereo(const EyeFrame& frame, const XrPosef& anchor, std::uint64_t
     }
     AcquireSRWLockExclusive(&requestLock);
     request = {};
+    if (frame.eye != 0) {
+        if (!matchedLeftEye || matchedLeftEye->present + 1 != present ||
+            matchedLeftEye->trackingOrigin != frame.trackingOrigin) {
+            matchedLeftEye.reset();
+            ReleaseSRWLockExclusive(&requestLock);
+            return;
+        }
+        request.basis = matchedLeftEye->basis;
+    }
+    matchedLeftEye.reset();
     request.phase = Phase::Armed;
     request.frame = frame;
     request.anchor = anchor;
@@ -183,6 +212,9 @@ bool FinishKatanaStereo(std::uint64_t present) noexcept {
     AcquireSRWLockExclusive(&requestLock);
     const bool matched = request.phase == Phase::ReadByRenderer && request.present == present &&
                          GetTickCount64() <= request.deadline;
+    if (matched && request.frame.eye == 0) {
+        matchedLeftEye = MatchedLeftEye{request.basis, present, request.frame.trackingOrigin};
+    }
     if (!matched && request.phase >= Phase::Prepared && !loggedUnmatchedEye) {
         loggedUnmatchedEye = true;
         Log(request.phase == Phase::Prepared
@@ -197,6 +229,7 @@ bool FinishKatanaStereo(std::uint64_t present) noexcept {
 void ClearKatanaStereo() noexcept {
     AcquireSRWLockExclusive(&requestLock);
     request = {};
+    matchedLeftEye.reset();
     ReleaseSRWLockExclusive(&requestLock);
 }
 

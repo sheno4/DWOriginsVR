@@ -37,6 +37,7 @@ static_assert(cameraFieldsOffset + offsetof(CameraFields, viewProjection) == 0x1
 static_assert(cameraFieldsOffset + offsetof(CameraFields, nearPlane) == 0x140);
 static_assert(cameraFieldsOffset + offsetof(CameraFields, verticalFov) == 0x148);
 static_assert(cameraFieldsOffset + offsetof(CameraFields, aspect) == 0x14C);
+static_assert(cameraFieldsOffset + sizeof(CameraFields) == KatanaCameraBasis{}.size());
 
 bool IsFinite(const XMFLOAT4& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) &&
@@ -162,10 +163,17 @@ void StoreXyz(XMFLOAT4& target, FXMVECTOR value) noexcept {
     XMStoreFloat4(&target, XMVectorSetW(value, target.w));
 }
 
+bool IsUsableView(const CameraFields& fields) noexcept {
+    return IsFinite(fields.eye) && IsFinite(fields.at) && IsFinite(fields.up) &&
+           IsFinite(fields.viewProjection) && MatchesBaseView(fields.baseView, fields.view) &&
+           IsRigid(fields.view, XMLoadFloat4x4(&fields.view));
+}
+
 }  // namespace
 
 bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
-                    const XrView& eye, float unitsPerMeter) noexcept {
+                    const XrView& eye, float unitsPerMeter,
+                    const KatanaCameraBasis* sharedBasis) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
         return false;
@@ -174,12 +182,25 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
     auto* bytes = camera.data() + cameraFieldsOffset;
     CameraFields fields{};
     std::memcpy(&fields, bytes, sizeof(fields));
-    const XMMATRIX nativeView = XMLoadFloat4x4(&fields.view);
-    if (!IsFinite(fields.eye) || !IsFinite(fields.at) || !IsFinite(fields.up) ||
-        !IsFinite(fields.viewProjection) || !MatchesBaseView(fields.baseView, fields.view) ||
-        !IsRigid(fields.view, nativeView) || !IsReverseDepthPerspective(fields)) {
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
         return false;
     }
+    if (sharedBasis != nullptr) {
+        CameraFields basis{};
+        std::memcpy(&basis, sharedBasis->data() + cameraFieldsOffset, sizeof(basis));
+        if (fields.nearPlane != basis.nearPlane || fields.farPlane != basis.farPlane ||
+            !IsUsableView(basis)) {
+            return false;
+        }
+        // The stereo pair shares the originals of Eye, At, Up and View.
+        // Projection retains the receiving frame's native depth terms.
+        fields.eye = basis.eye;
+        fields.at = basis.at;
+        fields.up = basis.up;
+        fields.baseView = basis.baseView;
+        fields.view = basis.view;
+    }
+    const XMMATRIX nativeView = XMLoadFloat4x4(&fields.view);
     const auto eyeToTarget = XMVectorSubtract(XMLoadFloat4(&fields.at), XMLoadFloat4(&fields.eye));
     const float distance = XMVectorGetX(XMVector3Length(eyeToTarget));
     if (!std::isfinite(distance) || distance <= 0.0f) {
