@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS "Start OpenXR during game diagnostics" OFF)
+option(DWORIGINSVR_EXPERIMENTAL_STEREO "Build the experimental Katana alternating-eye path" OFF)
+set(DWORIGINSVR_KATANA_UNITS_PER_METRE "100.0" CACHE STRING "Experimental Katana world scale")
 
 include(FetchContent)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -41,8 +43,22 @@ add_library(DWOriginsVR MODULE
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")
 target_compile_definitions(DWOriginsVR PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
+if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS OR DWORIGINSVR_EXPERIMENTAL_STEREO)
     target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
+endif()
+if(DWORIGINSVR_EXPERIMENTAL_STEREO)
+    FetchContent_Declare(safetyhook
+        GIT_REPOSITORY https://github.com/cursey/safetyhook.git
+        GIT_TAG 19223663fb8a573253ffb2e82da87cc354bf5c16
+        EXCLUDE_FROM_ALL
+    )
+    FetchContent_MakeAvailable(safetyhook)
+    target_sources(DWOriginsVR PRIVATE src/katana_stereo.cpp src/katana_stereo_hooks.cpp)
+    target_compile_definitions(DWOriginsVR PRIVATE
+        DWORIGINSVR_EXPERIMENTAL_STEREO
+        DWORIGINSVR_KATANA_UNITS_PER_METRE=${DWORIGINSVR_KATANA_UNITS_PER_METRE}
+    )
+    target_link_libraries(DWOriginsVR PRIVATE safetyhook::safetyhook)
 endif()
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(DWOriginsVR PRIVATE bcrypt d3d12 dxgi minhook openxr_loader)

@@ -2,6 +2,10 @@
 
 #include "log.hpp"
 
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#include "katana_stereo_hooks.hpp"
+#endif
+
 #include <MinHook.h>
 #include <intrin.h>
 
@@ -321,6 +325,9 @@ std::uint8_t ObserveRefresh(void* collection, std::uint32_t index, std::byte* ou
     const auto result = refresh(collection, index, output);
     pendingRefresh = previous;
     if (result && output != nullptr) {
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        ObserveStereoConsumption(collection, index, copy.source, output);
+#endif
         RecordOrigin({ViewPath::IndexedRefresh, collection, copy.source, index}, output);
     }
     return result;
@@ -346,37 +353,41 @@ std::uint32_t ObserveRegistration(void* collection, std::uint32_t index,
     // The native setter leaves the 32-bit view index in EAX.
     const auto result = original(collection, index, view);
     if (fromRenderAssembly && index < unknownIndex && view != nullptr) {
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        ObserveStereoRegistration(collection, index, view);
+#endif
         RecordObservation({ViewPath::Registered, collection, view, index}, view, false);
     }
     return result;
 }
 
-void InstallRegistrationProbe(std::byte* image) noexcept {
+bool InstallRegistrationProbe(std::byte* image) noexcept {
     auto* target = image + registerViewRva;
     const auto* caller = image + registerCallerRva;
     if (std::memcmp(target, registerEntry.data(), registerEntry.size()) != 0 ||
         std::memcmp(caller, registerCall.data(), registerCall.size()) != 0) {
         Log("View registration probe skipped because its entry or call site differs from build 21711288.");
-        return;
+        return false;
     }
 
     void* trampoline{};
     registerReturnAddress = caller + registerCall.size();
     if (MH_CreateHook(target, reinterpret_cast<void*>(&ObserveRegistration), &trampoline) != MH_OK) {
         Log("Unable to create the view registration probe.");
-        return;
+        return false;
     }
     originalRegister.store(reinterpret_cast<RegisterView>(trampoline), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
         originalRegister.store(nullptr, std::memory_order_release);
         Log("Unable to enable the view registration probe.");
-        return;
+        return false;
     }
     Log("Native view registration probe installed.");
+    return true;
 }
 
-void InstallCopyProbe(std::byte* image) noexcept {
+bool InstallCopyProbe(std::byte* image) noexcept {
     auto* target = image + copyViewRva;
     const auto* caller = image + directCopyCallerRva;
     const auto* indexedCaller = image + refreshCopyCallerRva;
@@ -384,7 +395,7 @@ void InstallCopyProbe(std::byte* image) noexcept {
         std::memcmp(caller, directCopyCall.data(), directCopyCall.size()) != 0 ||
         std::memcmp(indexedCaller, refreshCopyCall.data(), refreshCopyCall.size()) != 0) {
         Log("Camera copy probe skipped because its entry or call sites differ from build 21711288.");
-        return;
+        return false;
     }
 
     void* trampoline{};
@@ -392,41 +403,43 @@ void InstallCopyProbe(std::byte* image) noexcept {
     refreshCopyReturnAddress = indexedCaller + refreshCopyCall.size();
     if (MH_CreateHook(target, reinterpret_cast<void*>(&ObserveCopy), &trampoline) != MH_OK) {
         Log("Unable to create the camera copy probe.");
-        return;
+        return false;
     }
     originalCopy.store(reinterpret_cast<CopyView>(trampoline), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
         originalCopy.store(nullptr, std::memory_order_release);
         Log("Unable to enable the camera copy probe.");
-        return;
+        return false;
     }
     Log("Camera copy probe installed.");
+    return true;
 }
 
-void InstallRefreshProbe(std::byte* image) noexcept {
+bool InstallRefreshProbe(std::byte* image) noexcept {
     auto* target = image + refreshViewRva;
     const auto* caller = image + refreshCallerRva;
     if (std::memcmp(target, refreshEntry.data(), refreshEntry.size()) != 0 ||
         std::memcmp(caller, refreshCall.data(), refreshCall.size()) != 0) {
         Log("Indexed camera probe skipped because its entry or call site differs from build 21711288.");
-        return;
+        return false;
     }
 
     void* trampoline{};
     refreshReturnAddress = caller + refreshCall.size();
     if (MH_CreateHook(target, reinterpret_cast<void*>(&ObserveRefresh), &trampoline) != MH_OK) {
         Log("Unable to create the indexed camera probe.");
-        return;
+        return false;
     }
     originalRefresh.store(reinterpret_cast<RefreshView>(trampoline), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
         originalRefresh.store(nullptr, std::memory_order_release);
         Log("Unable to enable the indexed camera probe.");
-        return;
+        return false;
     }
     Log("Indexed camera probe installed.");
+    return true;
 }
 
 }
@@ -486,10 +499,14 @@ bool InstallCameraProbe(HMODULE game) noexcept {
     sprintf_s(message, "Automatic camera trace started. PID=%lu. Time values are ms since hook installation.",
               GetCurrentProcessId());
     Log(message);
-    InstallRegistrationProbe(image);
-    InstallCopyProbe(image);
-    InstallRefreshProbe(image);
+    [[maybe_unused]] const bool registration = InstallRegistrationProbe(image);
+    [[maybe_unused]] const bool copy = InstallCopyProbe(image);
+    [[maybe_unused]] const bool refresh = InstallRefreshProbe(image);
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    return registration && copy && refresh;
+#else
     return true;
+#endif
 }
 
 }

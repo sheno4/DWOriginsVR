@@ -42,3 +42,11 @@
 - 原生的 DXGI 创建路径支持由渲染器 `+0x66E8` 的回调表接管工厂和交换链创建。已核对原始交换链调用的队列来自 `+0x4448`。创建成功后在 `0x21ECA28` 将交换链接口写入 `+0x4450`，主线程呈现代码在 `0x21FD235` 调用相应接口的 Present。桌面诊断可观察已创建交换链的帧边界。对真实队列的补充捕获只接受 `0x21FD263` 的原生帧收尾调用，并校验交换链窗口、DIRECT 队列和两者的 D3D12 设备身份。新路径待实机确认。
 
 每眼视图可按 `Veye = V × H0 × inverse(EyePose)` 合成，其中 `V` 是当帧原版视图，`H0` 是回中时的头部姿态，OpenXR 的平移需转换到经验证的游戏世界尺度。按每眼 FOV 正切重建投影的 XY 缩放和偏移，保留原投影的 Z/W 列以维持反向深度。采集预测姿态要先于几何渲染，提交需要将姿态和实际渲染的缓冲区对应起来。[OpenXR 坐标约定](https://registry.khronos.org/OpenXR/specs/1.1/html/xrspec.html#spaces-reference-spaces) · [DirectXMath 矩阵约定](https://learn.microsoft.com/en-us/windows/win32/api/directxmath/ns-directxmath-xmmatrix)
+
+## 第二次桌面运行记录
+
+2026 年 11 月 15 日，进程 35496 记下 712 组相机记录和 94 条呈现节拍，诊断采样末尾的呈现序号到达 20512，桌面缓冲区为 3840×2160。带变化的注册视图用槽位 `0`，涉及四组集合及源地址。169 组按索引获取全部匹配已注册的同一集合和源地址，188 组直接复制也来自同一组源地址。5 组同一呈现序号内的注册矩阵到索引读取完全一致，5 组直接复制的 View 一致且 Projection 因时序抖动而变化。槽位 `1`、`2` 在这次运行里各自只有一份固定 View。
+
+运行早期核实了第一条交换链的提交队列，随后同一窗口切到另一条交换链，队列核对未通过。静态分析在 `0x1897DA0` 找到 AMD 帧生成替换路径，它把 Katana 的游戏队列传给帧生成代理，AMD SDK 实现另建实际呈现队列。实验路径只接收 `0x21FD235` 的直接原生 Present 及由该交换链验证的队列。[AMD 帧生成交换链实现](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L641-L669)
+
+实验版在 `0x1CFFF06` 调用前只改槽位 0 的帧内相机副本，之后由原构造器生成视图和裁剪平面。构造后的对象需通过同一集合和视图矩阵的注册及索引读取检查，才允许与下一次直接原生呈现配对。原生缓冲区的实际每眼归属与 OpenXR 提交仍需实机验证。

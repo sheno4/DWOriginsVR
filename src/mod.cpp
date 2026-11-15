@@ -6,6 +6,10 @@
 #include "log.hpp"
 #include "xr_session.hpp"
 
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#include "katana_stereo_hooks.hpp"
+#endif
+
 #include <MinHook.h>
 #include <wrl/client.h>
 #include <atomic>
@@ -63,7 +67,8 @@ bool ObservePresentation(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) 
 
 class GameSession {
 public:
-    void Present(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) {
+    void Present(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
+                 [[maybe_unused]] std::uint64_t present) {
         std::lock_guard lock(mutex_);
         const auto now = Clock::now();
 
@@ -110,6 +115,12 @@ public:
             }
         }
 
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        // Only the eye built and consumed since the previous native Present
+        // may label this buffer. Discard a missing or late camera request.
+        const bool renderedEye = FinishKatanaStereo(present);
+        xr_.EndFrame(renderedEye ? backbuffer.Get() : nullptr);
+#endif
         const auto frame = xr_.BeginFrame();
         if (frame && !loggedTracking_) {
             loggedTracking_ = true;
@@ -119,8 +130,23 @@ public:
                       position.x, position.y, position.z);
             Log(message);
         }
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        if (frame && xr_.PrepareStereoSubmission()) {
+            if (!anchor_ || anchorOrigin_ != frame->trackingOrigin) {
+                anchor_ = frame->head;
+                anchorOrigin_ = frame->trackingOrigin;
+            }
+            ArmKatanaStereo(*frame, *anchor_, present + 1);
+        }
+#else
         xr_.EndFrame(nullptr);
+#endif
         configured_ = !xr_.NeedsReconfigure();
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        if (!configured_) {
+            anchor_.reset();
+        }
+#endif
     }
 
     void Resize(IDXGISwapChain3* swapchain) {
@@ -132,6 +158,10 @@ public:
 
 private:
     void ResetLocked() {
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        ClearKatanaStereo();
+        anchor_.reset();
+#endif
         xr_.Reset();
         swapchain_ = nullptr;
         queue_ = nullptr;
@@ -150,6 +180,10 @@ private:
     uint32_t height_ = 0;
     bool configured_ = false;
     bool loggedTracking_ = false;
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    std::optional<XrPosef> anchor_;
+    std::uint64_t anchorOrigin_ = 0;
+#endif
 };
 
 std::atomic<GameSession*> gameSession{};
@@ -170,12 +204,19 @@ void Initialize() {
         return;
     }
 
-    if (InstallCameraProbe(game)) {
+    [[maybe_unused]] const bool cameraProbe = InstallCameraProbe(game);
+    if (cameraProbe) {
         Log("Automatic desktop camera tracing enabled for Steam build 21711288.");
     }
 #ifdef DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS
     // The hooks stay loaded until process exit. Avoid calling XR or COM from DLL teardown.
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    if (cameraProbe && InstallKatanaStereo(game)) {
+        gameSession.store(new GameSession, std::memory_order_release);
+    }
+#else
     gameSession.store(new GameSession, std::memory_order_release);
+#endif
 #endif
     InstallDxgiHooks();
     InstallKatanaQueueHandoff(game);
@@ -192,9 +233,17 @@ void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexce
     if (queue == nullptr) {
         return;
     }
+    std::uint64_t present = 0;
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    if (!IsKatanaGamePresent()) {
+        return;
+    }
+    static std::atomic<std::uint64_t> nativePresents{};
+    present = nativePresents.fetch_add(1, std::memory_order_relaxed) + 1;
+#endif
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
         try {
-            session->Present(swapchain, queue);
+            session->Present(swapchain, queue, present);
         } catch (...) {
             Log("Unexpected error processing the game's present callback.");
         }

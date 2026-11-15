@@ -122,10 +122,12 @@ struct XrSession::Impl {
     bool frameBegun{};
     bool canSubmit{};
     bool submissionInitialized{};
+    bool loggedStereo{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
     std::optional<EyeFrame> pendingEye;
     std::uint32_t nextEye{};
+    std::uint64_t trackingOrigin{};
 
     std::array<CopyCommands, 3> copies;
     ComPtr<ID3D12Fence> fence;
@@ -147,6 +149,7 @@ struct XrSession::Impl {
     void SessionStateChanged(XrSessionState state);
     bool CheckSession(XrResult result, const char* operation);
     std::optional<EyeFrame> BeginFrame();
+    bool PrepareStereoSubmission();
     void EndFrame(ID3D12Resource* renderedEye);
     bool CopyEye(EyeSwapchain& eye, ID3D12Resource* source);
     CopyCommands* GetCopyCommands();
@@ -386,6 +389,7 @@ void XrSession::Impl::Close() {
     reopen = false;
     canSubmit = false;
     submissionInitialized = false;
+    loggedStereo = false;
     spaceChange.reset();
     nextEye = 0;
     retryAfter = Clock::now() + kRetryDelay;
@@ -501,6 +505,7 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     if (spaceChange && frameState.predictedDisplayTime >= *spaceChange) {
         ClearHistory();
         spaceChange.reset();
+        ++trackingOrigin;
     }
 
     XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
@@ -510,6 +515,7 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     XrViewState state{XR_TYPE_VIEW_STATE};
     EyeFrame result{};
     result.eye = nextEye;
+    result.trackingOrigin = trackingOrigin;
     result.views.fill(XrView{XR_TYPE_VIEW});
     std::uint32_t count{};
     if (!CheckSession(xrLocateViews(session, &locate, &state, static_cast<std::uint32_t>(result.views.size()),
@@ -635,6 +641,17 @@ bool XrSession::Impl::CopyEye(EyeSwapchain& eye, ID3D12Resource* source) {
     return copied;
 }
 
+bool XrSession::Impl::PrepareStereoSubmission() {
+    if (!frameBegun || !pendingEye || reopen || !canSubmit) {
+        return false;
+    }
+    if (!submissionInitialized) {
+        canSubmit = CreateSwapchains() && CreateCopyCommands();
+        submissionInitialized = true;
+    }
+    return canSubmit;
+}
+
 void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
     if (!frameBegun) {
         return;
@@ -650,11 +667,7 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.displayTime = frameState.predictedDisplayTime;
     info.environmentBlendMode = kBlendMode;
-    if (renderedEye && pendingEye && !reopen && canSubmit && !submissionInitialized) {
-        canSubmit = CreateSwapchains() && CreateCopyCommands();
-        submissionInitialized = true;
-    }
-    if (renderedEye && pendingEye && !reopen && canSubmit) {
+    if (renderedEye && PrepareStereoSubmission()) {
         const auto eyeIndex = pendingEye->eye;
         auto& eye = eyes[eyeIndex];
         if (CopyEye(eye, renderedEye)) {
@@ -685,7 +698,10 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
 
     frameBegun = false;
     pendingEye.reset();
-    CheckSession(xrEndFrame(session, &info), "xrEndFrame");
+    if (CheckSession(xrEndFrame(session, &info), "xrEndFrame") && info.layerCount != 0 && !loggedStereo) {
+        loggedStereo = true;
+        Log("OpenXR accepted a stereo projection layer with two game-rendered eye images.");
+    }
 }
 
 XrSession::XrSession() = default;
@@ -747,6 +763,10 @@ bool XrSession::NeedsReconfigure() const noexcept {
 
 std::optional<EyeFrame> XrSession::BeginFrame() {
     return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->BeginFrame() : std::nullopt;
+}
+
+bool XrSession::PrepareStereoSubmission() {
+    return impl_ && impl_->PrepareStereoSubmission();
 }
 
 void XrSession::EndFrame(ID3D12Resource* renderedEye) {

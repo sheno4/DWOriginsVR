@@ -49,6 +49,7 @@ constexpr GUID kDesktopChainKey{0x3e330037, 0x92ac, 0x4d68, {0x91, 0xfe, 0xe9, 0
 // and an index-advance flag in DL, then discards the callee's return registers.
 constexpr std::size_t kKatanaAdvanceRva = 0x21fd9e0;
 constexpr std::size_t kKatanaAdvanceCallSetupRva = 0x21fd253;
+constexpr std::size_t kKatanaPresentDispatchRva = 0x21fd21d;
 constexpr std::size_t kKatanaRendererQueueOffset = 0x4448;
 constexpr std::size_t kKatanaRendererChainOffset = 0x4450;
 constexpr std::uint8_t kKatanaAdvanceEntry[]{
@@ -79,17 +80,23 @@ constexpr std::uint8_t kKatanaChainInterface[]{
     0x5a, 0x5d, 0x58, 0x3d, 0x4a, 0xbd, 0x9e, 0x48, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb,
 };
 constexpr std::uint8_t kKatanaPresentCall[]{
+    0x4d, 0x85, 0xff, 0x74, 0x06, 0x49, 0x8b, 0x4e, 0x08, 0xeb, 0x07,
     0x48, 0x8b, 0x8b, 0x50, 0x44, 0x00, 0x00, 0x48, 0x8b, 0x01, 0x44, 0x8b, 0xc6, 0xff, 0x50, 0x40,
 };
 
 SRWLOCK g_installLock = SRWLOCK_INIT;
 std::atomic<HWND> g_bootstrapWindow{};
+std::atomic<HMODULE> g_systemDxgi{};
+std::atomic<void*> g_nativePresentAddress{};
+std::atomic<const std::byte*> g_katanaPresentReturn{};
 std::atomic_flag g_reportedUntagged{};
 std::atomic_flag g_reportedKatanaDeviceMismatch{};
+std::atomic_flag g_reportedKatanaWrapper{};
 std::atomic<ULONGLONG> g_nextKatanaCheck{};
 const std::byte* g_katanaAdvanceReturn = nullptr;
 thread_local bool g_inPresent = false;
 thread_local bool g_inResize = false;
+thread_local bool g_nativeGamePresent = false;
 
 class InstallLock {
 public:
@@ -226,7 +233,20 @@ bool IsDesktopChain(IDXGISwapChain3* chain) noexcept {
     return true;
 }
 
-bool NotifyPresent(IDXGISwapChain* chain) noexcept {
+bool IsSystemDxgiMethod(const void* method) noexcept {
+    HMODULE owner = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              static_cast<LPCWSTR>(method), &owner) &&
+           owner == g_systemDxgi.load(std::memory_order_relaxed);
+}
+
+bool IsNativeDxgiReceiver(IDXGISwapChain* chain) noexcept {
+    const auto* method = MethodAddress(chain, kPresentSlot);
+    return method != nullptr &&
+           (method == g_nativePresentAddress.load(std::memory_order_relaxed) || IsSystemDxgiMethod(method));
+}
+
+bool NotifyPresent(IDXGISwapChain* chain, bool fromGamePresentCall) noexcept {
     auto queue = GetTrackedQueue(chain);
     ComPtr<IDXGISwapChain3> chain3;
     if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
@@ -236,7 +256,9 @@ bool NotifyPresent(IDXGISwapChain* chain) noexcept {
     if (!queue && !g_reportedUntagged.test_and_set(std::memory_order_relaxed)) {
         Log("Observed an existing game D3D12 swapchain without a verified present queue.");
     }
+    g_nativeGamePresent = fromGamePresentCall && queue && IsNativeDxgiReceiver(chain);
     OnGamePresent(chain3.Get(), queue.Get());
+    g_nativeGamePresent = false;
     return true;
 }
 
@@ -253,7 +275,8 @@ bool NotifyResize(IDXGISwapChain* chain) noexcept {
 template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags) noexcept {
     CallbackScope scope(g_inPresent);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
+    const bool fromGamePresentCall = _ReturnAddress() == g_katanaPresentReturn.load(std::memory_order_acquire);
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain, fromGamePresentCall)) {
         scope.AllowNested();
     }
     return ChainHooks<Native>().present.Original()(chain, interval, flags);
@@ -263,7 +286,7 @@ template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent1(
     IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) noexcept {
     CallbackScope scope(g_inPresent);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain, false)) {
         scope.AllowNested();
     }
     return ChainHooks<Native>().present1.Original()(chain, interval, flags, parameters);
@@ -314,12 +337,13 @@ HRESULT STDMETHODCALLTYPE OnResizeBuffers1(
     const UINT* nodeMasks, IUnknown* const* queues) noexcept {
     CallbackScope scope(g_inResize);
     const bool tracked = scope.IsOutermost() && NotifyResize(chain);
-    if (!tracked) {
+    const bool native = tracked && IsNativeDxgiReceiver(chain);
+    if (!native) {
         scope.AllowNested();
     }
     const HRESULT hr = ChainHooks<Native>().resizeBuffers1.Original()(
         chain, count, width, height, format, flags, nodeMasks, queues);
-    if (tracked && SUCCEEDED(hr)) {
+    if (native && SUCCEEDED(hr)) {
         UpdatePresentQueues(chain, count, queues);
     }
     return hr;
@@ -361,7 +385,8 @@ bool TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexce
     ComPtr<IDXGISwapChain3> chain3;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) ||
         queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-        FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
+        FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
+        !IsNativeDxgiReceiver(chain3.Get())) {
         return false;
     }
 
@@ -420,7 +445,16 @@ void ObserveKatanaQueue(const void* renderer) noexcept {
     ComPtr<ID3D12CommandQueue> queue;
     if (FAILED(chainObject->QueryInterface(IID_PPV_ARGS(chain.GetAddressOf()))) ||
         FAILED(queueObject->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) ||
-        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || GetTrackedQueue(chain.Get()).Get() == queue.Get()) {
+        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return;
+    }
+    if (!IsNativeDxgiReceiver(chain.Get())) {
+        if (!g_reportedKatanaWrapper.test_and_set(std::memory_order_relaxed)) {
+            Log("Katana is using a wrapped swapchain. Its renderer queue will not be used for native presentation.");
+        }
+        return;
+    }
+    if (GetTrackedQueue(chain.Get()).Get() == queue.Get()) {
         return;
     }
     if (!UsesSameDevice(chain.Get(), queue.Get())) {
@@ -540,9 +574,15 @@ bool BootstrapNativeChain(CreateFactory createFactory, HWND window) noexcept {
 
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<IDXGISwapChain3> chain3;
-    return SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr,
-                                                      chain.GetAddressOf())) &&
-           SUCCEEDED(chain.As(&chain3)) && InstallChainHooks<true>(chain3.Get());
+    if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, chain.GetAddressOf())) ||
+        FAILED(chain.As(&chain3))) {
+        return false;
+    }
+    auto* present = MethodAddress(chain3.Get(), kPresentSlot);
+    if (IsSystemDxgiMethod(present)) {
+        g_nativePresentAddress.store(present, std::memory_order_relaxed);
+    }
+    return InstallChainHooks<true>(chain3.Get());
 }
 
 bool AttachNativePresentation(CreateFactory createFactory) noexcept {
@@ -575,11 +615,13 @@ bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
         !MatchesImage(image, 0x21fdb05, kKatanaQueueUse) ||
         !MatchesImage(image, 0x21eca17, kKatanaChainStorage) ||
         !MatchesImage(image, 0x34efba0, kKatanaChainInterface) ||
-        !MatchesImage(image, 0x21fd228, kKatanaPresentCall)) {
+        !MatchesImage(image, kKatanaPresentDispatchRva, kKatanaPresentCall)) {
         Log("Katana queue handoff skipped because the renderer instruction checks differ from build 21711288.");
         return false;
     }
 
+    g_katanaPresentReturn.store(image + kKatanaPresentDispatchRva + sizeof(kKatanaPresentCall),
+                                std::memory_order_release);
     g_katanaAdvanceReturn = image + kKatanaAdvanceCallSetupRva + sizeof(kKatanaAdvanceCallSetup);
     if (!g_advanceKatanaFrame.Install(image + kKatanaAdvanceRva, &OnKatanaFrameAdvance)) {
         Log("Could not hook the Katana frame advance routine for the exact D3D12 queue.");
@@ -590,15 +632,13 @@ bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
 }
 
 bool InstallDxgiHooks() noexcept {
-    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
-    if (dxgi == nullptr) {
-        // Keep the implementation loaded for the lifetime of the installed hooks.
-        dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
+    // Keep the system implementation loaded for the lifetime of the hooks.
+    HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dxgi == nullptr) {
         Log("Could not load DXGI for swapchain capture.");
         return false;
     }
+    g_systemDxgi.store(dxgi, std::memory_order_relaxed);
 
     const bool factory0 = g_createFactory.Install(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory")),
                                                    &OnCreateFactory);
@@ -620,6 +660,10 @@ bool InstallDxgiHooks() noexcept {
         Log("Could not attach native DXGI presentation hooks to existing swapchains.");
     }
     return factoryInstalled || nativeInstalled;
+}
+
+bool IsKatanaGamePresent() noexcept {
+    return g_nativeGamePresent;
 }
 
 } // namespace dwvr

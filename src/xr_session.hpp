@@ -12,6 +12,7 @@ namespace dwvr {
 
 struct EyeFrame {
     std::uint32_t eye;
+    std::uint64_t trackingOrigin;
     XrPosef head;
     std::array<XrView, 2> views;
 };
@@ -29,6 +30,7 @@ public:
                    std::uint32_t width, std::uint32_t height);
     bool NeedsReconfigure() const noexcept;
     std::optional<EyeFrame> BeginFrame();
+    bool PrepareStereoSubmission();
 
     // Call once after BeginFrame even when no eye was requested. The source
     // must contain the requested eye and be in PRESENT state on the bound queue.
