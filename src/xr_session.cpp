@@ -73,7 +73,8 @@ DXGI_FORMAT TypelessFormat(DXGI_FORMAT format) {
 
 struct ColorTransfer {
     DXGI_FORMAT target;
-    DXGI_FORMAT sourceView = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT sourceView;
+    bool directCopyCompatible = false;
 };
 
 std::optional<ColorTransfer> ChooseColorTransfer(DXGI_FORMAT source,
@@ -82,7 +83,7 @@ std::optional<ColorTransfer> ChooseColorTransfer(DXGI_FORMAT source,
         return std::find(formats.begin(), formats.end(), static_cast<std::int64_t>(format)) != formats.end();
     };
     if (source == DXGI_FORMAT_R16G16B16A16_FLOAT && offered(source)) {
-        return ColorTransfer{source};
+        return ColorTransfer{source, source, true};
     }
 
     const auto storage = TypelessFormat(source);
@@ -94,7 +95,7 @@ std::optional<ColorTransfer> ChooseColorTransfer(DXGI_FORMAT source,
     const bool bgra = storage == DXGI_FORMAT_B8G8R8A8_TYPELESS;
     const auto sourceSrgb = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     if (offered(sourceSrgb)) {
-        return ColorTransfer{sourceSrgb};
+        return ColorTransfer{sourceSrgb, sourceSrgb, true};
     }
 
     const std::array blitTargets{
@@ -134,8 +135,18 @@ struct XrSession::Impl {
         XrSwapchain handle{XR_NULL_HANDLE};
         std::vector<XrSwapchainImageD3D12KHR> images;
         std::optional<std::uint32_t> acquired;
-        XrView view{};
+    };
+
+    struct StereoPair {
+        std::array<EyeSwapchain, 2> eyes;
+        std::array<XrView, 2> views{};
         XrTime displayTime{};
+    };
+
+    struct IncompletePair {
+        EyeFrame poses;
+        XrTime displayTime;
+        std::uint64_t present;
     };
 
     struct CopyCommands {
@@ -150,28 +161,32 @@ struct XrSession::Impl {
     DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT submissionFormat{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT blitSourceView{DXGI_FORMAT_UNKNOWN};
+    bool directCopyCompatible{};
     XrBlit blit;
     std::uint32_t width{};
     std::uint32_t height{};
+    std::array<XrExtent2Di, 2> eyeExtents{};
     Clock::time_point retryAfter{};
 
     XrInstance instance{XR_NULL_HANDLE};
     ::XrSession session{XR_NULL_HANDLE};
     XrSpace localSpace{XR_NULL_HANDLE};
     XrSpace viewSpace{XR_NULL_HANDLE};
-    std::array<EyeSwapchain, 2> eyes;
+    std::array<StereoPair, 2> stereoPairs;
+    std::optional<std::size_t> displayedPair;
+    std::optional<IncompletePair> incompletePair;
     bool running{};
     bool reopen{};
     bool exiting{};
     bool frameBegun{};
     bool canSubmit{};
+    bool swapchainsReady{};
     bool submissionInitialized{};
     bool loggedStereo{};
     std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
     std::optional<EyeFrame> pendingEye;
-    std::uint32_t nextEye{};
     std::uint64_t trackingOrigin{};
 
     std::array<CopyCommands, 3> copies;
@@ -185,19 +200,23 @@ struct XrSession::Impl {
     bool ConfigureComposition(XrSystemId system);
     bool CreateSpace(XrReferenceSpaceType type, XrSpace* space);
     bool CreateSwapchains();
-    bool CreateEyeSwapchain(EyeSwapchain& eye);
+    bool CreateEyeSwapchain(EyeSwapchain& eye, const XrExtent2Di& extent);
     bool CreateCopyCommands();
     void RecordDirectCopy(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
                           ID3D12Resource* source);
     void Close();
     void DrainCopies();
+    void InvalidateSource();
+    void ReleaseCopyCommands();
+    void ReleaseSubmission();
+    void UpdateSourceFormat(DXGI_FORMAT newFormat, std::uint32_t newWidth, std::uint32_t newHeight);
 
     void PollEvents();
     void SessionStateChanged(XrSessionState state);
     bool CheckSession(XrResult result, const char* operation);
     std::optional<EyeFrame> BeginFrame();
     bool PrepareStereoSubmission();
-    void EndFrame(ID3D12Resource* renderedEye);
+    void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
     bool CopyEye(EyeSwapchain& eye, ID3D12Resource* source);
     CopyCommands* GetCopyCommands();
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source);
@@ -309,10 +328,18 @@ bool XrSession::Impl::ConfigureComposition(XrSystemId system) {
                  "xrEnumerateViewConfigurationViews") || count != views.size()) {
         return false;
     }
-    canSubmit = TypelessFormat(format) != DXGI_FORMAT_UNKNOWN &&
-        std::all_of(views.begin(), views.end(), [this](const auto& view) {
-            return width <= view.maxImageRectWidth && height <= view.maxImageRectHeight;
-        });
+    constexpr auto maxExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        const auto& view = views[i];
+        const auto eyeWidth = std::min({view.recommendedImageRectWidth, view.maxImageRectWidth, maxExtent});
+        const auto eyeHeight = std::min({view.recommendedImageRectHeight, view.maxImageRectHeight, maxExtent});
+        if (eyeWidth == 0 || eyeHeight == 0) {
+            Log("The OpenXR runtime provided an invalid recommended eye resolution.");
+            return false;
+        }
+        eyeExtents[i] = {static_cast<std::int32_t>(eyeWidth), static_cast<std::int32_t>(eyeHeight)};
+    }
+    canSubmit = TypelessFormat(format) != DXGI_FORMAT_UNKNOWN;
     return true;
 }
 
@@ -339,25 +366,28 @@ bool XrSession::Impl::CreateSwapchains() {
     }
     submissionFormat = transfer->target;
     blitSourceView = transfer->sourceView;
+    directCopyCompatible = transfer->directCopyCompatible;
 
-    for (auto& eye : eyes) {
-        if (!CreateEyeSwapchain(eye)) {
-            return false;
+    for (auto& pair : stereoPairs) {
+        for (std::size_t i = 0; i < pair.eyes.size(); ++i) {
+            if (!CreateEyeSwapchain(pair.eyes[i], eyeExtents[i])) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye) {
+bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye, const XrExtent2Di& extent) {
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-    if (blitSourceView == DXGI_FORMAT_UNKNOWN) {
+    if (directCopyCompatible) {
         info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     }
     info.format = submissionFormat;
     info.sampleCount = 1;
-    info.width = width;
-    info.height = height;
+    info.width = static_cast<std::uint32_t>(extent.width);
+    info.height = static_cast<std::uint32_t>(extent.height);
     info.faceCount = 1;
     info.arraySize = 1;
     info.mipCount = 1;
@@ -379,7 +409,7 @@ bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye) {
         const auto desc = image.texture ? image.texture->GetDesc() : D3D12_RESOURCE_DESC{};
         // OpenXR exposes typed swapchain formats but D3D12 images may have
         // corresponding typeless storage. D3D12 permits same-family copies.
-        if (!HasCopyDimensions(desc, width, height) ||
+        if (!HasCopyDimensions(desc, info.width, info.height) ||
             (desc.Format != submissionFormat && desc.Format != TypelessFormat(submissionFormat)) ||
             (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
             Log("An OpenXR swapchain texture is incompatible with the selected color path.");
@@ -395,8 +425,7 @@ bool XrSession::Impl::CreateCopyCommands() {
         return false;
     }
     const auto nodeMask = queue->GetDesc().NodeMask;
-    if (blitSourceView != DXGI_FORMAT_UNKNOWN &&
-        !blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
+    if (!blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
                          width, height, static_cast<UINT>(copies.size()))) {
         return false;
     }
@@ -431,15 +460,60 @@ void XrSession::Impl::DrainCopies() {
     }
 }
 
-void XrSession::Impl::Close() {
+void XrSession::Impl::InvalidateSource() {
+    ClearHistory();
     EndFrame(nullptr);
     DrainCopies();
-    for (auto& eye : eyes) {
-        if (eye.handle != XR_NULL_HANDLE) {
-            CheckXr(xrDestroySwapchain(eye.handle), "xrDestroySwapchain");
-        }
-        eye = {};
+    for (auto& copy : copies) {
+        copy.source.Reset();
     }
+}
+
+void XrSession::Impl::ReleaseSubmission() {
+    ReleaseCopyCommands();
+    for (auto& pair : stereoPairs) {
+        for (auto& eye : pair.eyes) {
+            if (eye.handle != XR_NULL_HANDLE) {
+                CheckXr(xrDestroySwapchain(eye.handle), "xrDestroySwapchain");
+            }
+        }
+        pair = {};
+    }
+    submissionFormat = DXGI_FORMAT_UNKNOWN;
+    blitSourceView = DXGI_FORMAT_UNKNOWN;
+    directCopyCompatible = false;
+    swapchainsReady = false;
+    canSubmit = false;
+}
+
+void XrSession::Impl::ReleaseCopyCommands() {
+    InvalidateSource();
+    copies = {};
+    blit = {};
+    fence.Reset();
+    lastFence = 0;
+    signalFailed = false;
+    submissionInitialized = false;
+    loggedStereo = false;
+    loggedCopiedEyes = 0;
+    warnedSource = false;
+}
+
+void XrSession::Impl::UpdateSourceFormat(DXGI_FORMAT newFormat, std::uint32_t newWidth,
+                                         std::uint32_t newHeight) {
+    if (format == newFormat && swapchainsReady) {
+        ReleaseCopyCommands();
+    } else {
+        ReleaseSubmission();
+    }
+    format = newFormat;
+    width = newWidth;
+    height = newHeight;
+    canSubmit = TypelessFormat(format) != DXGI_FORMAT_UNKNOWN;
+}
+
+void XrSession::Impl::Close() {
+    ReleaseSubmission();
     if (viewSpace != XR_NULL_HANDLE) {
         CheckXr(xrDestroySpace(viewSpace), "xrDestroySpace(VIEW)");
         viewSpace = XR_NULL_HANDLE;
@@ -456,21 +530,9 @@ void XrSession::Impl::Close() {
         CheckXr(xrDestroyInstance(instance), "xrDestroyInstance");
         instance = XR_NULL_HANDLE;
     }
-    copies = {};
-    blit = {};
-    submissionFormat = DXGI_FORMAT_UNKNOWN;
-    blitSourceView = DXGI_FORMAT_UNKNOWN;
-    fence.Reset();
-    lastFence = 0;
-    signalFailed = false;
     running = false;
     reopen = false;
-    canSubmit = false;
-    submissionInitialized = false;
-    loggedStereo = false;
-    loggedCopiedEyes = 0;
     spaceChange.reset();
-    nextEye = 0;
     retryAfter = Clock::now() + kRetryDelay;
 }
 
@@ -548,10 +610,8 @@ void XrSession::Impl::SessionStateChanged(XrSessionState state) {
 }
 
 void XrSession::Impl::ClearHistory() {
-    for (auto& eye : eyes) {
-        eye.displayTime = 0;
-    }
-    nextEye = 0;
+    displayedPair.reset();
+    incompletePair.reset();
 }
 
 std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
@@ -593,7 +653,6 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     locate.space = localSpace;
     XrViewState state{XR_TYPE_VIEW_STATE};
     EyeFrame result{};
-    result.eye = nextEye;
     result.trackingOrigin = trackingOrigin;
     result.views.fill(XrView{XR_TYPE_VIEW});
     std::uint32_t count{};
@@ -609,6 +668,17 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
         return std::nullopt;
     }
     result.head = head.pose;
+    if (incompletePair) {
+        const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
+        const auto age = frameState.predictedDisplayTime - incompletePair->displayTime;
+        if (age > 0 && age <= std::min(period * 3, kMaxCachedAge)) {
+            // Draw the other eye from the same tracking sample as the first.
+            result = incompletePair->poses;
+            result.eye = 1;
+        } else {
+            incompletePair.reset();
+        }
+    }
     pendingEye = result;
     return result;
 }
@@ -655,7 +725,7 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         return false;
     }
 
-    if (blitSourceView == DXGI_FORMAT_UNKNOWN) {
+    if (directCopyCompatible && HasCopyDimensions(destination->GetDesc(), width, height)) {
         RecordDirectCopy(commands.list.Get(), destination, source);
     } else {
         const auto commandSlot = static_cast<UINT>(&commands - copies.data());
@@ -713,8 +783,8 @@ bool XrSession::Impl::CopyEye(EyeSwapchain& eye, ID3D12Resource* source) {
         return false;
     }
 
-    // Releasing any new image supersedes the old image, even if copying fails.
-    eye.displayTime = 0;
+    // Only the inactive pair is written. A release here cannot change the
+    // textures in the latest complete pair.
     const auto index = *eye.acquired;
     const bool validIndex = index < eye.images.size();
     if (!validIndex) {
@@ -736,20 +806,24 @@ bool XrSession::Impl::PrepareStereoSubmission() {
         return false;
     }
     if (!submissionInitialized) {
-        canSubmit = CreateSwapchains() && CreateCopyCommands();
+        if (!swapchainsReady) {
+            swapchainsReady = CreateSwapchains();
+        }
+        canSubmit = swapchainsReady && CreateCopyCommands();
         submissionInitialized = true;
         if (canSubmit) {
-            char message[180]{};
-            std::snprintf(message, sizeof(message), "OpenXR selected DXGI %u -> %u via %s.",
-                          static_cast<unsigned>(format), static_cast<unsigned>(submissionFormat),
-                          blitSourceView == DXGI_FORMAT_UNKNOWN ? "direct copy" : "color blit");
+            char message[200]{};
+            std::snprintf(message, sizeof(message),
+                          "OpenXR eyes %dx%d and %dx%d from game %ux%u, DXGI %u -> %u.",
+                          eyeExtents[0].width, eyeExtents[0].height, eyeExtents[1].width, eyeExtents[1].height,
+                          width, height, static_cast<unsigned>(format), static_cast<unsigned>(submissionFormat));
             Log(message);
         }
     }
     return canSubmit;
 }
 
-void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
+void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
     if (!frameBegun) {
         return;
     }
@@ -764,36 +838,42 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.displayTime = frameState.predictedDisplayTime;
     info.environmentBlendMode = kBlendMode;
-    if (renderedEye && PrepareStereoSubmission()) {
+    if (renderedEye && present != 0 && PrepareStereoSubmission()) {
+        const auto writePair = displayedPair ? 1 - *displayedPair : 0;
+        auto& pair = stereoPairs[writePair];
         const auto eyeIndex = pendingEye->eye;
-        auto& eye = eyes[eyeIndex];
-        if (CopyEye(eye, renderedEye)) {
+        const bool followsLeft = incompletePair && present == incompletePair->present + 1;
+        if ((eyeIndex == 0 || followsLeft) && CopyEye(pair.eyes[eyeIndex], renderedEye)) {
             const auto eyeBit = 1U << eyeIndex;
             if ((loggedCopiedEyes & eyeBit) == 0) {
                 loggedCopiedEyes |= eyeBit;
                 Log(eyeIndex == 0 ? "Copied a game-rendered left eye to OpenXR."
                                   : "Copied a game-rendered right eye to OpenXR.");
             }
-            eye.view = pendingEye->views[eyeIndex];
-            eye.displayTime = info.displayTime;
-            nextEye = eyeIndex ^ 1U;
-            const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
-            const auto maxAge = std::min(period * 3, kMaxCachedAge);
-            const auto& other = eyes[nextEye];
-            // Use each image's own pose and FOV. The other eye's swapchain
-            // still references the image it most recently released.
-            if (other.displayTime > 0 && other.displayTime <= info.displayTime &&
-                info.displayTime - other.displayTime <= maxAge) {
-                for (std::size_t i = 0; i < views.size(); ++i) {
-                    views[i].pose = eyes[i].view.pose;
-                    views[i].fov = eyes[i].view.fov;
-                    views[i].subImage.swapchain = eyes[i].handle;
-                    views[i].subImage.imageRect.extent.width = static_cast<std::int32_t>(width);
-                    views[i].subImage.imageRect.extent.height = static_cast<std::int32_t>(height);
-                }
-                info.layerCount = 1;
-                info.layers = &layer;
+            if (eyeIndex == 0) {
+                incompletePair = IncompletePair{*pendingEye, info.displayTime, present};
+            } else {
+                pair.views = pendingEye->views;
+                pair.displayTime = info.displayTime;
+                displayedPair = writePair;
             }
+        }
+    }
+    if (pendingEye && pendingEye->eye == 1) {
+        incompletePair.reset();
+    }
+    if (pendingEye && displayedPair && !reopen) {
+        const auto& pair = stereoPairs[*displayedPair];
+        const auto age = info.displayTime - pair.displayTime;
+        if (age >= 0 && age <= kMaxCachedAge) {
+            for (std::size_t i = 0; i < views.size(); ++i) {
+                views[i].pose = pair.views[i].pose;
+                views[i].fov = pair.views[i].fov;
+                views[i].subImage.swapchain = pair.eyes[i].handle;
+                views[i].subImage.imageRect.extent = eyeExtents[i];
+            }
+            info.layerCount = 1;
+            info.layers = &layer;
         }
     }
 
@@ -817,8 +897,7 @@ bool XrSession::Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_
     if (!device || !queue || width == 0 || width > maxExtent || height == 0 || height > maxExtent) {
         return false;
     }
-    if (!impl_ || impl_->device.Get() != device || impl_->queue.Get() != queue || impl_->format != format ||
-        impl_->width != width || impl_->height != height) {
+    if (!impl_ || impl_->device.Get() != device || impl_->queue.Get() != queue) {
         Reset();
         ComPtr<ID3D12Device> queueDevice;
         if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -832,6 +911,8 @@ bool XrSession::Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_
         impl_->format = format;
         impl_->width = width;
         impl_->height = height;
+    } else if (impl_->format != format || impl_->width != width || impl_->height != height) {
+        impl_->UpdateSourceFormat(format, width, height);
     }
     if (impl_->exiting) {
         return false;
@@ -870,9 +951,15 @@ bool XrSession::PrepareStereoSubmission() {
     return impl_ && impl_->PrepareStereoSubmission();
 }
 
-void XrSession::EndFrame(ID3D12Resource* renderedEye) {
+void XrSession::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
     if (impl_) {
-        impl_->EndFrame(renderedEye);
+        impl_->EndFrame(renderedEye, present);
+    }
+}
+
+void XrSession::InvalidateSource() {
+    if (impl_) {
+        impl_->InvalidateSource();
     }
 }
 

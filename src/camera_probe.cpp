@@ -338,6 +338,11 @@ std::byte* ObserveCopy(std::byte* output, const std::byte* source) noexcept {
     const auto* from = _ReturnAddress();
     auto* result = copy(output, source);
     if (from == directCopyReturnAddress) {
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+        if (result == output && output != nullptr) {
+            ObserveStereoDirectCopy(source, output);
+        }
+#endif
         RecordOrigin({ViewPath::DirectCopy, nullptr, source, unknownIndex}, output);
     } else if (from == refreshCopyReturnAddress && pendingRefresh != nullptr &&
                pendingRefresh->output == output) {

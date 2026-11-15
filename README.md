@@ -27,7 +27,9 @@ cmake --build build --config Release --target DWOriginsVR
 
 构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 
-实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。源格式与 OpenXR 交换链不同时，支持将 SDR 游戏画面转换到兼容的 OpenXR 格式。两只眼的有效交替画面齐备后才提交 OpenXR 投影层。
+实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。每只眼的提交尺寸取自当前 OpenXR 运行时的推荐值，游戏缓冲区仍由原版画质和分辨率设置决定。尺寸或 SDR 像素格式不同时，在 GPU 上进行缩放或转换。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)
+
+左右眼取同一次头部采样和相邻的游戏帧，整组完成后才发布。短暂漏帧期间使用上一组有效眼图。实机已跑通提交，但早期交替眼版本出现明显闪烁和左右画面错位，同一游戏时刻的双眼绘制仍待完成。
 
 ## 桌面相机采样
 

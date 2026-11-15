@@ -48,7 +48,8 @@ SRWLOCK requestLock = SRWLOCK_INIT;
 CameraRequest request{};
 bool installed = false;
 bool loggedPrepared = false;
-bool loggedConsumed = false;
+bool loggedIndexedConsumption = false;
+bool loggedDirectConsumption = false;
 bool loggedCameraRejected = false;
 bool loggedUnmatchedEye = false;
 
@@ -68,6 +69,26 @@ bool MatchesView(const std::byte* view, bool allowProjectionJitter) noexcept {
         }
     }
     return true;
+}
+
+void ObserveConsumption(const void* collection, const std::byte* source, const std::byte* view) noexcept {
+    if (!TryAcquireSRWLockExclusive(&requestLock)) {
+        return;
+    }
+    // The direct path passes a source pointer instead of a collection and slot.
+    // Registration already associated that exact pointer with slot zero.
+    if (request.phase == Phase::Registered && source == request.source &&
+        (collection == nullptr || collection == request.collection) && MatchesView(view, true)) {
+        request.phase = Phase::ReadByRenderer;
+        bool& logged = collection != nullptr ? loggedIndexedConsumption : loggedDirectConsumption;
+        if (!logged) {
+            logged = true;
+            Log(collection != nullptr
+                    ? "The indexed Katana render path read the registered OpenXR eye view."
+                    : "The direct Katana render path read the registered OpenXR eye view.");
+        }
+    }
+    ReleaseSRWLockExclusive(&requestLock);
 }
 
 void PrepareCamera(SafetyHookContext& context) noexcept {
@@ -189,7 +210,8 @@ void ObserveStereoRegistration(const void* collection, std::uint32_t index,
             GetCurrentThreadId() == request.assemblyThread && MatchesView(view, false)) {
             request.source = view;
             request.phase = Phase::Registered;
-        } else if (request.phase >= Phase::Registered && request.source != view) {
+        } else if (request.phase >= Phase::Registered &&
+                   (request.source != view || !MatchesView(view, false))) {
             request = {};
         }
     }
@@ -198,18 +220,13 @@ void ObserveStereoRegistration(const void* collection, std::uint32_t index,
 
 void ObserveStereoConsumption(const void* collection, std::uint32_t index, const std::byte* source,
                               const std::byte* view) noexcept {
-    if (index != 0 || !TryAcquireSRWLockExclusive(&requestLock)) {
-        return;
+    if (index == 0 && collection != nullptr) {
+        ObserveConsumption(collection, source, view);
     }
-    if (request.phase == Phase::Registered && collection == request.collection &&
-        source == request.source && MatchesView(view, true)) {
-        request.phase = Phase::ReadByRenderer;
-        if (!loggedConsumed) {
-            loggedConsumed = true;
-            Log("The indexed Katana render path read the registered OpenXR eye view.");
-        }
-    }
-    ReleaseSRWLockExclusive(&requestLock);
+}
+
+void ObserveStereoDirectCopy(const std::byte* source, const std::byte* view) noexcept {
+    ObserveConsumption(nullptr, source, view);
 }
 
 }

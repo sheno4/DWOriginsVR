@@ -87,12 +87,20 @@ public:
         const auto width = static_cast<uint32_t>(desc.Width);
         if (swapchain != swapchain_ || queue != queue_ || width != width_ ||
             desc.Height != height_ || desc.Format != format_) {
-            ResetLocked();
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
             if (!TrackKatanaSwapchainResize(swapchain)) {
                 return;
             }
 #endif
+            InvalidateSourceLocked();
+            if (queue != queue_) {
+                loggedTracking_ = false;
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+                anchor_.reset();
+#endif
+            }
+            configured_ = false;
+            nextConfigure_ = {};
             swapchain_ = swapchain;
             queue_ = queue;
             width_ = width;
@@ -125,7 +133,7 @@ public:
         // Only the eye built and consumed since the previous game Present
         // may label this buffer. Discard a missing or late camera request.
         const bool renderedEye = FinishKatanaStereo(present);
-        xr_.EndFrame(renderedEye ? backbuffer.Get() : nullptr);
+        xr_.EndFrame(renderedEye ? backbuffer.Get() : nullptr, present);
 #endif
         const auto frame = xr_.BeginFrame();
         if (frame && !loggedTracking_) {
@@ -158,22 +166,17 @@ public:
     void Resize(IDXGISwapChain3* swapchain) {
         std::lock_guard lock(mutex_);
         if (swapchain == swapchain_) {
-            ResetLocked();
+            InvalidateSourceLocked();
+            Log("Released the game's OpenXR source buffers before resizing the swapchain.");
         }
     }
 
 private:
-    void ResetLocked() {
+    void InvalidateSourceLocked() {
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
         ClearKatanaStereo();
-        anchor_.reset();
 #endif
-        xr_.Reset();
-        swapchain_ = nullptr;
-        queue_ = nullptr;
-        configured_ = false;
-        loggedTracking_ = false;
-        nextConfigure_ = {};
+        xr_.InvalidateSource();
     }
 
     std::mutex mutex_;

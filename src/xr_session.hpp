@@ -17,8 +17,8 @@ struct EyeFrame {
     std::array<XrView, 2> views;
 };
 
-// Serialize calls on the render path. Configure can be called each frame with
-// the same tuple, allowing a lost runtime or headset to be recovered.
+// Serialize calls on the render path. A new source size or format can use the
+// existing session as long as the D3D12 graphics binding stays the same.
 class XrSession {
 public:
     XrSession();
@@ -32,9 +32,10 @@ public:
     std::optional<EyeFrame> BeginFrame();
     bool PrepareStereoSubmission();
 
-    // Call once after BeginFrame even when no eye was requested. The source
-    // must contain the requested eye and be in PRESENT state on the bound queue.
-    void EndFrame(ID3D12Resource* renderedEye);
+    // The source must contain the requested eye and be in PRESENT state on
+    // the bound queue. The present serial identifies the originating game frame.
+    void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
+    void InvalidateSource();
     void Reset();
 
 private:

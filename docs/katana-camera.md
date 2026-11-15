@@ -64,3 +64,11 @@
 新路径在 `0x21FD069` 读取引擎选中的缓冲区记录，在 `0x22554E8` 核对本次绘制列表和实际提交的 DIRECT 队列。在 `0x21FD235` 的 Present 调用前，再核对缓冲区已处于 PRESENT 状态、与当前交换链图像一致，并确认它和提交队列属于同一 D3D12 设备。SteamVR 层使用这张游戏缓冲区。识别到 Streamline 队列代理时，经它的公开接口取底层队列后再核对设备。[Streamline 2.4.10 的代理接口说明](https://github.com/NVIDIA-RTX/Streamline/blob/v2.4.10/docs/ProgrammingGuide.md#53-how-to-check-if-sl-proxies-are-used)
 
 日志分别标记首次绘制队列验证、每只眼的首次复制及首个 OpenXR 立体投影层。单帧错过相机验证时，上一只眼的缓存仍受三倍显示周期和 60 毫秒上限约束。更新后的游戏窗口及头显运行仍待验证。
+
+## 双眼送达、画质切换与每眼尺寸
+
+提交 `0142ea3` 的两次实机运行均确认 SteamVR 接受立体投影层，用户观察到战场闪烁和双眼错位。进程 31132 改画质后于 20:38:19 和 20:38:28 恢复会话、姿态和 DXGI 87→91 格式协商，但运行日志从索引刷新变为直接复制。反汇编中 `0x1FD0519` 按状态跳过索引刷新，`0x1FCF6F2` 的直接源视图复制仍在运行。现用该处的实际复制结果和原始视图地址验证相机，同时保留原有索引路径。
+
+相同图形设备和队列上的游戏缓冲区改动只更新复制资源，保留 OpenXR 会话。每眼交换链分配采用 `xrEnumerateViewConfigurationViews` 返回的各自推荐尺寸。单独更改游戏分辨率时，眼图交换链可继续使用，由 GPU 缩放画面。游戏实际绘制的像素量仍影响输出细节。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)
+
+现用两组眼图交换链。新的一组须源自同一头部采样下相邻两帧，才能一起发布。一次漏帧可继续提交上一整组，最多保留 60 毫秒。离线验证覆盖不同的左右眼尺寸、源分辨率切换时保留眼图交换链、短暂漏帧时复用完整眼对、超时退出及 D3D12 缩放。交替两帧仍有游戏状态和时序效果差异。下一步需定位同一游戏时刻的双眼绘制。引擎在 `0x1AD859B`–`0x1AD8668` 根据活跃视图位掩码逐个裁剪，后续几何绘制调度、各眼颜色和深度目标及时序历史尚未核实。[OpenXR 帧提交规范](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/rendering.adoc#frame-submission) · [BioShock VR 的同帧绘制流程](https://github.com/VR-Stereo-Hub/bioshock-trilogy-vr/blob/main/docs/ARCHITECTURE.md#stereo-strategy-the-ladder)

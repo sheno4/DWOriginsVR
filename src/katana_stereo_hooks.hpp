@@ -15,5 +15,6 @@ void ObserveStereoRegistration(const void* collection, std::uint32_t index,
                                const std::byte* view) noexcept;
 void ObserveStereoConsumption(const void* collection, std::uint32_t index, const std::byte* source,
                               const std::byte* view) noexcept;
+void ObserveStereoDirectCopy(const std::byte* source, const std::byte* view) noexcept;
 
 }

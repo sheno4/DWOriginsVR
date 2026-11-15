@@ -23,8 +23,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> staging_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap_;
-    D3D12_VIEWPORT viewport_{};
-    D3D12_RECT scissor_{};
     DXGI_FORMAT target_{DXGI_FORMAT_UNKNOWN};
     UINT rtvStride_{};
 };

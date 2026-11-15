@@ -15,7 +15,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr char shaderSource[] = R"hlsl(
 Texture2D<float4> sourceImage : register(t0);
-SamplerState pointClamp : register(s0);
+SamplerState linearClamp : register(s0);
 
 struct VertexOutput {
     float4 position : SV_Position;
@@ -30,7 +30,7 @@ VertexOutput vertexMain(uint vertex : SV_VertexID) {
 }
 
 float4 pixelMain(VertexOutput input) : SV_Target {
-    return sourceImage.SampleLevel(pointClamp, input.uv, 0);
+    return sourceImage.SampleLevel(linearClamp, input.uv, 0);
 }
 )hlsl";
 
@@ -76,7 +76,7 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
     parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_STATIC_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -200,8 +200,6 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
     srv.Texture2D.MipLevels = 1;
     device->CreateShaderResourceView(staging_.Get(), &srv, srvHeap_->GetCPUDescriptorHandleForHeapStart());
     rtvStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    viewport_ = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
-    scissor_ = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     return true;
 }
 
@@ -228,8 +226,12 @@ void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     ID3D12DescriptorHeap* srvHeap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &srvHeap);
     commands->SetGraphicsRootDescriptorTable(0, srvHeap_->GetGPUDescriptorHandleForHeapStart());
-    commands->RSSetViewports(1, &viewport_);
-    commands->RSSetScissorRects(1, &scissor_);
+    const auto desc = destination->GetDesc();
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(desc.Width),
+                                  static_cast<float>(desc.Height), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
+    commands->RSSetViewports(1, &viewport);
+    commands->RSSetScissorRects(1, &scissor);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // Typed views expose logical RGBA regardless of memory ordering and apply
     // the appropriate sRGB transfer at the sample and render target.
