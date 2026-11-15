@@ -9,6 +9,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS "Start OpenXR during game diagnostics" OFF)
+
 include(FetchContent)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -39,5 +41,8 @@ add_library(DWOriginsVR MODULE
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")
 target_compile_definitions(DWOriginsVR PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
+    target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
+endif()
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(DWOriginsVR PRIVATE bcrypt d3d12 dxgi minhook openxr_loader)

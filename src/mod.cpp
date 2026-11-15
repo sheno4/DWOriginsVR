@@ -8,6 +8,7 @@
 
 #include <MinHook.h>
 #include <wrl/client.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -120,6 +121,50 @@ private:
 
 std::atomic<GameSession*> gameSession{};
 
+DWORD WINAPI CaptureKeys(void*) noexcept {
+    struct Binding {
+        int key;
+        CaptureScene scene;
+    };
+    constexpr std::array bindings{
+        Binding{VK_F6, CaptureScene::Menu},
+        Binding{VK_F7, CaptureScene::World},
+        Binding{VK_F8, CaptureScene::Battle},
+    };
+    std::array<bool, bindings.size()> wasDown{};
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        wasDown[i] = GetAsyncKeyState(bindings[i].key) < 0;
+    }
+
+    const DWORD gameProcess = GetCurrentProcessId();
+    for (;;) {
+        DWORD foregroundProcess = 0;
+        if (const HWND foreground = GetForegroundWindow()) {
+            GetWindowThreadProcessId(foreground, &foregroundProcess);
+        }
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            const bool down = GetAsyncKeyState(bindings[i].key) < 0;
+            if (foregroundProcess == gameProcess && down && !wasDown[i]) {
+                StartCameraCapture(bindings[i].scene);
+            }
+            wasDown[i] = down;
+        }
+        PollCameraCapture();
+        Sleep(25);
+    }
+}
+
+void EnableCameraCapture() noexcept {
+    // The ASI is pinned and this worker runs until the game process exits.
+    const HANDLE thread = CreateThread(nullptr, 0, &CaptureKeys, nullptr, 0, nullptr);
+    if (thread == nullptr) {
+        Log("Unable to start the desktop camera capture key reader.");
+        return;
+    }
+    CloseHandle(thread);
+    Log("Camera capture ready. F6 = menu, F7 = world, F8 = battle.");
+}
+
 void Initialize() {
     HMODULE game = GetSupportedGame();
     if (game == nullptr) {
@@ -136,12 +181,16 @@ void Initialize() {
         return;
     }
 
+    if (InstallCameraProbe(game)) {
+        EnableCameraCapture();
+    }
+#ifdef DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS
     // The hooks stay loaded until process exit. Avoid calling XR or COM from DLL teardown.
     gameSession.store(new GameSession, std::memory_order_release);
-    InstallCameraProbe(game);
     if (InstallDxgiHooks()) {
         Log("OpenXR diagnostics enabled for Steam build 21711288.");
     }
+#endif
 }
 
 }
