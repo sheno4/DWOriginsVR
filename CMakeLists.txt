@@ -56,6 +56,7 @@ if(DWORIGINSVR_EXPERIMENTAL_STEREO)
     FetchContent_MakeAvailable(safetyhook)
     target_sources(DWOriginsVR PRIVATE
         src/katana_present_source.cpp
+        src/katana_render_trace.cpp
         src/katana_stereo.cpp
         src/katana_stereo_hooks.cpp
     )

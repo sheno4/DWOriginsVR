@@ -72,3 +72,11 @@
 相同图形设备和队列上的游戏缓冲区改动只更新复制资源，保留 OpenXR 会话。每眼交换链分配采用 `xrEnumerateViewConfigurationViews` 返回的各自推荐尺寸。单独更改游戏分辨率时，眼图交换链可继续使用，由 GPU 缩放画面。游戏实际绘制的像素量仍影响输出细节。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)
 
 现用两组眼图交换链。新的一组须源自同一头部采样下相邻两帧，才能一起发布。一次漏帧可继续提交上一整组，最多保留 60 毫秒。离线验证覆盖不同的左右眼尺寸、源分辨率切换时保留眼图交换链、短暂漏帧时复用完整眼对、超时退出及 D3D12 缩放。交替两帧仍有游戏状态和时序效果差异。下一步需定位同一游戏时刻的双眼绘制。引擎在 `0x1AD859B`–`0x1AD8668` 根据活跃视图位掩码逐个裁剪，后续几何绘制调度、各眼颜色和深度目标及时序历史尚未核实。[OpenXR 帧提交规范](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/rendering.adoc#frame-submission) · [BioShock VR 的同帧绘制流程](https://github.com/VR-Stereo-Hub/bioshock-trilogy-vr/blob/main/docs/ARCHITECTURE.md#stereo-strategy-the-ladder)
+
+## 同一世界状态的绘制调查
+
+场景任务 `0x1ADA550` 在 `0x1ADA5D8` 调用 `0x1D01240`。该例程从 `scene+0x18610` 读取同一组原生视图，先发布各视图的可见性列表，再按 `(scene+0x19860)&0x41 | (package+0x60B8)` 选择需要构建渲染图的槽位。槽位优先使用 `scene+0x18628+slot*8` 或 `scene+0x18728+slot*8` 的状态。缺少状态时，引擎可以从主槽位的状态通过虚函数创建一份替代状态。构造成功后 `0x1D02FBB` 将结果写入该视图的 `+0x3CF0`。
+
+本次诊断在现有游戏流程中记录槽位 0 和 6 的发布、渲染图绑定和输入资源。槽位 6 与主槽位共享上述专门的调度条件，实际用途由运行数据核实。后处理在 `0x1FD36FA` 提供 InputColor、InputDepth 与可选 InputPrevDepth，在 `0x1FD3DAE` 提供另一分支的场景颜色、深度和法线。日志里的资源地址表示引擎包装对象。图绑定与后处理通过同一视图包、原生视图地址、当前发布记录及相同 View 矩阵关联。日志每条路径和每个槽位最多每四秒一条。
+
+另一条逐视图准备例程 `0x1D00AA0` 会消耗视图列表并更改该视图的内部状态。当前先用只读数据确认原生视图调度和资源之间的对应关系。实际双眼仍需要证明第二视图可以独立使用颜色、深度和时序资源，并且共享同一份世界状态。BioShock VR 在已验证的绘制入口分发两次。CyberpunkVR 的 D3D12 实验记录了重放命令列表时的队列卡死，最终使用由引擎生成的额外视图。[BioShock VR 架构](https://github.com/VR-Stereo-Hub/bioshock-trilogy-vr/blob/main/docs/ARCHITECTURE.md#decision-log) · [CyberpunkVR 渲染实验](https://github.com/dariulone/cyberpunk-vr-port/blob/main/docs/stereo-rnd.md)

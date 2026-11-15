@@ -8,6 +8,7 @@
 
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
 #include "katana_present_source.hpp"
+#include "katana_render_trace.hpp"
 #include "katana_stereo_hooks.hpp"
 #endif
 
@@ -223,6 +224,7 @@ void Initialize() {
 #ifdef DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS
     // The hooks stay loaded until process exit. Avoid calling XR or COM from DLL teardown.
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    InstallKatanaRenderTrace(game);
     if (cameraProbe && InstallKatanaStereo(game) && InstallKatanaPresentSource(game)) {
         gameSession.store(new GameSession, std::memory_order_release);
     }
