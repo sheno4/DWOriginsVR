@@ -10,12 +10,6 @@
 #include <MinHook.h>
 #include <wrl/client.h>
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
-#include <safetyhook.hpp>
-#include <cwchar>
-#include <iterator>
-#endif
-
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -94,7 +88,6 @@ SRWLOCK g_installLock = SRWLOCK_INIT;
 std::atomic<HWND> g_bootstrapWindow{};
 std::atomic<HMODULE> g_systemDxgi{};
 std::atomic<void*> g_nativePresentAddress{};
-std::atomic<const std::byte*> g_katanaPresentReturn{};
 std::atomic_flag g_reportedUntagged{};
 std::atomic_flag g_reportedKatanaDeviceMismatch{};
 std::atomic_flag g_reportedKatanaWrapper{};
@@ -102,7 +95,6 @@ std::atomic<ULONGLONG> g_nextKatanaCheck{};
 const std::byte* g_katanaAdvanceReturn = nullptr;
 thread_local bool g_inPresent = false;
 thread_local bool g_inResize = false;
-thread_local bool g_nativeGamePresent = false;
 
 class InstallLock {
 public:
@@ -188,6 +180,15 @@ struct SwapChainHooks {
 SwapChainHooks g_nativeHooks;
 SwapChainHooks g_factoryHooks;
 
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+struct ResizeHooks {
+    Hook<ResizeBuffers> resizeBuffers;
+    Hook<ResizeBuffers1> resizeBuffers1;
+};
+ResizeHooks g_proxyResizes[2];
+std::atomic<IDXGISwapChain3*> g_katanaGameChain{};
+#endif
+
 template <bool Native>
 SwapChainHooks& ChainHooks() noexcept {
     if constexpr (Native) {
@@ -252,7 +253,7 @@ bool IsNativeDxgiReceiver(IDXGISwapChain* chain) noexcept {
            (method == g_nativePresentAddress.load(std::memory_order_relaxed) || IsSystemDxgiMethod(method));
 }
 
-bool NotifyPresent(IDXGISwapChain* chain, bool fromGamePresentCall) noexcept {
+bool NotifyPresent(IDXGISwapChain* chain) noexcept {
     auto queue = GetTrackedQueue(chain);
     ComPtr<IDXGISwapChain3> chain3;
     if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
@@ -262,16 +263,22 @@ bool NotifyPresent(IDXGISwapChain* chain, bool fromGamePresentCall) noexcept {
     if (!queue && !g_reportedUntagged.test_and_set(std::memory_order_relaxed)) {
         Log("Observed an existing game D3D12 swapchain without a verified present queue.");
     }
-    g_nativeGamePresent = fromGamePresentCall && queue && IsNativeDxgiReceiver(chain);
     OnGamePresent(chain3.Get(), queue.Get());
-    g_nativeGamePresent = false;
     return true;
 }
 
 bool NotifyResize(IDXGISwapChain* chain) noexcept {
     ComPtr<IDXGISwapChain3> chain3;
-    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
-        (!GetTrackedQueue(chain) && !IsDesktopChain(chain3.Get()))) {
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
+        return false;
+    }
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    if (chain3.Get() == g_katanaGameChain.load(std::memory_order_acquire)) {
+        OnGameResize(chain3.Get());
+        return true;
+    }
+#endif
+    if (!GetTrackedQueue(chain) && !IsDesktopChain(chain3.Get())) {
         return false;
     }
     OnGameResize(chain3.Get());
@@ -281,8 +288,7 @@ bool NotifyResize(IDXGISwapChain* chain) noexcept {
 template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags) noexcept {
     CallbackScope scope(g_inPresent);
-    const bool fromGamePresentCall = _ReturnAddress() == g_katanaPresentReturn.load(std::memory_order_acquire);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain, fromGamePresentCall)) {
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
         scope.AllowNested();
     }
     return ChainHooks<Native>().present.Original()(chain, interval, flags);
@@ -292,7 +298,7 @@ template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent1(
     IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) noexcept {
     CallbackScope scope(g_inPresent);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain, false)) {
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
         scope.AllowNested();
     }
     return ChainHooks<Native>().present1.Original()(chain, interval, flags, parameters);
@@ -381,6 +387,42 @@ bool InstallChainHooks(IDXGISwapChain3* chain) noexcept {
     }
     return present && present1 && resize && resize1;
 }
+
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+template <std::size_t Slot>
+HRESULT STDMETHODCALLTYPE OnProxyResize(
+    IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
+    CallbackScope scope(g_inResize);
+    if (scope.IsOutermost() && !NotifyResize(chain)) {
+        scope.AllowNested();
+    }
+    return g_proxyResizes[Slot].resizeBuffers.Original()(chain, count, width, height, format, flags);
+}
+
+template <std::size_t Slot>
+HRESULT STDMETHODCALLTYPE OnProxyResize1(
+    IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
+    const UINT* nodeMasks, IUnknown* const* queues) noexcept {
+    CallbackScope scope(g_inResize);
+    if (scope.IsOutermost() && !NotifyResize(chain)) {
+        scope.AllowNested();
+    }
+    return g_proxyResizes[Slot].resizeBuffers1.Original()(
+        chain, count, width, height, format, flags, nodeMasks, queues);
+}
+
+template <typename Function>
+bool InstallResizeMethod(void* target, Hook<Function> SwapChainHooks::*nativeMethod,
+                         Hook<Function> ResizeHooks::*proxyMethod,
+                         Function first, Function second) noexcept {
+    if ((g_nativeHooks.*nativeMethod).MatchesLocked(target) ||
+        (g_factoryHooks.*nativeMethod).MatchesLocked(target)) {
+        return true;
+    }
+    return (g_proxyResizes[0].*proxyMethod).InstallLocked(target, first) ||
+           (g_proxyResizes[1].*proxyMethod).InstallLocked(target, second);
+}
+#endif
 
 bool TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexcept {
     if (!IsGameWindow(window) || device == nullptr || chain == nullptr) {
@@ -488,266 +530,6 @@ bool MatchesImage(const std::byte* image, std::size_t rva,
                   const std::uint8_t (&expected)[Size]) noexcept {
     return std::memcmp(image + rva, expected, Size) == 0;
 }
-
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
-using ReleaseFidelityFx = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
-
-constexpr std::size_t kFidelityFxStoreRva = 0x1897f1c;
-constexpr std::size_t kReleaseSlot = 2;
-constexpr std::size_t kFidelityFxDescriptorQueueStackOffset = 0x31;
-constexpr std::uint8_t kFidelityFxDescriptorType[]{0xc7, 0x45, 0x97, 0x06, 0x00, 0x03, 0x00};
-constexpr std::uint8_t kFidelityFxDescriptorQueue[]{
-    0x48, 0x8b, 0x83, 0x48, 0x44, 0x00, 0x00, 0x48, 0x89, 0x45, 0xcf,
-};
-constexpr std::uint8_t kFidelityFxDescriptorOutput[]{
-    0x48, 0x8d, 0x45, 0x87, 0x48, 0x89, 0x75, 0x87, 0x48, 0x89, 0x45, 0xa7,
-};
-constexpr std::uint8_t kFidelityFxCreateContext[]{0xff, 0x15, 0x81, 0x35, 0x32, 0x02};
-constexpr std::uint8_t kFidelityFxProxyStorage[]{
-    0x48, 0x8b, 0x45, 0x87, 0x48, 0x89, 0x83, 0x50, 0x44, 0x00, 0x00,
-};
-
-struct FidelityFxSource {
-    IUnknown* proxy = nullptr;
-    void* present = nullptr;
-    ComPtr<ID3D12CommandQueue> queue;
-    std::uint64_t generation = 0;
-};
-
-SRWLOCK g_fidelityFxLock = SRWLOCK_INIT;
-FidelityFxSource* g_fidelityFxSource = nullptr;
-Hook<ReleaseFidelityFx> g_fidelityFxRelease;
-Hook<Present> g_fidelityFxPresent;
-Hook<ResizeBuffers> g_fidelityFxResizeBuffers;
-Hook<ResizeBuffers1> g_fidelityFxResizeBuffers1;
-std::atomic_flag g_reportedFidelityFxSource{};
-std::atomic_flag g_reportedFidelityFxBufferMismatch{};
-
-HMODULE MethodModule(const void* method) noexcept {
-    HMODULE module = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       static_cast<LPCWSTR>(method), &module);
-    return module;
-}
-
-bool IsGameFidelityFxModule(HMODULE module) noexcept {
-    if (module == nullptr) {
-        return false;
-    }
-
-    wchar_t gamePath[1024]{};
-    wchar_t modulePath[1024]{};
-    const DWORD gameLength = GetModuleFileNameW(nullptr, gamePath, static_cast<DWORD>(std::size(gamePath)));
-    const DWORD moduleLength = GetModuleFileNameW(module, modulePath, static_cast<DWORD>(std::size(modulePath)));
-    if (gameLength == 0 || gameLength >= std::size(gamePath) ||
-        moduleLength == 0 || moduleLength >= std::size(modulePath)) {
-        return false;
-    }
-    auto* basename = std::wcsrchr(gamePath, L'\\');
-    constexpr wchar_t name[] = L"amd_fidelityfx_dx12.dll";
-    if (basename == nullptr || static_cast<std::size_t>(gamePath + std::size(gamePath) - (basename + 1)) <
-                                   std::size(name)) {
-        return false;
-    }
-    std::wmemcpy(basename + 1, name, std::size(name));
-    return _wcsicmp(gamePath, modulePath) == 0;
-}
-
-std::uint64_t FidelityFxGeneration(IUnknown* proxy) noexcept {
-    AcquireSRWLockShared(&g_fidelityFxLock);
-    const auto generation = g_fidelityFxSource->proxy == proxy ? g_fidelityFxSource->generation : 0;
-    ReleaseSRWLockShared(&g_fidelityFxLock);
-    return generation;
-}
-
-ComPtr<ID3D12CommandQueue> FidelityFxQueue(IUnknown* proxy, void* present) noexcept {
-    ComPtr<ID3D12CommandQueue> queue;
-    AcquireSRWLockShared(&g_fidelityFxLock);
-    if (g_fidelityFxSource->proxy == proxy && g_fidelityFxSource->present == present) {
-        queue = g_fidelityFxSource->queue;
-    }
-    ReleaseSRWLockShared(&g_fidelityFxLock);
-    return queue;
-}
-
-ULONG STDMETHODCALLTYPE OnFidelityFxRelease(IUnknown* proxy) noexcept {
-    const auto generation = FidelityFxGeneration(proxy);
-    const ULONG refs = g_fidelityFxRelease.Original()(proxy);
-    if (refs == 0 && generation != 0) {
-        ComPtr<ID3D12CommandQueue> oldQueue;
-        AcquireSRWLockExclusive(&g_fidelityFxLock);
-        if (g_fidelityFxSource->generation == generation && g_fidelityFxSource->proxy == proxy) {
-            g_fidelityFxSource->proxy = nullptr;
-            oldQueue.Swap(g_fidelityFxSource->queue);
-        }
-        ReleaseSRWLockExclusive(&g_fidelityFxLock);
-    }
-    return refs;
-}
-
-bool HasFidelityFxGameBuffer(IDXGISwapChain3* proxy, ID3D12CommandQueue* queue) noexcept {
-    ComPtr<ID3D12Resource> frame;
-    ComPtr<IUnknown> frameDevice;
-    ComPtr<IUnknown> queueDevice;
-    return SUCCEEDED(proxy->GetBuffer(proxy->GetCurrentBackBufferIndex(), IID_PPV_ARGS(frame.GetAddressOf()))) &&
-           SUCCEEDED(frame->GetDevice(IID_PPV_ARGS(frameDevice.GetAddressOf()))) &&
-           SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(queueDevice.GetAddressOf()))) &&
-           frameDevice.Get() == queueDevice.Get();
-}
-
-HRESULT STDMETHODCALLTYPE OnFidelityFxPresent(IDXGISwapChain* proxy, UINT interval, UINT flags) noexcept {
-    CallbackScope scope(g_inPresent);
-    const bool gameCall = _ReturnAddress() == g_katanaPresentReturn.load(std::memory_order_acquire);
-    bool notified = false;
-    if (scope.IsOutermost() && gameCall && !(flags & DXGI_PRESENT_TEST)) {
-        auto queue = FidelityFxQueue(proxy, MethodAddress(proxy, kPresentSlot));
-        ComPtr<IDXGISwapChain3> chain;
-        if (queue && SUCCEEDED(proxy->QueryInterface(IID_PPV_ARGS(chain.GetAddressOf()))) &&
-            HasFidelityFxGameBuffer(chain.Get(), queue.Get())) {
-            if (!g_reportedFidelityFxSource.test_and_set(std::memory_order_relaxed)) {
-                Log("Verified the FidelityFX game-facing back buffer and its declared Katana graphics queue.");
-            }
-            g_nativeGamePresent = true;
-            OnGamePresent(chain.Get(), queue.Get());
-            g_nativeGamePresent = false;
-            notified = true;
-        } else if (queue && !g_reportedFidelityFxBufferMismatch.test_and_set(std::memory_order_relaxed)) {
-            Log("The FidelityFX game-facing buffer could not be verified on Katana's graphics device.");
-        }
-    }
-    if (!notified && !(flags & DXGI_PRESENT_TEST)) {
-        scope.AllowNested();
-    }
-    return g_fidelityFxPresent.Original()(proxy, interval, flags);
-}
-
-bool NotifyFidelityFxResize(IDXGISwapChain* proxy) noexcept {
-    ComPtr<IDXGISwapChain3> chain;
-    if (FidelityFxGeneration(proxy) == 0 ||
-        FAILED(proxy->QueryInterface(IID_PPV_ARGS(chain.GetAddressOf())))) {
-        return false;
-    }
-    OnGameResize(chain.Get());
-    return true;
-}
-
-HRESULT STDMETHODCALLTYPE OnFidelityFxResizeBuffers(
-    IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
-    CallbackScope scope(g_inResize);
-    if (scope.IsOutermost() && !NotifyFidelityFxResize(chain)) {
-        scope.AllowNested();
-    }
-    return g_fidelityFxResizeBuffers.Original()(chain, count, width, height, format, flags);
-}
-
-HRESULT STDMETHODCALLTYPE OnFidelityFxResizeBuffers1(
-    IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
-    const UINT* nodeMasks, IUnknown* const* queues) noexcept {
-    CallbackScope scope(g_inResize);
-    if (scope.IsOutermost() && !NotifyFidelityFxResize(chain)) {
-        scope.AllowNested();
-    }
-    const HRESULT result = g_fidelityFxResizeBuffers1.Original()(
-        chain, count, width, height, format, flags, nodeMasks, queues);
-    if (SUCCEEDED(result) && queues != nullptr) {
-        // Rebinding per-buffer queues is outside the verified FidelityFX
-        // creation contract. Wait for a new observed proxy registration.
-        ComPtr<ID3D12CommandQueue> oldQueue;
-        AcquireSRWLockExclusive(&g_fidelityFxLock);
-        if (g_fidelityFxSource->proxy == chain) {
-            g_fidelityFxSource->proxy = nullptr;
-            oldQueue.Swap(g_fidelityFxSource->queue);
-        }
-        ReleaseSRWLockExclusive(&g_fidelityFxLock);
-    }
-    return result;
-}
-
-void ObserveFidelityFxStore(SafetyHookContext& context) noexcept {
-    if (context.rax == 0 || context.rbx == 0 || context.rbp < kFidelityFxDescriptorQueueStackOffset) {
-        return;
-    }
-
-    IUnknown* queueObject = nullptr;
-    IUnknown* declaredQueue = nullptr;
-    std::memcpy(&queueObject, reinterpret_cast<const void*>(context.rbx + kKatanaRendererQueueOffset),
-                sizeof(queueObject));
-    std::memcpy(&declaredQueue, reinterpret_cast<const void*>(context.rbp - kFidelityFxDescriptorQueueStackOffset),
-                sizeof(declaredQueue));
-    if (queueObject == nullptr || queueObject != declaredQueue) {
-        return;
-    }
-
-    auto* object = reinterpret_cast<IUnknown*>(context.rax);
-    const auto owner = MethodModule(MethodAddress(object, kPresentSlot));
-    if (!IsGameFidelityFxModule(owner)) {
-        return;
-    }
-
-    ComPtr<IDXGISwapChain3> chain;
-    ComPtr<IUnknown> identity;
-    ComPtr<ID3D12CommandQueue> queue;
-    HWND window = nullptr;
-    if (FAILED(object->QueryInterface(IID_PPV_ARGS(chain.GetAddressOf()))) ||
-        FAILED(chain.As(&identity)) || identity.Get() != static_cast<IUnknown*>(chain.Get()) ||
-        FAILED(queueObject->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) ||
-        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-        FAILED(chain->GetHwnd(&window)) || !IsGameWindow(window)) {
-        return;
-    }
-
-    auto* release = MethodAddress(chain.Get(), kReleaseSlot);
-    auto* present = MethodAddress(chain.Get(), kPresentSlot);
-    auto* resize = MethodAddress(chain.Get(), kResizeBuffersSlot);
-    auto* resize1 = MethodAddress(chain.Get(), kResizeBuffers1Slot);
-    HMODULE pinned = nullptr;
-    if (MethodModule(release) != owner || MethodModule(present) != owner ||
-        MethodModule(resize) != owner || MethodModule(resize1) != owner ||
-        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            static_cast<LPCWSTR>(present), &pinned) || pinned != owner ||
-        !g_fidelityFxRelease.Install(release, &OnFidelityFxRelease) ||
-        !g_fidelityFxPresent.Install(present, &OnFidelityFxPresent) ||
-        !g_fidelityFxResizeBuffers.Install(resize, &OnFidelityFxResizeBuffers) ||
-        !g_fidelityFxResizeBuffers1.Install(resize1, &OnFidelityFxResizeBuffers1)) {
-        Log("Could not attach verified FidelityFX game-facing swapchain hooks.");
-        return;
-    }
-
-    AcquireSRWLockExclusive(&g_fidelityFxLock);
-    g_fidelityFxSource->proxy = identity.Get();
-    g_fidelityFxSource->present = present;
-    ++g_fidelityFxSource->generation;
-    queue.Swap(g_fidelityFxSource->queue);
-    ReleaseSRWLockExclusive(&g_fidelityFxLock);
-    Log("Captured the FidelityFX replacement proxy at Katana's verified creation site.");
-}
-
-void InstallFidelityFxHandoff(std::byte* image) noexcept {
-    if (!MatchesImage(image, 0x1897e10, kFidelityFxDescriptorType) ||
-        !MatchesImage(image, 0x1897e8e, kFidelityFxDescriptorQueue) ||
-        !MatchesImage(image, 0x1897e9f, kFidelityFxDescriptorOutput) ||
-        !MatchesImage(image, 0x1897ed9, kFidelityFxCreateContext) ||
-        !MatchesImage(image, 0x1897f18, kFidelityFxProxyStorage)) {
-        Log("FidelityFX handoff skipped because the Katana swapchain creation instructions differ.");
-        return;
-    }
-
-    try {
-        // The ASI is pinned. Keep the proxy metadata and hook alive until the
-        // process exits so COM releases and edits to code stay out of teardown.
-        g_fidelityFxSource = new FidelityFxSource;
-        auto* hook = new SafetyHookMid(safetyhook::create_mid(image + kFidelityFxStoreRva, &ObserveFidelityFxStore));
-        if (!*hook) {
-            delete hook;
-            Log("Could not hook the Katana FidelityFX replacement store.");
-            return;
-        }
-        Log("Installed the Katana FidelityFX replacement-store hook.");
-    } catch (...) {
-        Log("Could not allocate the Katana FidelityFX replacement-store hook.");
-    }
-}
-#endif
 
 HRESULT STDMETHODCALLTYPE OnCreateSwapChain(
     IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** chain) noexcept {
@@ -867,6 +649,26 @@ bool AttachNativePresentation(CreateFactory createFactory) noexcept {
 
 } // namespace
 
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+bool TrackKatanaSwapchainResize(IDXGISwapChain3* chain) noexcept {
+    const InstallLock lock;
+    if (!InstallResizeMethod<ResizeBuffers>(MethodAddress(chain, kResizeBuffersSlot), &SwapChainHooks::resizeBuffers,
+                                            &ResizeHooks::resizeBuffers, &OnProxyResize<0>, &OnProxyResize<1>) ||
+        !InstallResizeMethod<ResizeBuffers1>(MethodAddress(chain, kResizeBuffers1Slot), &SwapChainHooks::resizeBuffers1,
+                                             &ResizeHooks::resizeBuffers1, &OnProxyResize1<0>, &OnProxyResize1<1>)) {
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
+            Log("Could not monitor resize on Katana's verified game-facing swapchain.");
+        }
+        return false;
+    }
+    // The chain owns its own lifetime. Held source buffers are released by
+    // GameSession before either resize method can reach the tracked chain.
+    g_katanaGameChain.store(chain, std::memory_order_release);
+    return true;
+}
+#endif
+
 bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
     if (game == nullptr || game != GetModuleHandleW(nullptr)) {
         return false;
@@ -886,11 +688,6 @@ bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
         return false;
     }
 
-    g_katanaPresentReturn.store(image + kKatanaPresentDispatchRva + sizeof(kKatanaPresentCall),
-                                std::memory_order_release);
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
-    InstallFidelityFxHandoff(image);
-#endif
     g_katanaAdvanceReturn = image + kKatanaAdvanceCallSetupRva + sizeof(kKatanaAdvanceCallSetup);
     if (!g_advanceKatanaFrame.Install(image + kKatanaAdvanceRva, &OnKatanaFrameAdvance)) {
         Log("Could not hook the Katana frame advance routine for the exact D3D12 queue.");
@@ -929,10 +726,6 @@ bool InstallDxgiHooks() noexcept {
         Log("Could not attach native DXGI presentation hooks to existing swapchains.");
     }
     return factoryInstalled || nativeInstalled;
-}
-
-bool IsKatanaGamePresent() noexcept {
-    return g_nativeGamePresent;
 }
 
 } // namespace dwvr

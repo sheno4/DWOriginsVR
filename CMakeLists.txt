@@ -54,7 +54,11 @@ if(DWORIGINSVR_EXPERIMENTAL_STEREO)
         EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(safetyhook)
-    target_sources(DWOriginsVR PRIVATE src/katana_stereo.cpp src/katana_stereo_hooks.cpp)
+    target_sources(DWOriginsVR PRIVATE
+        src/katana_present_source.cpp
+        src/katana_stereo.cpp
+        src/katana_stereo_hooks.cpp
+    )
     target_compile_definitions(DWOriginsVR PRIVATE
         DWORIGINSVR_EXPERIMENTAL_STEREO
         DWORIGINSVR_KATANA_UNITS_PER_METRE=${DWORIGINSVR_KATANA_UNITS_PER_METRE}

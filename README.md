@@ -7,7 +7,7 @@
 首个提交是渲染和相机诊断原型。支持的调查对象为 Steam Build `21711288`，对应 `DWORIGINS.exe` 文件版本 `1.0.1.2`。模块按可执行文件 SHA-256 验证这个构建。
 
 - DXGI 接入用于识别游戏的 Direct3D 12 交换链和实际提交队列。OpenXR 会话复用该设备与队列，读取预测显示时刻的头部姿态、双眼姿态和视场角。
-- 已在此构建的后处理中定位原生视投影矩阵的读取点。桌面诊断自动记录可观测的渲染视图及 DXGI 呈现时间线。战场主视图与世界几何绘制的关系、剔除视锥和左右眼独立绘制入口仍在调查。
+- 已定位战场主视图的构造、剔除视锥和后处理读取位置。桌面诊断自动记录渲染视图及 DXGI 呈现时间线。
 - 实验版在原生视图构造前合成每眼相机，让游戏在相邻帧轮流绘制左右眼。已通过编译和离线矩阵验证。游戏内实际双眼提交、帧对应关系和战场舒适性仍需头显验证。
 
 相机结构、地址和单次日志采集范围见 [游戏相机静态分析](docs/katana-camera.md)。
@@ -25,9 +25,9 @@ cmake --build build --config Release --target DWOriginsVR
 
 ## 实验双眼版本
 
-构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。首测可以关闭帧生成，避免桌面镜像对交替的左右眼做插帧。
+构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 
-实验路径只为相机注册和后续取用均匹配的帧提交眼图，并在引擎的 Present 入口使用已验证的游戏 DIRECT 队列和原始渲染缓冲区。AMD 交换链代理的桌面输出由其内部呈现队列处理，实验路径取用代理交给游戏的原始缓冲区。源格式与 OpenXR 交换链不同时，支持将 SDR 游戏画面转换到兼容的 OpenXR 格式。两只眼的有效交替画面齐备后才提交 OpenXR 投影层。游戏继续读取原版手柄和键鼠。[AMD 交换链的游戏缓冲区实现](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L1520-L1540)
+实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。源格式与 OpenXR 交换链不同时，支持将 SDR 游戏画面转换到兼容的 OpenXR 格式。两只眼的有效交替画面齐备后才提交 OpenXR 投影层。
 
 ## 桌面相机采样
 

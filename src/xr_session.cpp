@@ -167,6 +167,7 @@ struct XrSession::Impl {
     bool canSubmit{};
     bool submissionInitialized{};
     bool loggedStereo{};
+    std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
     std::optional<EyeFrame> pendingEye;
@@ -467,6 +468,7 @@ void XrSession::Impl::Close() {
     canSubmit = false;
     submissionInitialized = false;
     loggedStereo = false;
+    loggedCopiedEyes = 0;
     spaceChange.reset();
     nextEye = 0;
     retryAfter = Clock::now() + kRetryDelay;
@@ -766,6 +768,12 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
         const auto eyeIndex = pendingEye->eye;
         auto& eye = eyes[eyeIndex];
         if (CopyEye(eye, renderedEye)) {
+            const auto eyeBit = 1U << eyeIndex;
+            if ((loggedCopiedEyes & eyeBit) == 0) {
+                loggedCopiedEyes |= eyeBit;
+                Log(eyeIndex == 0 ? "Copied a game-rendered left eye to OpenXR."
+                                  : "Copied a game-rendered right eye to OpenXR.");
+            }
             eye.view = pendingEye->views[eyeIndex];
             eye.displayTime = info.displayTime;
             nextEye = eyeIndex ^ 1U;
@@ -787,8 +795,6 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye) {
                 info.layers = &layer;
             }
         }
-    } else {
-        ClearHistory();
     }
 
     frameBegun = false;
