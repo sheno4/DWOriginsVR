@@ -15,23 +15,25 @@
 namespace dwvr {
 namespace {
 
-// These sites publish a view package, attach a graph to an individual view,
-// and bind the named postprocess inputs, respectively.
 constexpr std::size_t kPublishRva = 0x1ad8535;
+constexpr std::size_t kDrawMaskRva = 0x1d0148a;
 constexpr std::size_t kAttachGraphRva = 0x1d02fbb;
-constexpr std::size_t kBindInputsRva = 0x1fd36fa;
-constexpr std::size_t kNameInputsRva = 0x1fd3dae;
+constexpr std::size_t kInputReferencesRva = 0x1fcf736;
+constexpr std::size_t kResolveInputsRva = 0x1fd05b2;
 constexpr std::uint8_t kPublishBytes[]{
     0x4c, 0x8b, 0xb6, 0x10, 0x86, 0x01, 0x00, 0x4d, 0x8d, 0xae, 0x58, 0x01, 0x00, 0x00,
+};
+constexpr std::uint8_t kDrawMaskBytes[]{
+    0x89, 0x5c, 0x24, 0x50, 0x8b, 0xc3, 0x89, 0x5c, 0x24, 0x60,
 };
 constexpr std::uint8_t kAttachGraphBytes[]{
     0x48, 0x89, 0x9e, 0xf0, 0x3c, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x10, 0x01, 0x00, 0x00,
 };
-constexpr std::uint8_t kBindInputsBytes[]{
-    0x80, 0x7d, 0x86, 0x00, 0x4c, 0x8d, 0x8d, 0x80, 0x02, 0x00, 0x00,
+constexpr std::uint8_t kInputReferencesBytes[]{
+    0x48, 0x89, 0x5d, 0xa8, 0x48, 0x89, 0x85, 0xa8, 0x00, 0x00, 0x00,
 };
-constexpr std::uint8_t kNameInputsBytes[]{
-    0x48, 0x89, 0x85, 0xc8, 0x3c, 0x00, 0x00, 0x48, 0x8d, 0x05, 0xe4, 0x9d, 0x56, 0x01,
+constexpr std::uint8_t kResolveInputsBytes[]{
+    0x49, 0x8d, 0x86, 0xc8, 0x02, 0x00, 0x00, 0x33, 0xdb, 0x48, 0x8b, 0xc8,
 };
 
 constexpr std::size_t kViewArray = 0x158;
@@ -59,6 +61,7 @@ struct RenderSnapshot {
     std::uint64_t generation = 0;
     ULONGLONG publishedAt = 0;
     std::uint32_t cullMask = 0;
+    std::uint32_t drawMask = 0;
     std::uint32_t graphMask = 0;
     std::array<ViewTrace, kSlots.size()> views{};
 };
@@ -69,8 +72,8 @@ std::array<RenderSnapshot, 8> snapshots{};
 std::size_t nextSnapshot = 0;
 std::uint64_t generation = 0;
 std::array<ULONGLONG, kSlots.size()> lastGraphReport{};
-std::array<ULONGLONG, kSlots.size()> lastBindReport{};
-std::array<ULONGLONG, kSlots.size()> lastInputReport{};
+std::array<ULONGLONG, kSlots.size()> lastReferenceReport{};
+std::array<ULONGLONG, kSlots.size()> lastResolvedReport{};
 
 template <typename T>
 T Read(Address address) noexcept {
@@ -125,6 +128,17 @@ void ObservePublish(SafetyHookContext& context) noexcept {
     ReleaseSRWLockExclusive(&traceLock);
 }
 
+void ObserveDrawMask(SafetyHookContext& context) noexcept {
+    if (!active.load(std::memory_order_acquire) || context.rdi == 0 ||
+        !TryAcquireSRWLockExclusive(&traceLock)) {
+        return;
+    }
+    if (auto* snapshot = FindSnapshot(context.rdi)) {
+        snapshot->drawMask = static_cast<std::uint32_t>(context.rbx);
+    }
+    ReleaseSRWLockExclusive(&traceLock);
+}
+
 void ObserveGraph(SafetyHookContext& context) noexcept {
     if (!active.load(std::memory_order_acquire) || context.rsi == 0 ||
         context.rsp == 0 || context.rbx == 0) {
@@ -146,12 +160,13 @@ void ObserveGraph(SafetyHookContext& context) noexcept {
             view.viewMatrix = Read<MatrixBits>(context.rsi + kViewMatrix);
             snapshot->graphMask |= 1u << kSlots[i];
             if (ShouldReport(now, lastGraphReport[i])) {
-                char message[220]{};
+                char message[240]{};
                 std::snprintf(message, sizeof(message),
-                              "Katana view graph slot=%u generation=%llu package=%p view=%p graph=%p cull_mask=%08X.",
+                              "Katana view graph slot=%u generation=%llu package=%p view=%p graph=%p "
+                              "cull_mask=%08X draw_mask=%08X.",
                               kSlots[i], static_cast<unsigned long long>(snapshot->generation),
                               reinterpret_cast<void*>(package), reinterpret_cast<void*>(view.view),
-                              reinterpret_cast<void*>(view.graph), snapshot->cullMask);
+                              reinterpret_cast<void*>(view.graph), snapshot->cullMask, snapshot->drawMask);
                 Log(message);
             }
         }
@@ -159,7 +174,7 @@ void ObserveGraph(SafetyHookContext& context) noexcept {
     ReleaseSRWLockExclusive(&traceLock);
 }
 
-void ReportInputs(Address frameBase, const char* path, Address color, Address depth, Address auxiliary,
+void ReportInputs(Address frameBase, const char* path, Address color, Address depth, Address previousDepthRef,
                   std::array<ULONGLONG, kSlots.size()>& lastReport) noexcept {
     const auto slot = Read<std::uint32_t>(frameBase - 0x78);
     const auto package = Read<Address>(frameBase - 0x30);
@@ -180,31 +195,33 @@ void ReportInputs(Address frameBase, const char* path, Address color, Address de
         char message[320]{};
         std::snprintf(message, sizeof(message),
                       "Katana %s slot=%u generation=%llu graph_match=%u graph_mask=%08X "
-                      "package=%p view=%p color=%p depth=%p auxiliary=%p far=%.0f.",
+                      "package=%p view=%p color=%p depth=%p previous_depth_ref=%p far=%.0f.",
                       path, slot, static_cast<unsigned long long>(current ? snapshot->generation : 0),
                       static_cast<unsigned>(matches), current ? snapshot->graphMask : 0,
                       reinterpret_cast<void*>(package), reinterpret_cast<void*>(source),
                       reinterpret_cast<void*>(color), reinterpret_cast<void*>(depth),
-                      reinterpret_cast<void*>(auxiliary),
+                      reinterpret_cast<void*>(previousDepthRef),
                       Read<float>(copy + kFarPlane));
         Log(message);
     }
     ReleaseSRWLockExclusive(&traceLock);
 }
 
-void ObserveBoundInputs(SafetyHookContext& context) noexcept {
-    if (active.load(std::memory_order_acquire) && context.rbp != 0 &&
+void ObserveInputReferences(SafetyHookContext& context) noexcept {
+    if (active.load(std::memory_order_acquire) && context.rbp != 0 && context.r14 != 0 &&
         Read<std::uint8_t>(context.rbp - 0x7a) != 0) {
-        ReportInputs(context.rbp, "inputs (previous depth)", Read<Address>(context.rbp - 0x70),
-                     Read<Address>(context.rbp - 0x50), context.rbx, lastBindReport);
+        ReportInputs(context.rbp, "input references", Read<Address>(context.r14 + 0x48),
+                     Read<Address>(context.r14 + 0x50), Read<Address>(context.r14 + 0x78),
+                     lastReferenceReport);
     }
 }
 
-void ObserveNamedInputs(SafetyHookContext& context) noexcept {
-    if (active.load(std::memory_order_acquire) && context.rbp != 0) {
-        ReportInputs(context.rbp, "inputs (normal)", Read<Address>(context.rbp + 0x3c60),
-                     Read<Address>(context.rbp + 0x3c98), Read<Address>(context.rbp + 0x3cc0),
-                     lastInputReport);
+void ObserveResolvedInputs(SafetyHookContext& context) noexcept {
+    if (active.load(std::memory_order_acquire) && context.rbp != 0 && context.r14 != 0 &&
+        Read<std::uint8_t>(context.rbp - 0x7a) != 0) {
+        ReportInputs(context.rbp, "resolved inputs", Read<Address>(context.rbp - 0x70),
+                     Read<Address>(context.rbp - 0x50), Read<Address>(context.r14 + 0x78),
+                     lastResolvedReport);
     }
 }
 
@@ -216,9 +233,10 @@ struct ProbeSite {
 
 constexpr std::array kSites{
     ProbeSite{kPublishRva, kPublishBytes, &ObservePublish},
+    ProbeSite{kDrawMaskRva, kDrawMaskBytes, &ObserveDrawMask},
     ProbeSite{kAttachGraphRva, kAttachGraphBytes, &ObserveGraph},
-    ProbeSite{kBindInputsRva, kBindInputsBytes, &ObserveBoundInputs},
-    ProbeSite{kNameInputsRva, kNameInputsBytes, &ObserveNamedInputs},
+    ProbeSite{kInputReferencesRva, kInputReferencesBytes, &ObserveInputReferences},
+    ProbeSite{kResolveInputsRva, kResolveInputsBytes, &ObserveResolvedInputs},
 };
 
 }
