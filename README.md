@@ -25,9 +25,9 @@ cmake --build build --config Release --target DWOriginsVR
 
 ## 实验双眼版本
 
-构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。首轮头显验证使用游戏原生呈现链，游戏画质设置中的帧生成需要关闭。
+构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。首测可以关闭帧生成，避免桌面镜像对交替的左右眼做插帧。
 
-实验路径只为相机注册和后续取用均匹配的帧提交眼图，并要求在游戏的原生 Present 调用处取得已验证的 DIRECT 队列。两只眼的有效交替画面齐备后才提交 OpenXR 投影层。游戏继续读取原版手柄和键鼠。
+实验路径只为相机注册和后续取用均匹配的帧提交眼图，并在引擎的 Present 入口使用已验证的游戏 DIRECT 队列和原始渲染缓冲区。AMD 交换链代理的桌面输出由其内部呈现队列处理，实验路径取用代理交给游戏的原始缓冲区。源格式与 OpenXR 交换链不同时，支持将 SDR 游戏画面转换到兼容的 OpenXR 格式。两只眼的有效交替画面齐备后才提交 OpenXR 投影层。游戏继续读取原版手柄和键鼠。[AMD 交换链的游戏缓冲区实现](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L1520-L1540)
 
 ## 桌面相机采样
 

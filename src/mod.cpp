@@ -225,6 +225,16 @@ void Initialize() {
 }
 
 void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+    // Desktop timing may observe the downstream chain of a frame generation
+    // proxy. Its selection is independent of the confirmed game-facing buffer.
+    ObservePresentation(swapchain, queue);
+    if (queue == nullptr || !IsKatanaGamePresent()) {
+        return;
+    }
+    static std::atomic<std::uint64_t> gamePresents{};
+    const auto present = gamePresents.fetch_add(1, std::memory_order_relaxed) + 1;
+#else
     if (!ObservePresentation(swapchain, queue)) {
         return;
     }
@@ -233,13 +243,7 @@ void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexce
     if (queue == nullptr) {
         return;
     }
-    std::uint64_t present = 0;
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
-    if (!IsKatanaGamePresent()) {
-        return;
-    }
-    static std::atomic<std::uint64_t> nativePresents{};
-    present = nativePresents.fetch_add(1, std::memory_order_relaxed) + 1;
+    constexpr std::uint64_t present = 0;
 #endif
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
         try {

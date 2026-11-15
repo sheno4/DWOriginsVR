@@ -39,6 +39,7 @@ add_library(DWOriginsVR MODULE
     src/game_build.cpp
     src/log.cpp
     src/mod.cpp
+    src/xr_blit.cpp
     src/xr_session.cpp
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")
@@ -61,4 +62,4 @@ if(DWORIGINSVR_EXPERIMENTAL_STEREO)
     target_link_libraries(DWOriginsVR PRIVATE safetyhook::safetyhook)
 endif()
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(DWOriginsVR PRIVATE bcrypt d3d12 dxgi minhook openxr_loader)
+target_link_libraries(DWOriginsVR PRIVATE bcrypt d3d12 d3dcompiler dxgi minhook openxr_loader)

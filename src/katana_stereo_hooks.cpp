@@ -49,6 +49,8 @@ CameraRequest request{};
 bool installed = false;
 bool loggedPrepared = false;
 bool loggedConsumed = false;
+bool loggedCameraRejected = false;
+bool loggedUnmatchedEye = false;
 
 bool MatchesView(const std::byte* view, bool allowProjectionJitter) noexcept {
     if (view == nullptr ||
@@ -88,17 +90,21 @@ void PrepareCamera(SafetyHookContext& context) noexcept {
         // fixed auxiliary cameras in the same run used different values.
         float farPlane = 0.0f;
         std::memcpy(&farPlane, camera + cameraFarOffset, sizeof(farPlane));
-        if (farPlane == 250000.0f &&
-            ApplyKatanaEye({camera, cameraExtent}, request.anchor,
-                           request.frame.views[request.frame.eye], unitsPerMetre)) {
-            request.collection = collection;
-            request.assemblyThread = GetCurrentThreadId();
-            std::memcpy(request.viewMatrix.data(), camera + viewMatrixOffset, request.viewMatrix.size());
-            std::memcpy(request.projection.data(), camera + projectionOffset, sizeof(request.projection));
-            request.phase = Phase::Prepared;
-            if (!loggedPrepared) {
-                loggedPrepared = true;
-                Log("Prepared an OpenXR eye in Katana's unpublished slot 0 camera.");
+        if (farPlane == 250000.0f) {
+            if (ApplyKatanaEye({camera, cameraExtent}, request.anchor,
+                               request.frame.views[request.frame.eye], unitsPerMetre)) {
+                request.collection = collection;
+                request.assemblyThread = GetCurrentThreadId();
+                std::memcpy(request.viewMatrix.data(), camera + viewMatrixOffset, request.viewMatrix.size());
+                std::memcpy(request.projection.data(), camera + projectionOffset, sizeof(request.projection));
+                request.phase = Phase::Prepared;
+                if (!loggedPrepared) {
+                    loggedPrepared = true;
+                    Log("Prepared an OpenXR eye in Katana's unpublished slot 0 camera.");
+                }
+            } else if (!loggedCameraRejected) {
+                loggedCameraRejected = true;
+                Log("Katana slot 0 camera did not satisfy the view or projection checks for the OpenXR eye.");
             }
         }
     }
@@ -156,6 +162,12 @@ bool FinishKatanaStereo(std::uint64_t present) noexcept {
     AcquireSRWLockExclusive(&requestLock);
     const bool matched = request.phase == Phase::ReadByRenderer && request.present == present &&
                          GetTickCount64() <= request.deadline;
+    if (!matched && request.phase >= Phase::Prepared && !loggedUnmatchedEye) {
+        loggedUnmatchedEye = true;
+        Log(request.phase == Phase::Prepared
+                ? "An OpenXR eye was skipped because no matching game view was registered."
+                : "An OpenXR eye was skipped because its registered view did not match the current game frame.");
+    }
     request = {};
     ReleaseSRWLockExclusive(&requestLock);
     return matched;

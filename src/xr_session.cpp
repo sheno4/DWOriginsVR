@@ -1,6 +1,7 @@
 #include "xr_session.hpp"
 
 #include "log.hpp"
+#include "xr_blit.hpp"
 
 #ifndef XR_USE_GRAPHICS_API_D3D12
 #define XR_USE_GRAPHICS_API_D3D12
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 #include <wrl/client.h>
 
@@ -69,6 +71,45 @@ DXGI_FORMAT TypelessFormat(DXGI_FORMAT format) {
     }
 }
 
+struct ColorTransfer {
+    DXGI_FORMAT target;
+    DXGI_FORMAT sourceView = DXGI_FORMAT_UNKNOWN;
+};
+
+std::optional<ColorTransfer> ChooseColorTransfer(DXGI_FORMAT source,
+                                                const std::vector<std::int64_t>& formats) {
+    const auto offered = [&formats](DXGI_FORMAT format) {
+        return std::find(formats.begin(), formats.end(), static_cast<std::int64_t>(format)) != formats.end();
+    };
+    if (source == DXGI_FORMAT_R16G16B16A16_FLOAT && offered(source)) {
+        return ColorTransfer{source};
+    }
+
+    const auto storage = TypelessFormat(source);
+    if (storage != DXGI_FORMAT_B8G8R8A8_TYPELESS && storage != DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+        return std::nullopt;
+    }
+    // The game's 8-bit SDR flip buffers contain sRGB values even when DXGI
+    // allocates an UNORM surface. OpenXR interprets the requested typed format.
+    const bool bgra = storage == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    const auto sourceSrgb = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (offered(sourceSrgb)) {
+        return ColorTransfer{sourceSrgb};
+    }
+
+    const std::array blitTargets{
+        bgra ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+    for (const auto target : blitTargets) {
+        if (offered(target)) {
+            return ColorTransfer{target, sourceSrgb};
+        }
+    }
+    return std::nullopt;
+}
+
 bool HasCopyDimensions(const D3D12_RESOURCE_DESC& desc, std::uint32_t width, std::uint32_t height) {
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width &&
            desc.Height == height && desc.DepthOrArraySize == 1 && desc.MipLevels == 1 &&
@@ -107,6 +148,9 @@ struct XrSession::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT submissionFormat{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT blitSourceView{DXGI_FORMAT_UNKNOWN};
+    XrBlit blit;
     std::uint32_t width{};
     std::uint32_t height{};
     Clock::time_point retryAfter{};
@@ -142,6 +186,8 @@ struct XrSession::Impl {
     bool CreateSwapchains();
     bool CreateEyeSwapchain(EyeSwapchain& eye);
     bool CreateCopyCommands();
+    void RecordDirectCopy(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
+                          ID3D12Resource* source);
     void Close();
     void DrainCopies();
 
@@ -168,6 +214,15 @@ bool XrSession::Impl::Open() {
     instanceInfo.enabledExtensionNames = &extension;
     if (!CheckXr(xrCreateInstance(&instanceInfo, &instance), "xrCreateInstance")) {
         return false;
+    }
+    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
+    if (CheckXr(xrGetInstanceProperties(instance, &runtime), "xrGetInstanceProperties")) {
+        char message[XR_MAX_RUNTIME_NAME_SIZE + 80]{};
+        std::snprintf(message, sizeof(message), "OpenXR runtime %s %u.%u.%u.",
+                      runtime.runtimeName, static_cast<unsigned>(XR_VERSION_MAJOR(runtime.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_MINOR(runtime.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_PATCH(runtime.runtimeVersion)));
+        Log(message);
     }
 
     XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
@@ -269,10 +324,20 @@ bool XrSession::Impl::CreateSwapchains() {
     if (!CheckXr(xrEnumerateSwapchainFormats(session, count, &count, formats.data()), "xrEnumerateSwapchainFormats")) {
         return false;
     }
-    if (std::find(formats.begin(), formats.end(), static_cast<std::int64_t>(format)) == formats.end()) {
-        Log("The OpenXR runtime does not support the game's back-buffer format for direct copy.");
+    std::string offered = "OpenXR offered swapchain DXGI formats:";
+    for (const auto available : formats) {
+        offered += ' ';
+        offered += std::to_string(available);
+    }
+    Log(offered.c_str());
+
+    const auto transfer = ChooseColorTransfer(format, formats);
+    if (!transfer) {
+        Log("The OpenXR runtime has no supported color path for the game back buffer.");
         return false;
     }
+    submissionFormat = transfer->target;
+    blitSourceView = transfer->sourceView;
 
     for (auto& eye : eyes) {
         if (!CreateEyeSwapchain(eye)) {
@@ -284,8 +349,11 @@ bool XrSession::Impl::CreateSwapchains() {
 
 bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye) {
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-    info.format = format;
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    if (blitSourceView == DXGI_FORMAT_UNKNOWN) {
+        info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    }
+    info.format = submissionFormat;
     info.sampleCount = 1;
     info.width = width;
     info.height = height;
@@ -311,8 +379,9 @@ bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye) {
         // OpenXR exposes typed swapchain formats but D3D12 images may have
         // corresponding typeless storage. D3D12 permits same-family copies.
         if (!HasCopyDimensions(desc, width, height) ||
-            (desc.Format != format && desc.Format != TypelessFormat(format))) {
-            Log("An OpenXR swapchain texture is incompatible with the game back buffer.");
+            (desc.Format != submissionFormat && desc.Format != TypelessFormat(submissionFormat)) ||
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
+            Log("An OpenXR swapchain texture is incompatible with the selected color path.");
             return false;
         }
     }
@@ -325,6 +394,11 @@ bool XrSession::Impl::CreateCopyCommands() {
         return false;
     }
     const auto nodeMask = queue->GetDesc().NodeMask;
+    if (blitSourceView != DXGI_FORMAT_UNKNOWN &&
+        !blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
+                         width, height, static_cast<UINT>(copies.size()))) {
+        return false;
+    }
     for (auto& copy : copies) {
         if (!CheckD3D(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                      IID_PPV_ARGS(copy.allocator.GetAddressOf())),
@@ -382,6 +456,9 @@ void XrSession::Impl::Close() {
         instance = XR_NULL_HANDLE;
     }
     copies = {};
+    blit = {};
+    submissionFormat = DXGI_FORMAT_UNKNOWN;
+    blitSourceView = DXGI_FORMAT_UNKNOWN;
     fence.Reset();
     lastFence = 0;
     signalFailed = false;
@@ -553,6 +630,22 @@ XrSession::Impl::CopyCommands* XrSession::Impl::GetCopyCommands() {
     return ready;
 }
 
+void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
+                                     ID3D12Resource* destination, ID3D12Resource* source) {
+    // XR_KHR_D3D12_enable requires RENDER_TARGET when the color image is
+    // handed off in either direction. The game back buffer comes from Present.
+    std::array transitions{
+        Transition(source, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Transition(destination, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+    };
+    commands->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+    commands->CopyResource(destination, source);
+    for (auto& barrier : transitions) {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    }
+    commands->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+}
+
 bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source) {
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
@@ -560,18 +653,13 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         return false;
     }
 
-    // XR_KHR_D3D12_enable requires RENDER_TARGET when the color image is
-    // handed off in either direction. The game back buffer comes from Present.
-    std::array transitions{
-        Transition(source, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        Transition(destination, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-    };
-    commands.list->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
-    commands.list->CopyResource(destination, source);
-    for (auto& barrier : transitions) {
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    if (blitSourceView == DXGI_FORMAT_UNKNOWN) {
+        RecordDirectCopy(commands.list.Get(), destination, source);
+    } else {
+        const auto commandSlot = static_cast<UINT>(&commands - copies.data());
+        blit.Record(commands.list.Get(), commandSlot, destination, source);
     }
-    commands.list->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+
     if (!CheckD3D(commands.list->Close(), "ID3D12GraphicsCommandList::Close")) {
         reopen = true;
         return false;
@@ -648,6 +736,13 @@ bool XrSession::Impl::PrepareStereoSubmission() {
     if (!submissionInitialized) {
         canSubmit = CreateSwapchains() && CreateCopyCommands();
         submissionInitialized = true;
+        if (canSubmit) {
+            char message[180]{};
+            std::snprintf(message, sizeof(message), "OpenXR selected DXGI %u -> %u via %s.",
+                          static_cast<unsigned>(format), static_cast<unsigned>(submissionFormat),
+                          blitSourceView == DXGI_FORMAT_UNKNOWN ? "direct copy" : "color blit");
+            Log(message);
+        }
     }
     return canSubmit;
 }

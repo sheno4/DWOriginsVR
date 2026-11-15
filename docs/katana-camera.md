@@ -50,3 +50,9 @@
 运行早期核实了第一条交换链的提交队列，随后同一窗口切到另一条交换链，队列核对未通过。静态分析在 `0x1897DA0` 找到 AMD 帧生成替换路径，它把 Katana 的游戏队列传给帧生成代理，AMD SDK 实现另建实际呈现队列。实验路径只接收 `0x21FD235` 的直接原生 Present 及由该交换链验证的队列。[AMD 帧生成交换链实现](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L641-L669)
 
 实验版在 `0x1CFFF06` 调用前只改槽位 0 的帧内相机副本，之后由原构造器生成视图和裁剪平面。构造后的对象需通过同一集合和视图矩阵的注册及索引读取检查，才允许与下一次直接原生呈现配对。原生缓冲区的实际每眼归属与 OpenXR 提交仍需实机验证。
+
+## 第一次头显运行
+
+2026 年 11 月 15 日，进程 39028 建立了 OpenXR D3D12 会话，并成功读取了双眼姿态。游戏原生缓冲区为 3840×2160、DXGI 87（BGRA8 UNORM），运行时未提供这一精确格式，因此旧版在创建眼图交换链时停止。相机准备和投影层提交均未发生。游戏随后切换到包装交换链，旧版的原生呈现入口没有接收这一阶段的游戏画面。
+
+修订路径在 OpenXR 提供的格式中选择可兼容的交换链格式。需要跨通道布局时，先复制到可供着色器读取的同格式纹理，再用全屏三角形写入眼图。AMD 代理的 `GetBuffer` 返回用于游戏渲染的替代缓冲区。原生调用在进入代理 Present 前，可以在同一条游戏队列复制这个缓冲区。实际桌面合成和插帧由 AMD 自己的呈现队列完成。[AMD 的游戏缓冲区与 Present 实现](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L1131-L1180) · [AMD 的 GetBuffer](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.3/sdk/src/backends/dx12/FrameInterpolationSwapchain/FrameInterpolationSwapchainDX12.cpp#L1520-L1540)
