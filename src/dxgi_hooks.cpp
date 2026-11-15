@@ -12,6 +12,8 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 namespace dwvr {
 namespace {
@@ -30,6 +32,7 @@ using Present1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const
 using ResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using ResizeBuffers1 = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
+using AdvanceKatanaFrame = void(*)(const void* renderer, std::uint8_t advanceIndex);
 
 // Vtable slots include inherited IUnknown and DXGI methods.
 constexpr std::size_t kCreateSwapChainSlot = 10;
@@ -40,8 +43,51 @@ constexpr std::size_t kPresent1Slot = 22;
 constexpr std::size_t kResizeBuffers1Slot = 39;
 
 constexpr GUID kPresentQueueKey{0x3e6c1687, 0x7bc2, 0x4a18, {0x97, 0xf9, 0xf8, 0xa7, 0x62, 0xee, 0x32, 0x76}};
+constexpr GUID kDesktopChainKey{0x3e330037, 0x92ac, 0x4d68, {0x91, 0xfe, 0xe9, 0xfa, 0x07, 0x77, 0x26, 0xf8}};
+
+// Steam build 21711288. The frame-ending caller passes its renderer in RCX
+// and an index-advance flag in DL, then discards the callee's return registers.
+constexpr std::size_t kKatanaAdvanceRva = 0x21fd9e0;
+constexpr std::size_t kKatanaAdvanceCallSetupRva = 0x21fd253;
+constexpr std::size_t kKatanaRendererQueueOffset = 0x4448;
+constexpr std::size_t kKatanaRendererChainOffset = 0x4450;
+constexpr std::uint8_t kKatanaAdvanceEntry[]{
+    0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40,
+    0x48, 0x8b, 0x05, 0x69, 0x00, 0x97, 0x01, 0x48,
+    0x33, 0xc4, 0x48, 0x89, 0x44, 0x24, 0x38,
+};
+constexpr std::uint8_t kKatanaAdvanceCallSetup[]{
+    0x74, 0x09, 0x4d, 0x85, 0xff, 0x75, 0x04, 0x32, 0xd2, 0xeb, 0x02,
+    0xb2, 0x01, 0x48, 0x8b, 0xcb, 0xe8, 0x78, 0x07, 0x00, 0x00,
+};
+constexpr std::uint8_t kKatanaReadFlag[]{0x48, 0x8b, 0xd9, 0x84, 0xd2, 0x74, 0x12, 0xff, 0xc0};
+constexpr std::uint8_t kKatanaAdvanceReturn[]{0x48, 0x83, 0xc4, 0x40, 0x5f, 0x5e, 0x5d, 0xc3};
+// The queue is supplied during swapchain creation, then used by the frame
+// advance routine as an ID3D12CommandQueue (GetTimestampFrequency, slot 16).
+constexpr std::uint8_t kKatanaQueueForCreation[]{0x48, 0x8b, 0x97, 0x48, 0x44, 0x00, 0x00};
+constexpr std::uint8_t kKatanaQueueUse[]{
+    0x48, 0x8b, 0x8b, 0x48, 0x44, 0x00, 0x00, 0x48, 0x8d, 0x93, 0x10, 0x48, 0x00, 0x00,
+    0x48, 0x8b, 0x01, 0xff, 0x90, 0x80, 0x00, 0x00, 0x00,
+};
+// QueryInterface stores IDXGISwapChain4 at +0x4450, which the native Present
+// branch reads immediately before invoking IDXGISwapChain::Present (slot 8).
+constexpr std::uint8_t kKatanaChainStorage[]{
+    0x4c, 0x8d, 0x87, 0x50, 0x44, 0x00, 0x00, 0x48, 0x8d, 0x15,
+    0x7b, 0x31, 0x30, 0x01, 0x48, 0x8b, 0x01, 0xff, 0x10,
+};
+constexpr std::uint8_t kKatanaChainInterface[]{
+    0x5a, 0x5d, 0x58, 0x3d, 0x4a, 0xbd, 0x9e, 0x48, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb,
+};
+constexpr std::uint8_t kKatanaPresentCall[]{
+    0x48, 0x8b, 0x8b, 0x50, 0x44, 0x00, 0x00, 0x48, 0x8b, 0x01, 0x44, 0x8b, 0xc6, 0xff, 0x50, 0x40,
+};
 
 SRWLOCK g_installLock = SRWLOCK_INIT;
+std::atomic<HWND> g_bootstrapWindow{};
+std::atomic_flag g_reportedUntagged{};
+std::atomic_flag g_reportedKatanaDeviceMismatch{};
+std::atomic<ULONGLONG> g_nextKatanaCheck{};
+const std::byte* g_katanaAdvanceReturn = nullptr;
 thread_local bool g_inPresent = false;
 thread_local bool g_inResize = false;
 
@@ -63,6 +109,7 @@ public:
     CallbackScope& operator=(const CallbackScope&) = delete;
 
     bool IsOutermost() const noexcept { return outermost_; }
+    void AllowNested() noexcept { if (outermost_) active_ = false; }
 
 private:
     bool& active_;
@@ -73,11 +120,17 @@ template <typename Function>
 class Hook {
 public:
     bool Install(void* target, Function detour) noexcept {
+        const InstallLock lock;
+        return InstallLocked(target, detour);
+    }
+
+    bool MatchesLocked(void* target) const noexcept { return target != nullptr && target == target_; }
+
+    bool InstallLocked(void* target, Function detour) noexcept {
         if (target == nullptr) {
             return false;
         }
 
-        const InstallLock lock;
         if (target_ != nullptr) {
             // An alternate implementation cannot use this entry's trampoline.
             return target == target_;
@@ -110,24 +163,34 @@ Hook<CreateFactory> g_createFactory1;
 Hook<CreateFactory2> g_createFactory2;
 Hook<CreateSwapChain> g_createSwapChain;
 Hook<CreateSwapChainForHwnd> g_createSwapChainForHwnd;
-Hook<Present> g_present;
-Hook<Present1> g_present1;
-Hook<ResizeBuffers> g_resizeBuffers;
-Hook<ResizeBuffers1> g_resizeBuffers1;
+Hook<AdvanceKatanaFrame> g_advanceKatanaFrame;
+
+struct SwapChainHooks {
+    Hook<Present> present;
+    Hook<Present1> present1;
+    Hook<ResizeBuffers> resizeBuffers;
+    Hook<ResizeBuffers1> resizeBuffers1;
+};
+
+SwapChainHooks g_nativeHooks;
+SwapChainHooks g_factoryHooks;
+
+template <bool Native>
+SwapChainHooks& ChainHooks() noexcept {
+    if constexpr (Native) {
+        return g_nativeHooks;
+    } else {
+        return g_factoryHooks;
+    }
+}
 
 void* MethodAddress(void* object, std::size_t slot) noexcept {
     return (*static_cast<void***>(object))[slot];
 }
 
-bool IsGameCaller(void* caller) noexcept {
-    HMODULE callerModule = nullptr;
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                              static_cast<LPCWSTR>(caller), &callerModule) &&
-           callerModule == GetModuleHandleW(nullptr);
-}
-
 bool IsGameWindow(HWND window) noexcept {
-    if (window == nullptr || GetAncestor(window, GA_ROOT) != window || GetWindow(window, GW_OWNER) != nullptr) {
+    if (window == nullptr || window == g_bootstrapWindow.load(std::memory_order_relaxed) ||
+        GetAncestor(window, GA_ROOT) != window) {
         return false;
     }
     DWORD owner = 0;
@@ -145,47 +208,75 @@ ComPtr<ID3D12CommandQueue> GetTrackedQueue(IDXGISwapChain* chain) noexcept {
     return queue;
 }
 
-void NotifyPresent(IDXGISwapChain* chain) noexcept {
+bool IsDesktopChain(IDXGISwapChain3* chain) noexcept {
+    UINT verified = 0;
+    UINT size = sizeof(verified);
+    if (SUCCEEDED(chain->GetPrivateData(kDesktopChainKey, &size, &verified)) && verified != 0) {
+        return true;
+    }
+
+    HWND window = nullptr;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(chain->GetHwnd(&window)) || !IsGameWindow(window) ||
+        FAILED(chain->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) {
+        return false;
+    }
+    const UINT desktopChain = 1;
+    chain->SetPrivateData(kDesktopChainKey, sizeof(desktopChain), &desktopChain);
+    return true;
+}
+
+bool NotifyPresent(IDXGISwapChain* chain) noexcept {
     auto queue = GetTrackedQueue(chain);
     ComPtr<IDXGISwapChain3> chain3;
-    if (queue && SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
-        OnGamePresent(chain3.Get(), queue.Get());
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
+        (!queue && !IsDesktopChain(chain3.Get()))) {
+        return false;
     }
+    if (!queue && !g_reportedUntagged.test_and_set(std::memory_order_relaxed)) {
+        Log("Observed an existing game D3D12 swapchain without a verified present queue.");
+    }
+    OnGamePresent(chain3.Get(), queue.Get());
+    return true;
 }
 
 bool NotifyResize(IDXGISwapChain* chain) noexcept {
     ComPtr<IDXGISwapChain3> chain3;
-    if (!GetTrackedQueue(chain) || FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf()))) ||
+        (!GetTrackedQueue(chain) && !IsDesktopChain(chain3.Get()))) {
         return false;
     }
     OnGameResize(chain3.Get());
     return true;
 }
 
+template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags) noexcept {
-    const CallbackScope scope(g_inPresent);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST)) {
-        NotifyPresent(chain);
+    CallbackScope scope(g_inPresent);
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
+        scope.AllowNested();
     }
-    return g_present.Original()(chain, interval, flags);
+    return ChainHooks<Native>().present.Original()(chain, interval, flags);
 }
 
+template <bool Native>
 HRESULT STDMETHODCALLTYPE OnPresent1(
     IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) noexcept {
-    const CallbackScope scope(g_inPresent);
-    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST)) {
-        NotifyPresent(chain);
+    CallbackScope scope(g_inPresent);
+    if (scope.IsOutermost() && !(flags & DXGI_PRESENT_TEST) && !NotifyPresent(chain)) {
+        scope.AllowNested();
     }
-    return g_present1.Original()(chain, interval, flags, parameters);
+    return ChainHooks<Native>().present1.Original()(chain, interval, flags, parameters);
 }
 
+template <bool Native>
 HRESULT STDMETHODCALLTYPE OnResizeBuffers(
     IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
-    const CallbackScope scope(g_inResize);
-    if (scope.IsOutermost()) {
-        NotifyResize(chain);
+    CallbackScope scope(g_inResize);
+    if (scope.IsOutermost() && !NotifyResize(chain)) {
+        scope.AllowNested();
     }
-    return g_resizeBuffers.Original()(chain, count, width, height, format, flags);
+    return ChainHooks<Native>().resizeBuffers.Original()(chain, count, width, height, format, flags);
 }
 
 void UpdatePresentQueues(IDXGISwapChain3* chain, UINT count, IUnknown* const* queues) noexcept {
@@ -217,21 +308,53 @@ void UpdatePresentQueues(IDXGISwapChain3* chain, UINT count, IUnknown* const* qu
     }
 }
 
+template <bool Native>
 HRESULT STDMETHODCALLTYPE OnResizeBuffers1(
     IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
     const UINT* nodeMasks, IUnknown* const* queues) noexcept {
-    const CallbackScope scope(g_inResize);
+    CallbackScope scope(g_inResize);
     const bool tracked = scope.IsOutermost() && NotifyResize(chain);
-    const HRESULT hr = g_resizeBuffers1.Original()(chain, count, width, height, format, flags, nodeMasks, queues);
+    if (!tracked) {
+        scope.AllowNested();
+    }
+    const HRESULT hr = ChainHooks<Native>().resizeBuffers1.Original()(
+        chain, count, width, height, format, flags, nodeMasks, queues);
     if (tracked && SUCCEEDED(hr)) {
         UpdatePresentQueues(chain, count, queues);
     }
     return hr;
 }
 
-void TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexcept {
+template <typename Function>
+bool InstallChainMethod(Hook<Function>& own, Hook<Function>& other, void* target,
+                        Function detour) noexcept {
+    const InstallLock lock;
+    return other.MatchesLocked(target) || own.InstallLocked(target, detour);
+}
+
+template <bool Native>
+bool InstallChainHooks(IDXGISwapChain3* chain) noexcept {
+    auto& own = ChainHooks<Native>();
+    auto& other = ChainHooks<!Native>();
+    const bool present = InstallChainMethod(own.present, other.present, MethodAddress(chain, kPresentSlot),
+                                            static_cast<Present>(&OnPresent<Native>));
+    const bool present1 = InstallChainMethod(own.present1, other.present1, MethodAddress(chain, kPresent1Slot),
+                                             static_cast<Present1>(&OnPresent1<Native>));
+    const bool resize = InstallChainMethod(own.resizeBuffers, other.resizeBuffers,
+                                           MethodAddress(chain, kResizeBuffersSlot),
+                                           static_cast<ResizeBuffers>(&OnResizeBuffers<Native>));
+    const bool resize1 = InstallChainMethod(own.resizeBuffers1, other.resizeBuffers1,
+                                            MethodAddress(chain, kResizeBuffers1Slot),
+                                            static_cast<ResizeBuffers1>(&OnResizeBuffers1<Native>));
+    if constexpr (Native) {
+        return present || present1;
+    }
+    return present && present1 && resize && resize1;
+}
+
+bool TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexcept {
     if (!IsGameWindow(window) || device == nullptr || chain == nullptr) {
-        return;
+        return false;
     }
 
     ComPtr<ID3D12CommandQueue> queue;
@@ -239,36 +362,97 @@ void TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexce
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) ||
         queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
         FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
-        return;
+        return false;
     }
 
     HWND actualWindow = nullptr;
     if (FAILED(chain3->GetHwnd(&actualWindow)) || actualWindow != window) {
-        return;
+        return false;
+    }
+    if (GetTrackedQueue(chain3.Get()).Get() == queue.Get()) {
+        return true;
     }
 
-    if (!g_present.Install(MethodAddress(chain3.Get(), kPresentSlot), &OnPresent) ||
-        !g_resizeBuffers.Install(MethodAddress(chain3.Get(), kResizeBuffersSlot), &OnResizeBuffers) ||
-        !g_present1.Install(MethodAddress(chain3.Get(), kPresent1Slot), &OnPresent1) ||
-        !g_resizeBuffers1.Install(MethodAddress(chain3.Get(), kResizeBuffers1Slot), &OnResizeBuffers1)) {
+    if (!InstallChainHooks<false>(chain3.Get())) {
         Log("Could not attach DXGI present and resize hooks to this swapchain.");
-        return;
+        return false;
     }
 
     // DXGI holds the queue for exactly the lifetime of this chain. Other chains
     // can share this implementation without being treated as game render targets.
     if (FAILED(chain3->SetPrivateDataInterface(kPresentQueueKey, queue.Get()))) {
         Log("Could not associate the game swapchain with its D3D12 command queue.");
-        return;
+        return false;
     }
     Log("Captured a game D3D12 swapchain and its direct command queue.");
+    return true;
+}
+
+bool UsesSameDevice(IDXGISwapChain3* chain, ID3D12CommandQueue* queue) noexcept {
+    ComPtr<ID3D12Device> swapchainDevice;
+    ComPtr<ID3D12Device> queueDevice;
+    ComPtr<IUnknown> swapchainIdentity;
+    ComPtr<IUnknown> queueIdentity;
+    return SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(swapchainDevice.GetAddressOf()))) &&
+           SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(queueDevice.GetAddressOf()))) &&
+           SUCCEEDED(swapchainDevice.As(&swapchainIdentity)) &&
+           SUCCEEDED(queueDevice.As(&queueIdentity)) &&
+           swapchainIdentity.Get() == queueIdentity.Get();
+}
+
+void ObserveKatanaQueue(const void* renderer) noexcept {
+    const ULONGLONG now = GetTickCount64();
+    auto next = g_nextKatanaCheck.load(std::memory_order_relaxed);
+    if (now < next || !g_nextKatanaCheck.compare_exchange_strong(next, now + 1000, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const auto* fields = static_cast<const std::byte*>(renderer);
+    IUnknown* queueObject = nullptr;
+    IUnknown* chainObject = nullptr;
+    std::memcpy(&queueObject, fields + kKatanaRendererQueueOffset, sizeof(queueObject));
+    std::memcpy(&chainObject, fields + kKatanaRendererChainOffset, sizeof(chainObject));
+    if (queueObject == nullptr || chainObject == nullptr) {
+        return;
+    }
+
+    ComPtr<IDXGISwapChain3> chain;
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(chainObject->QueryInterface(IID_PPV_ARGS(chain.GetAddressOf()))) ||
+        FAILED(queueObject->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || GetTrackedQueue(chain.Get()).Get() == queue.Get()) {
+        return;
+    }
+    if (!UsesSameDevice(chain.Get(), queue.Get())) {
+        if (!g_reportedKatanaDeviceMismatch.test_and_set(std::memory_order_relaxed)) {
+            Log("Katana queue handoff could not verify a shared D3D12 device.");
+        }
+        return;
+    }
+
+    HWND window = nullptr;
+    if (SUCCEEDED(chain->GetHwnd(&window)) && TrackSwapChain(queue.Get(), chain.Get(), window)) {
+        Log("Verified the existing Katana swapchain and its direct queue from the frame-ending renderer.");
+    }
+}
+
+void OnKatanaFrameAdvance(const void* renderer, std::uint8_t advanceIndex) noexcept {
+    if (renderer != nullptr && _ReturnAddress() == g_katanaAdvanceReturn) {
+        ObserveKatanaQueue(renderer);
+    }
+    g_advanceKatanaFrame.Original()(renderer, advanceIndex);
+}
+
+template <std::size_t Size>
+bool MatchesImage(const std::byte* image, std::size_t rva,
+                  const std::uint8_t (&expected)[Size]) noexcept {
+    return std::memcmp(image + rva, expected, Size) == 0;
 }
 
 HRESULT STDMETHODCALLTYPE OnCreateSwapChain(
     IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** chain) noexcept {
-    const bool game = IsGameCaller(_ReturnAddress());
     const HRESULT hr = g_createSwapChain.Original()(factory, device, desc, chain);
-    if (game && SUCCEEDED(hr) && desc != nullptr && chain != nullptr) {
+    if (SUCCEEDED(hr) && desc != nullptr && chain != nullptr) {
         TrackSwapChain(device, *chain, desc->OutputWindow);
     }
     return hr;
@@ -277,9 +461,8 @@ HRESULT STDMETHODCALLTYPE OnCreateSwapChain(
 HRESULT STDMETHODCALLTYPE OnCreateSwapChainForHwnd(
     IDXGIFactory2* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** chain) noexcept {
-    const bool game = IsGameCaller(_ReturnAddress());
     const HRESULT hr = g_createSwapChainForHwnd.Original()(factory, device, window, desc, fullscreen, output, chain);
-    if (game && SUCCEEDED(hr) && chain != nullptr) {
+    if (SUCCEEDED(hr) && chain != nullptr) {
         TrackSwapChain(device, *chain, window);
     }
     return hr;
@@ -305,33 +488,106 @@ void HookFactory(IUnknown* factory) noexcept {
 }
 
 HRESULT WINAPI OnCreateFactory(REFIID iid, void** factory) noexcept {
-    const bool game = IsGameCaller(_ReturnAddress());
     const HRESULT hr = g_createFactory.Original()(iid, factory);
-    if (game && SUCCEEDED(hr) && factory != nullptr) {
+    if (SUCCEEDED(hr) && factory != nullptr) {
         HookFactory(static_cast<IUnknown*>(*factory));
     }
     return hr;
 }
 
 HRESULT WINAPI OnCreateFactory1(REFIID iid, void** factory) noexcept {
-    const bool game = IsGameCaller(_ReturnAddress());
     const HRESULT hr = g_createFactory1.Original()(iid, factory);
-    if (game && SUCCEEDED(hr) && factory != nullptr) {
+    if (SUCCEEDED(hr) && factory != nullptr) {
         HookFactory(static_cast<IUnknown*>(*factory));
     }
     return hr;
 }
 
 HRESULT WINAPI OnCreateFactory2(UINT flags, REFIID iid, void** factory) noexcept {
-    const bool game = IsGameCaller(_ReturnAddress());
     const HRESULT hr = g_createFactory2.Original()(flags, iid, factory);
-    if (game && SUCCEEDED(hr) && factory != nullptr) {
+    if (SUCCEEDED(hr) && factory != nullptr) {
         HookFactory(static_cast<IUnknown*>(*factory));
     }
     return hr;
 }
 
+bool BootstrapNativeChain(CreateFactory createFactory, HWND window) noexcept {
+    ComPtr<IDXGIFactory2> factory;
+    ComPtr<ID3D12Device> device;
+    if (createFactory == nullptr ||
+        FAILED(createFactory(IID_PPV_ARGS(factory.GetAddressOf()))) ||
+        FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        return false;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())))) {
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = 16;
+    desc.Height = 16;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    ComPtr<IDXGISwapChain1> chain;
+    ComPtr<IDXGISwapChain3> chain3;
+    return SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr,
+                                                      chain.GetAddressOf())) &&
+           SUCCEEDED(chain.As(&chain3)) && InstallChainHooks<true>(chain3.Get());
+}
+
+bool AttachNativePresentation(CreateFactory createFactory) noexcept {
+    const HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                         L"STATIC", L"", WS_POPUP, 0, 0, 16, 16,
+                                         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (window == nullptr) {
+        return false;
+    }
+    g_bootstrapWindow.store(window, std::memory_order_relaxed);
+    const bool installed = BootstrapNativeChain(createFactory, window);
+    DestroyWindow(window);
+    g_bootstrapWindow.store(nullptr, std::memory_order_relaxed);
+    return installed;
+}
+
 } // namespace
+
+bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
+    if (game == nullptr || game != GetModuleHandleW(nullptr)) {
+        return false;
+    }
+
+    auto* image = reinterpret_cast<std::byte*>(game);
+    if (!MatchesImage(image, kKatanaAdvanceRva, kKatanaAdvanceEntry) ||
+        !MatchesImage(image, kKatanaAdvanceCallSetupRva, kKatanaAdvanceCallSetup) ||
+        !MatchesImage(image, 0x21fda02, kKatanaReadFlag) ||
+        !MatchesImage(image, 0x21fdbf0, kKatanaAdvanceReturn) ||
+        !MatchesImage(image, 0x21ec8d8, kKatanaQueueForCreation) ||
+        !MatchesImage(image, 0x21fdb05, kKatanaQueueUse) ||
+        !MatchesImage(image, 0x21eca17, kKatanaChainStorage) ||
+        !MatchesImage(image, 0x34efba0, kKatanaChainInterface) ||
+        !MatchesImage(image, 0x21fd228, kKatanaPresentCall)) {
+        Log("Katana queue handoff skipped because the renderer instruction checks differ from build 21711288.");
+        return false;
+    }
+
+    g_katanaAdvanceReturn = image + kKatanaAdvanceCallSetupRva + sizeof(kKatanaAdvanceCallSetup);
+    if (!g_advanceKatanaFrame.Install(image + kKatanaAdvanceRva, &OnKatanaFrameAdvance)) {
+        Log("Could not hook the Katana frame advance routine for the exact D3D12 queue.");
+        return false;
+    }
+    Log("Installed the Katana frame advance hook for existing D3D12 swapchains.");
+    return true;
+}
 
 bool InstallDxgiHooks() noexcept {
     HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
@@ -346,16 +602,24 @@ bool InstallDxgiHooks() noexcept {
 
     const bool factory0 = g_createFactory.Install(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory")),
                                                    &OnCreateFactory);
-    const bool factory1 = g_createFactory1.Install(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")),
-                                                    &OnCreateFactory1);
+    const auto createFactory1 = reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    const bool factory1 = g_createFactory1.Install(reinterpret_cast<void*>(createFactory1), &OnCreateFactory1);
     const bool factory2 = g_createFactory2.Install(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory2")),
                                                     &OnCreateFactory2);
-    if (!(factory0 || factory1 || factory2)) {
+    const bool factoryInstalled = factory0 || factory1 || factory2;
+    if (factoryInstalled) {
+        Log("DXGI factory hooks installed for exact D3D12 present queues.");
+    } else {
         Log("Could not hook DXGI factory creation.");
-        return false;
     }
-    Log("DXGI factory hooks installed. Waiting for the game's D3D12 swapchain.");
-    return true;
+
+    const bool nativeInstalled = AttachNativePresentation(createFactory1);
+    if (nativeInstalled) {
+        Log("Native DXGI presentation hooks installed for existing swapchains.");
+    } else {
+        Log("Could not attach native DXGI presentation hooks to existing swapchains.");
+    }
+    return factoryInstalled || nativeInstalled;
 }
 
 } // namespace dwvr

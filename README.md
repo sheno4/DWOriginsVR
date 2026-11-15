@@ -21,7 +21,7 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --target DWOriginsVR
 ```
 
-默认 Visual Studio 生成器输出 `build/Release/DWOriginsVR.asi`。默认构建使用桌面诊断模式，模块入口兼容调用 `InitializeASI` 的 Ultimate ASI Loader。仅在验证 OpenXR 接入时启用配置项 `DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS`。DXGI 呈现记录取决于加载器能否在游戏创建交换链前运行。
+默认 Visual Studio 生成器输出 `build/Release/DWOriginsVR.asi`。默认构建使用桌面诊断模式，模块入口兼容调用 `InitializeASI` 的 Ultimate ASI Loader。仅在验证 OpenXR 接入时启用配置项 `DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS`。桌面诊断也会尝试观测注入前已创建的 DX12 交换链。OpenXR 会话要求捕获该交换链的真实提交队列。
 
 ## 桌面相机采样
 

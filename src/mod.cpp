@@ -178,12 +178,18 @@ void Initialize() {
     gameSession.store(new GameSession, std::memory_order_release);
 #endif
     InstallDxgiHooks();
+    InstallKatanaQueueHandoff(game);
 }
 
 }
 
 void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
     if (!ObservePresentation(swapchain, queue)) {
+        return;
+    }
+    // An already-created native swapchain can supply timing without exposing
+    // the command queue required for OpenXR's graphics binding.
+    if (queue == nullptr) {
         return;
     }
     if (auto* session = gameSession.load(std::memory_order_acquire)) {

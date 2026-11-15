@@ -25,6 +25,8 @@ constexpr std::size_t refreshCallerRva = 0x1fd0598;
 constexpr std::size_t copyViewRva = 0x9d05a0;
 constexpr std::size_t directCopyCallerRva = 0x1fcf6f2;
 constexpr std::size_t refreshCopyCallerRva = 0x9d762b;
+constexpr std::size_t registerViewRva = 0x1d133c0;
+constexpr std::size_t registerCallerRva = 0x1cfff29;
 constexpr std::size_t viewMatrixOffset = 0x80;
 constexpr std::size_t viewProjectionOffset = 0x100;
 constexpr std::size_t viewFlagsOffset = 0x158;
@@ -42,6 +44,10 @@ constexpr std::array<std::uint8_t, 10> copyEntry{
 };
 constexpr std::array<std::uint8_t, 5> directCopyCall{0xe8, 0xa9, 0x0e, 0xa0, 0xfe};
 constexpr std::array<std::uint8_t, 5> refreshCopyCall{0xe8, 0x70, 0x8f, 0xff, 0xff};
+constexpr std::array<std::uint8_t, 11> registerEntry{
+    0x8b, 0xc2, 0x4c, 0x89, 0x84, 0xc1, 0x58, 0x01, 0x00, 0x00, 0xc3,
+};
+constexpr std::array<std::uint8_t, 5> registerCall{0xe8, 0x92, 0x34, 0x01, 0x00};
 constexpr std::uint32_t unknownIndex = 32;
 
 using Matrix = std::array<float, 16>;
@@ -65,8 +71,9 @@ using PopulateParameters = std::uint8_t (*)(void* settings, void* context, void*
                                             const void* extra);
 using RefreshView = std::uint8_t (*)(void* collection, std::uint32_t index, std::byte* output);
 using CopyView = std::byte* (*)(std::byte* output, const std::byte* source);
+using RegisterView = std::uint32_t (*)(void* collection, std::uint32_t index, const std::byte* view);
 
-enum class ViewPath { DirectCopy, IndexedRefresh, PostprocessOnly };
+enum class ViewPath { DirectCopy, IndexedRefresh, Registered, PostprocessOnly };
 
 struct ViewKey {
     ViewPath path = ViewPath::PostprocessOnly;
@@ -110,10 +117,12 @@ struct ViewCandidate {
 std::atomic<PopulateParameters> originalParameters{};
 std::atomic<RefreshView> originalRefresh{};
 std::atomic<CopyView> originalCopy{};
+std::atomic<RegisterView> originalRegister{};
 const void* cameraReturnAddress{};
 const void* refreshReturnAddress{};
 const void* directCopyReturnAddress{};
 const void* refreshCopyReturnAddress{};
+const void* registerReturnAddress{};
 thread_local ViewOrigin latestOrigin{};
 thread_local RefreshCopy* pendingRefresh{};
 
@@ -131,6 +140,8 @@ const char* NameForPath(ViewPath path) noexcept {
         return "direct_copy";
     case ViewPath::IndexedRefresh:
         return "indexed_refresh";
+    case ViewPath::Registered:
+        return "registered";
     case ViewPath::PostprocessOnly:
         return "postprocess_only";
     }
@@ -328,6 +339,43 @@ std::byte* ObserveCopy(std::byte* output, const std::byte* source) noexcept {
     return result;
 }
 
+std::uint32_t ObserveRegistration(void* collection, std::uint32_t index,
+                                  const std::byte* view) noexcept {
+    const auto original = originalRegister.load(std::memory_order_acquire);
+    const bool fromRenderAssembly = _ReturnAddress() == registerReturnAddress;
+    // The native setter leaves the 32-bit view index in EAX.
+    const auto result = original(collection, index, view);
+    if (fromRenderAssembly && index < unknownIndex && view != nullptr) {
+        RecordObservation({ViewPath::Registered, collection, view, index}, view, false);
+    }
+    return result;
+}
+
+void InstallRegistrationProbe(std::byte* image) noexcept {
+    auto* target = image + registerViewRva;
+    const auto* caller = image + registerCallerRva;
+    if (std::memcmp(target, registerEntry.data(), registerEntry.size()) != 0 ||
+        std::memcmp(caller, registerCall.data(), registerCall.size()) != 0) {
+        Log("View registration probe skipped because its entry or call site differs from build 21711288.");
+        return;
+    }
+
+    void* trampoline{};
+    registerReturnAddress = caller + registerCall.size();
+    if (MH_CreateHook(target, reinterpret_cast<void*>(&ObserveRegistration), &trampoline) != MH_OK) {
+        Log("Unable to create the view registration probe.");
+        return;
+    }
+    originalRegister.store(reinterpret_cast<RegisterView>(trampoline), std::memory_order_release);
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        originalRegister.store(nullptr, std::memory_order_release);
+        Log("Unable to enable the view registration probe.");
+        return;
+    }
+    Log("Native view registration probe installed.");
+}
+
 void InstallCopyProbe(std::byte* image) noexcept {
     auto* target = image + copyViewRva;
     const auto* caller = image + directCopyCallerRva;
@@ -438,6 +486,7 @@ bool InstallCameraProbe(HMODULE game) noexcept {
     sprintf_s(message, "Automatic camera trace started. PID=%lu. Time values are ms since hook installation.",
               GetCurrentProcessId());
     Log(message);
+    InstallRegistrationProbe(image);
     InstallCopyProbe(image);
     InstallRefreshProbe(image);
     return true;
