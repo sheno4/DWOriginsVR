@@ -8,7 +8,6 @@
 
 #include <MinHook.h>
 #include <wrl/client.h>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -20,6 +19,47 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
+
+bool ObservePresentation(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    if (FAILED(swapchain->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0) {
+        return false;
+    }
+
+    // DXGI has already filtered to this process's top-level D3D12 windows.
+    // Prefer the largest active chain as the frame timeline for the trace.
+    static SRWLOCK selection = SRWLOCK_INIT;
+    static IDXGISwapChain3* selected = nullptr;
+    static ULONGLONG lastPresent = 0;
+    static uint32_t width = 0;
+    static uint32_t height = 0;
+
+    AcquireSRWLockExclusive(&selection);
+    const auto now = GetTickCount64();
+    if (selected != nullptr && swapchain != selected && now - lastPresent < 2000 &&
+        static_cast<uint64_t>(desc.Width) * desc.Height <= static_cast<uint64_t>(width) * height) {
+        ReleaseSRWLockExclusive(&selection);
+        return false;
+    }
+    const bool changed = swapchain != selected || desc.Width != width || desc.Height != height;
+    selected = swapchain;
+    width = desc.Width;
+    height = desc.Height;
+    lastPresent = now;
+    ReleaseSRWLockExclusive(&selection);
+
+    if (changed) {
+        HWND window{};
+        swapchain->GetHwnd(&window);
+        char message[180]{};
+        sprintf_s(message, "Presentation candidate chain=%p window=%p queue=%p size=%ux%u format=%u.",
+                  static_cast<void*>(swapchain), static_cast<void*>(window), static_cast<void*>(queue),
+                  desc.Width, desc.Height, static_cast<unsigned>(desc.Format));
+        Log(message);
+    }
+    ObserveCameraPresent(desc.Width, desc.Height);
+    return true;
+}
 
 class GameSession {
 public:
@@ -39,12 +79,6 @@ public:
         }
 
         const auto width = static_cast<uint32_t>(desc.Width);
-        if (swapchain_ != nullptr && swapchain != swapchain_ &&
-            now - lastPresent_ < std::chrono::seconds(2) &&
-            desc.Width * desc.Height <= static_cast<uint64_t>(width_) * height_) {
-            return;
-        }
-        lastPresent_ = now;
         if (swapchain != swapchain_ || queue != queue_ || width != width_ ||
             desc.Height != height_ || desc.Format != format_) {
             ResetLocked();
@@ -110,7 +144,6 @@ private:
     XrSession xr_;
     IDXGISwapChain3* swapchain_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
-    Clock::time_point lastPresent_{};
     Clock::time_point nextConfigure_{};
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t width_ = 0;
@@ -120,50 +153,6 @@ private:
 };
 
 std::atomic<GameSession*> gameSession{};
-
-DWORD WINAPI CaptureKeys(void*) noexcept {
-    struct Binding {
-        int key;
-        CaptureScene scene;
-    };
-    constexpr std::array bindings{
-        Binding{VK_F6, CaptureScene::Menu},
-        Binding{VK_F7, CaptureScene::World},
-        Binding{VK_F8, CaptureScene::Battle},
-    };
-    std::array<bool, bindings.size()> wasDown{};
-    for (size_t i = 0; i < bindings.size(); ++i) {
-        wasDown[i] = GetAsyncKeyState(bindings[i].key) < 0;
-    }
-
-    const DWORD gameProcess = GetCurrentProcessId();
-    for (;;) {
-        DWORD foregroundProcess = 0;
-        if (const HWND foreground = GetForegroundWindow()) {
-            GetWindowThreadProcessId(foreground, &foregroundProcess);
-        }
-        for (size_t i = 0; i < bindings.size(); ++i) {
-            const bool down = GetAsyncKeyState(bindings[i].key) < 0;
-            if (foregroundProcess == gameProcess && down && !wasDown[i]) {
-                StartCameraCapture(bindings[i].scene);
-            }
-            wasDown[i] = down;
-        }
-        PollCameraCapture();
-        Sleep(25);
-    }
-}
-
-void EnableCameraCapture() noexcept {
-    // The ASI is pinned and this worker runs until the game process exits.
-    const HANDLE thread = CreateThread(nullptr, 0, &CaptureKeys, nullptr, 0, nullptr);
-    if (thread == nullptr) {
-        Log("Unable to start the desktop camera capture key reader.");
-        return;
-    }
-    CloseHandle(thread);
-    Log("Camera capture ready. F6 = menu, F7 = world, F8 = battle.");
-}
 
 void Initialize() {
     HMODULE game = GetSupportedGame();
@@ -182,20 +171,21 @@ void Initialize() {
     }
 
     if (InstallCameraProbe(game)) {
-        EnableCameraCapture();
+        Log("Automatic desktop camera tracing enabled for Steam build 21711288.");
     }
 #ifdef DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS
     // The hooks stay loaded until process exit. Avoid calling XR or COM from DLL teardown.
     gameSession.store(new GameSession, std::memory_order_release);
-    if (InstallDxgiHooks()) {
-        Log("OpenXR diagnostics enabled for Steam build 21711288.");
-    }
 #endif
+    InstallDxgiHooks();
 }
 
 }
 
 void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
+    if (!ObservePresentation(swapchain, queue)) {
+        return;
+    }
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
         try {
             session->Present(swapchain, queue);

@@ -22,6 +22,9 @@ constexpr std::size_t populateParametersRva = 0x1cb2ae0;
 constexpr std::size_t callerRva = 0x1fd3757;
 constexpr std::size_t refreshViewRva = 0x9d7610;
 constexpr std::size_t refreshCallerRva = 0x1fd0598;
+constexpr std::size_t copyViewRva = 0x9d05a0;
+constexpr std::size_t directCopyCallerRva = 0x1fcf6f2;
+constexpr std::size_t refreshCopyCallerRva = 0x9d762b;
 constexpr std::size_t viewMatrixOffset = 0x80;
 constexpr std::size_t viewProjectionOffset = 0x100;
 constexpr std::size_t viewFlagsOffset = 0x158;
@@ -34,6 +37,12 @@ constexpr std::array<std::uint8_t, 11> refreshEntry{
     0x48, 0x83, 0xec, 0x28, 0x83, 0xfa, 0x20, 0x73, 0x1e, 0x8b, 0xc2,
 };
 constexpr std::array<std::uint8_t, 5> refreshCall{0xe8, 0x73, 0x70, 0xa0, 0xfe};
+constexpr std::array<std::uint8_t, 10> copyEntry{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20,
+};
+constexpr std::array<std::uint8_t, 5> directCopyCall{0xe8, 0xa9, 0x0e, 0xa0, 0xfe};
+constexpr std::array<std::uint8_t, 5> refreshCopyCall{0xe8, 0x70, 0x8f, 0xff, 0xff};
+constexpr std::uint32_t unknownIndex = 32;
 
 using Matrix = std::array<float, 16>;
 
@@ -55,60 +64,77 @@ using PopulateParameters = std::uint8_t (*)(void* settings, void* context, void*
                                             std::uint32_t mode, float value, std::uint32_t flags,
                                             const void* extra);
 using RefreshView = std::uint8_t (*)(void* collection, std::uint32_t index, std::byte* output);
+using CopyView = std::byte* (*)(std::byte* output, const std::byte* source);
 
-struct ViewRefresh {
+enum class ViewPath { DirectCopy, IndexedRefresh, PostprocessOnly };
+
+struct ViewKey {
+    ViewPath path = ViewPath::PostprocessOnly;
+    const void* collection = nullptr;
+    const std::byte* source = nullptr;
+    std::uint32_t index = unknownIndex;
+
+    bool operator==(const ViewKey&) const = default;
+};
+
+struct ViewOrigin {
+    ViewKey key;
+    const std::byte* output = nullptr;
+    ULONGLONG time = 0;
+    Matrix viewProjection{};
+};
+
+struct RefreshCopy {
     const std::byte* output;
-    ULONGLONG time;
-    std::uint32_t index;
-    Matrix viewProjection;
+    const std::byte* source = nullptr;
 };
 
-struct CaptureSettings {
-    const char* name;
-    unsigned durationSeconds;
-    unsigned maxSamples;
+struct ViewCandidate {
+    ViewKey key;
+    unsigned long long id = 0;
+    unsigned long long upstreamCalls = 0;
+    unsigned long long postprocessCalls = 0;
+    unsigned long long observedPresent = 0;
+    unsigned long long samplePresent = 0;
+    ULONGLONG lastObserved = 0;
+    ULONGLONG lastReported = 0;
+    ULONGLONG sampleTime = 0;
+    DWORD thread = 0;
+    std::uint32_t flags = 0;
+    ViewSample sample{};
+    bool hasFiniteSample = false;
+    bool newObservation = false;
+    bool changed = false;
 };
 
-constexpr CaptureSettings SettingsForScene(CaptureScene scene) noexcept {
-    switch (scene) {
-    case CaptureScene::World:
-        return {"World", 12, 7};
-    case CaptureScene::Battle:
-        return {"Battle", 18, 10};
-    case CaptureScene::Menu:
-        return {"Menu", 4, 4};
-    }
-    return {};
-}
-
-struct CameraCapture {
-    CaptureSettings settings{};
-    ULONGLONG deadline = 0;
-    ULONGLONG nextSampleTime = 0;
-    ViewSample previous{};
-    std::uint32_t previousFlags = 0;
-    std::uint32_t previousIndex = 32;
-    unsigned samplesLogged = 0;
-};
-
-std::atomic<PopulateParameters> original{};
+std::atomic<PopulateParameters> originalParameters{};
 std::atomic<RefreshView> originalRefresh{};
+std::atomic<CopyView> originalCopy{};
 const void* cameraReturnAddress{};
 const void* refreshReturnAddress{};
-thread_local ViewRefresh latestRefresh{};
-SRWLOCK captureLock = SRWLOCK_INIT;
-std::atomic<bool> captureActive{};
-CameraCapture capture{};
+const void* directCopyReturnAddress{};
+const void* refreshCopyReturnAddress{};
+thread_local ViewOrigin latestOrigin{};
+thread_local RefreshCopy* pendingRefresh{};
 
-void FinishCaptureLocked() noexcept {
-    if (!captureActive.exchange(false, std::memory_order_relaxed)) {
-        return;
+SRWLOCK traceLock = SRWLOCK_INIT;
+std::array<ViewCandidate, 48> candidates{};
+std::atomic<ULONGLONG> traceStart{};
+std::atomic<unsigned long long> presentCount{};
+ULONGLONG nextReportTime = 0;
+ULONGLONG nextPresentReport = 0;
+unsigned long long nextCandidateId = 1;
+
+const char* NameForPath(ViewPath path) noexcept {
+    switch (path) {
+    case ViewPath::DirectCopy:
+        return "direct_copy";
+    case ViewPath::IndexedRefresh:
+        return "indexed_refresh";
+    case ViewPath::PostprocessOnly:
+        return "postprocess_only";
     }
-
-    char message[120]{};
-    sprintf_s(message, "Camera capture [%s] finished with %u samples.",
-              capture.settings.name, capture.samplesLogged);
-    Log(message);
+    return "unknown";
 }
 
 bool IsFinite(const Matrix& matrix) noexcept {
@@ -128,72 +154,145 @@ void FormatMatrix(char (&output)[250], const Matrix& m) noexcept {
               m[12], m[13], m[14], m[15]);
 }
 
-void ObserveView(const std::byte* view, const ViewRefresh& refresh) noexcept {
-    constexpr ULONGLONG sampleIntervalMs = 2000;
-    if (view == nullptr || !captureActive.load(std::memory_order_relaxed) ||
-        !TryAcquireSRWLockExclusive(&captureLock)) {
+ViewCandidate& FindCandidateLocked(const ViewKey& key) noexcept {
+    auto* oldest = &candidates.front();
+    for (auto& candidate : candidates) {
+        if (candidate.id != 0 && candidate.key == key) {
+            return candidate;
+        }
+        if (candidate.id == 0 || candidate.lastObserved < oldest->lastObserved) {
+            oldest = &candidate;
+        }
+    }
+    *oldest = {};
+    oldest->key = key;
+    oldest->id = nextCandidateId++;
+    return *oldest;
+}
+
+void ReportCandidateLocked(const ViewCandidate& candidate, ULONGLONG start, ULONGLONG now) noexcept {
+    char indexText[8] = "none";
+    if (candidate.key.index != unknownIndex) {
+        sprintf_s(indexText, "%u", candidate.key.index);
+    }
+    char message[384]{};
+    sprintf_s(message,
+              "Camera t=%llums seen=%llums id=%llu path=%s index=%s collection=%p "
+              "source=%p thread=%lu upstream=%llu postprocess=%llu prior_present=%llu",
+              now - start, candidate.lastObserved - start, candidate.id, NameForPath(candidate.key.path),
+              indexText, candidate.key.collection, static_cast<const void*>(candidate.key.source),
+              candidate.thread, candidate.upstreamCalls, candidate.postprocessCalls,
+              candidate.observedPresent);
+    Log(message);
+    if (!candidate.hasFiniteSample) {
         return;
     }
 
-    const ULONGLONG now = GetTickCount64();
-    if (!captureActive.load(std::memory_order_relaxed) || now >= capture.deadline ||
-        capture.samplesLogged == capture.settings.maxSamples || now < capture.nextSampleTime) {
-        ReleaseSRWLockExclusive(&captureLock);
-        return;
-    }
-
-    ViewSample sample{};
-    std::uint32_t flags{};
-    std::memcpy(&sample, view + viewMatrixOffset, sizeof(sample));
-    std::memcpy(&flags, view + viewFlagsOffset, sizeof(flags));
-    const bool valid = std::isfinite(sample.nearPlane) && std::isfinite(sample.farPlane) &&
-                       std::isfinite(sample.fov) && IsFinite(sample.view) &&
-                       IsFinite(sample.projection) && IsFinite(sample.viewProjection);
-    const bool matchedRefresh = refresh.output == view && now - refresh.time <= 500 &&
-                                refresh.viewProjection == sample.viewProjection;
-    const auto refreshIndex = matchedRefresh ? refresh.index : 32u;
-    const bool unchanged = capture.samplesLogged != 0 && flags == capture.previousFlags &&
-                           refreshIndex == capture.previousIndex &&
-                           std::memcmp(&sample, &capture.previous, sizeof(sample)) == 0;
-    if (!valid || unchanged) {
-        ReleaseSRWLockExclusive(&captureLock);
-        return;
-    }
-
-    capture.previous = sample;
-    capture.previousFlags = flags;
-    capture.previousIndex = refreshIndex;
-    capture.nextSampleTime = now + sampleIntervalMs;
-    const unsigned sampleNumber = ++capture.samplesLogged;
-
+    const auto& sample = candidate.sample;
     char viewText[250]{};
     char projectionText[250]{};
     char viewProjectionText[250]{};
     FormatMatrix(viewText, sample.view);
     FormatMatrix(projectionText, sample.projection);
     FormatMatrix(viewProjectionText, sample.viewProjection);
-    char indexText[8] = "none";
-    if (matchedRefresh) {
-        sprintf_s(indexText, "%u", refreshIndex);
-    }
-    char message[900]{};
-    sprintf_s(message,
-              "Postprocess view [%s] %u, thread %lu: refresh_index=%s flags=0x%08X "
-              "near=%.8g far=%.8g fov=%.8g, View=%s Projection=%s ViewProj=%s",
-              capture.settings.name, sampleNumber, GetCurrentThreadId(), indexText, flags,
+    char matrices[940]{};
+    sprintf_s(matrices,
+              "Camera matrices t=%llums id=%llu prior_present=%llu flags=0x%08X near=%.8g far=%.8g "
+              "fov=%.8g View=%s Projection=%s ViewProj=%s",
+              candidate.sampleTime - start, candidate.id, candidate.samplePresent, candidate.flags,
               sample.nearPlane, sample.farPlane, sample.fov, viewText, projectionText, viewProjectionText);
-    Log(message);
-    ReleaseSRWLockExclusive(&captureLock);
+    Log(matrices);
+}
+
+void ReportDueLocked(ULONGLONG start, ULONGLONG now) noexcept {
+    constexpr ULONGLONG reportIntervalMs = 250;
+    constexpr ULONGLONG changedIntervalMs = 1500;
+    constexpr ULONGLONG unchangedIntervalMs = 5000;
+    if (now < nextReportTime) {
+        return;
+    }
+    ViewCandidate* due = nullptr;
+    for (auto& candidate : candidates) {
+        if (!candidate.newObservation) {
+            continue;
+        }
+        const auto interval = candidate.changed ? changedIntervalMs : unchangedIntervalMs;
+        if (candidate.lastReported != 0 && now - candidate.lastReported < interval) {
+            continue;
+        }
+        if (due == nullptr || candidate.lastReported < due->lastReported) {
+            due = &candidate;
+        }
+    }
+
+    if (due != nullptr) {
+        ReportCandidateLocked(*due, start, now);
+        due->lastReported = now;
+        due->newObservation = false;
+        due->changed = false;
+        nextReportTime = now + reportIntervalMs;
+    }
+}
+
+void RecordObservation(const ViewKey& key, const std::byte* view, bool isPostprocess) noexcept {
+    const auto start = traceStart.load(std::memory_order_acquire);
+    if (start == 0 || view == nullptr || !TryAcquireSRWLockExclusive(&traceLock)) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    auto& candidate = FindCandidateLocked(key);
+    if (isPostprocess) {
+        ++candidate.postprocessCalls;
+    } else {
+        ++candidate.upstreamCalls;
+    }
+    candidate.lastObserved = now;
+    candidate.observedPresent = presentCount.load(std::memory_order_acquire);
+    candidate.thread = GetCurrentThreadId();
+    candidate.newObservation = true;
+
+    ViewSample sample{};
+    std::uint32_t flags{};
+    std::memcpy(&sample, view + viewMatrixOffset, sizeof(sample));
+    std::memcpy(&flags, view + viewFlagsOffset, sizeof(flags));
+    const bool changed = !candidate.hasFiniteSample || flags != candidate.flags ||
+                         std::memcmp(&sample, &candidate.sample, sizeof(sample)) != 0;
+    if (!changed || (std::isfinite(sample.nearPlane) && std::isfinite(sample.farPlane) &&
+                     std::isfinite(sample.fov) && IsFinite(sample.view) &&
+                     IsFinite(sample.projection) && IsFinite(sample.viewProjection))) {
+        candidate.sample = sample;
+        candidate.flags = flags;
+        candidate.sampleTime = now;
+        candidate.samplePresent = candidate.observedPresent;
+        candidate.hasFiniteSample = true;
+        candidate.changed = candidate.changed || changed;
+    }
+    ReportDueLocked(start, now);
+    ReleaseSRWLockExclusive(&traceLock);
+}
+
+void RecordOrigin(const ViewKey& key, const std::byte* view) noexcept {
+    latestOrigin.key = key;
+    latestOrigin.output = view;
+    latestOrigin.time = GetTickCount64();
+    std::memcpy(latestOrigin.viewProjection.data(), view + viewProjectionOffset,
+                sizeof(latestOrigin.viewProjection));
+    RecordObservation(key, view, false);
 }
 
 std::uint8_t ObserveParameters(void* settings, void* context, void* parameters,
                                const std::byte* view, float brightness, float scale,
                                std::uint32_t mode, float value, std::uint32_t flags,
                                const void* extra) noexcept {
-    const auto populate = original.load(std::memory_order_acquire);
-    if (_ReturnAddress() == cameraReturnAddress) {
-        ObserveView(view, latestRefresh);
-        latestRefresh.output = nullptr;
+    const auto populate = originalParameters.load(std::memory_order_acquire);
+    if (_ReturnAddress() == cameraReturnAddress && view != nullptr) {
+        const bool matched = latestOrigin.output == view &&
+                             GetTickCount64() - latestOrigin.time <= 500 &&
+                             std::memcmp(latestOrigin.viewProjection.data(), view + viewProjectionOffset,
+                                         sizeof(latestOrigin.viewProjection)) == 0;
+        RecordObservation(matched ? latestOrigin.key : ViewKey{}, view, true);
+        latestOrigin.output = nullptr;
     }
     return populate(settings, context, parameters, view, brightness, scale, mode, value,
                     flags, extra);
@@ -201,19 +300,60 @@ std::uint8_t ObserveParameters(void* settings, void* context, void* parameters,
 
 std::uint8_t ObserveRefresh(void* collection, std::uint32_t index, std::byte* output) noexcept {
     const auto refresh = originalRefresh.load(std::memory_order_acquire);
-    const bool fromRenderPass = _ReturnAddress() == refreshReturnAddress;
+    if (_ReturnAddress() != refreshReturnAddress) {
+        return refresh(collection, index, output);
+    }
+
+    RefreshCopy copy{output};
+    auto* previous = pendingRefresh;
+    pendingRefresh = &copy;
     const auto result = refresh(collection, index, output);
-    if (fromRenderPass) {
-        latestRefresh.output = nullptr;
-        if (result && output != nullptr && captureActive.load(std::memory_order_relaxed)) {
-            latestRefresh.output = output;
-            latestRefresh.index = index;
-            latestRefresh.time = GetTickCount64();
-            std::memcpy(latestRefresh.viewProjection.data(), output + viewProjectionOffset,
-                        sizeof(latestRefresh.viewProjection));
-        }
+    pendingRefresh = previous;
+    if (result && output != nullptr) {
+        RecordOrigin({ViewPath::IndexedRefresh, collection, copy.source, index}, output);
     }
     return result;
+}
+
+std::byte* ObserveCopy(std::byte* output, const std::byte* source) noexcept {
+    const auto copy = originalCopy.load(std::memory_order_acquire);
+    const auto* from = _ReturnAddress();
+    auto* result = copy(output, source);
+    if (from == directCopyReturnAddress) {
+        RecordOrigin({ViewPath::DirectCopy, nullptr, source, unknownIndex}, output);
+    } else if (from == refreshCopyReturnAddress && pendingRefresh != nullptr &&
+               pendingRefresh->output == output) {
+        pendingRefresh->source = source;
+    }
+    return result;
+}
+
+void InstallCopyProbe(std::byte* image) noexcept {
+    auto* target = image + copyViewRva;
+    const auto* caller = image + directCopyCallerRva;
+    const auto* indexedCaller = image + refreshCopyCallerRva;
+    if (std::memcmp(target, copyEntry.data(), copyEntry.size()) != 0 ||
+        std::memcmp(caller, directCopyCall.data(), directCopyCall.size()) != 0 ||
+        std::memcmp(indexedCaller, refreshCopyCall.data(), refreshCopyCall.size()) != 0) {
+        Log("Camera copy probe skipped because its entry or call sites differ from build 21711288.");
+        return;
+    }
+
+    void* trampoline{};
+    directCopyReturnAddress = caller + directCopyCall.size();
+    refreshCopyReturnAddress = indexedCaller + refreshCopyCall.size();
+    if (MH_CreateHook(target, reinterpret_cast<void*>(&ObserveCopy), &trampoline) != MH_OK) {
+        Log("Unable to create the camera copy probe.");
+        return;
+    }
+    originalCopy.store(reinterpret_cast<CopyView>(trampoline), std::memory_order_release);
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        originalCopy.store(nullptr, std::memory_order_release);
+        Log("Unable to enable the camera copy probe.");
+        return;
+    }
+    Log("Camera copy probe installed.");
 }
 
 void InstallRefreshProbe(std::byte* image) noexcept {
@@ -243,35 +383,24 @@ void InstallRefreshProbe(std::byte* image) noexcept {
 
 }
 
-void StartCameraCapture(CaptureScene scene) noexcept {
-    const CaptureSettings settings = SettingsForScene(scene);
-    if (settings.name == nullptr) {
+void ObserveCameraPresent(std::uint64_t width, std::uint32_t height) noexcept {
+    const auto start = traceStart.load(std::memory_order_acquire);
+    if (start == 0) {
         return;
     }
-
-    AcquireSRWLockExclusive(&captureLock);
-    FinishCaptureLocked();
-    capture = {};
-    capture.settings = settings;
-
-    char message[120]{};
-    sprintf_s(message, "Camera capture [%s] started (%u seconds).", settings.name,
-              settings.durationSeconds);
-    Log(message);
-    capture.deadline = GetTickCount64() + settings.durationSeconds * 1000ULL;
-    captureActive.store(true, std::memory_order_relaxed);
-    ReleaseSRWLockExclusive(&captureLock);
-}
-
-void PollCameraCapture() noexcept {
-    if (!captureActive.load(std::memory_order_relaxed) ||
-        !TryAcquireSRWLockExclusive(&captureLock)) {
-        return;
+    const auto sequence = presentCount.fetch_add(1, std::memory_order_release) + 1;
+    if (TryAcquireSRWLockExclusive(&traceLock)) {
+        const auto now = GetTickCount64();
+        if (now >= nextPresentReport) {
+            nextPresentReport = now + 2000;
+            char message[120]{};
+            sprintf_s(message, "Present t=%llums sequence=%llu backbuffer=%llux%u",
+                      now - start, sequence, static_cast<unsigned long long>(width), height);
+            Log(message);
+        }
+        ReportDueLocked(start, now);
+        ReleaseSRWLockExclusive(&traceLock);
     }
-    if (GetTickCount64() >= capture.deadline) {
-        FinishCaptureLocked();
-    }
-    ReleaseSRWLockExclusive(&captureLock);
 }
 
 bool InstallCameraProbe(HMODULE game) noexcept {
@@ -294,15 +423,22 @@ bool InstallCameraProbe(HMODULE game) noexcept {
         Log("Unable to create the postprocess camera probe.");
         return false;
     }
-    original.store(reinterpret_cast<PopulateParameters>(trampoline), std::memory_order_release);
+    originalParameters.store(reinterpret_cast<PopulateParameters>(trampoline),
+                             std::memory_order_release);
+    traceStart.store(GetTickCount64(), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
-        original.store(nullptr, std::memory_order_release);
+        originalParameters.store(nullptr, std::memory_order_release);
+        traceStart.store(0, std::memory_order_release);
         Log("Unable to enable the postprocess camera probe.");
         return false;
     }
 
-    Log("Postprocess camera probe installed.");
+    char message[144]{};
+    sprintf_s(message, "Automatic camera trace started. PID=%lu. Time values are ms since hook installation.",
+              GetCurrentProcessId());
+    Log(message);
+    InstallCopyProbe(image);
     InstallRefreshProbe(image);
     return true;
 }
