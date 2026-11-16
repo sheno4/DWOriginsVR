@@ -23,6 +23,7 @@ struct StereoFrame {
     std::uint64_t trackingOrigin{};
     XrPosef head{};
     std::array<XrView, 2> views{};
+    std::array<XrExtent2Di, 2> renderExtents{};
 };
 
 struct EyeRenderSource {
@@ -63,8 +64,10 @@ public:
     // The engine producer supplies one nonzero sceneEpoch from the snapshot
     // used to render both views and enqueues both writes on the bound queue
     // before ending the frame. Pass the left and right sources in that order,
-    // as distinct, non-overlapping textures in the configured size and format,
-    // each with one subresource (0). States are COMMON/PRESENT, COPY_DEST,
+    // as distinct, non-overlapping textures in the configured format, each
+    // with one subresource (0). Use the corresponding renderExtents size
+    // where the format supports a direct copy, or the configured source size
+    // for the conversion path. States are COMMON/PRESENT, COPY_DEST,
     // RENDER_TARGET, UNORDERED_ACCESS, or a combination of COPY_SOURCE and
     // pixel/non-pixel shader read states. The producer supplies the actual state
     // and guarantees ownership and disjoint backing memory until transfer.

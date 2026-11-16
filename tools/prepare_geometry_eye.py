@@ -16,6 +16,7 @@ DATABASE = "referenced-object-db/system/0x93fb3280.kidsobjdb"
 DATABASE_SHA256 = "ffdd97db1fcfc444e28337debc4422e8ec07114390fc5cb00e6826928a067d59"
 FIRST, LAST = 35, 53
 TARGET_CLASSES = {"0x72233e17": "Plane", "0xd8272294": "Array"}
+SIZE_FIELDS = {0xB809B0DA: "width", 0xAFA78DC7: "height"}
 
 
 def verified_bytes(path, digest):
@@ -60,7 +61,27 @@ def collect_target_slots(nodes):
     return slots
 
 
-def plan(input_dir, schema_path):
+def target_extent_offsets(record, type_widths):
+    count, = struct.unpack_from("<I", record, 20)
+    offset = 24 + 12 * count
+    if offset > len(record):
+        raise ValueError("truncated geometry object descriptors")
+    result = {}
+    for kind, elements, field_id in struct.iter_unpack("<3I", record[24:offset]):
+        if kind >= len(type_widths) or not type_widths[kind]:
+            raise ValueError(f"invalid geometry object field type {kind}")
+        if field_id in SIZE_FIELDS:
+            name = SIZE_FIELDS[field_id]
+            if kind != 4 or elements != 1 or name in result:
+                raise ValueError(f"unexpected geometry object {name} layout")
+            result[name] = offset
+        offset += type_widths[kind] * elements
+    if offset != len(record) or set(result) != set(SIZE_FIELDS.values()):
+        raise ValueError("geometry object fields do not match extent schema")
+    return result
+
+
+def plan(input_dir, schema_path, eye_size=None):
     schema = json.loads(schema_path.read_bytes())
     graph = schema["graphs"][GRAPH_ID]
     if schema["build"] != 21711288 or graph["sha256"] != GRAPH_SHA256:
@@ -101,9 +122,15 @@ def plan(input_dir, schema_path):
         offset = entry["offset"]
         clone = bytearray(data[offset:offset + entry["bytes"]])
         struct.pack_into("<I", clone, 12, int(new_key, 16))
+        extent_offsets = target_extent_offsets(clone, schema["type_widths"])
+        if eye_size is not None:
+            # Plane (0x852820) and Array (0x4E8C2E) preserve positive absolute
+            # dimensions. A zero uses the window-sized renderer context.
+            for name, size in zip(("width", "height"), eye_size):
+                struct.pack_into("<i", clone, extent_offsets[name], size)
         target_records[key] = {
             "eye_object_id": new_key, "class": TARGET_CLASSES[entry["class_id"]],
-            "source_offset": offset, "record_hex": clone.hex(),
+            "source_offset": offset, "extent_offsets": extent_offsets, "record_hex": clone.hex(),
         }
 
     edits = []
@@ -129,7 +156,7 @@ def plan(input_dir, schema_path):
     report = {
         "build": 21711288, "graph_id": GRAPH_ID, "graph_sha256": GRAPH_SHA256,
         "source_database": DATABASE, "source_database_sha256": DATABASE_SHA256,
-        "node_interval": [FIRST, LAST], "target_records": target_records,
+        "node_interval": [FIRST, LAST], "eye_target_size": eye_size, "target_records": target_records,
         "field_edits": edits, "attachment_slots": slots,
         "patched_graph_sha256": hashlib.sha256(patched).hexdigest(),
         "ready_for_game": False,
@@ -137,7 +164,7 @@ def plan(input_dir, schema_path):
             "Resolve the BeginScene context depth override and the BeginScene/EndScene state boundary.",
             "Register new objects and verify their allocation on the right-eye resource domain.",
             "Construct and cull the second view from the same submitted scene package.",
-            "Resolve ViewSetting and dependencies before the interval, including view-specific meshlet LOD.",
+            "Set the viewport to the eye target size and resolve ViewSetting and view-specific meshlet LOD.",
             "Extend through lighting, postprocessing and independent output before OpenXR submission.",
         ],
     }
@@ -184,9 +211,14 @@ def main():
     parser.add_argument("--schema", type=Path, help="defaults to native-graph-schema.json in input directory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--asset-directory", type=Path, help="new directory for standalone prototype assets")
+    parser.add_argument("--eye-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
+                        help="write absolute target dimensions required by that OpenXR eye")
     args = parser.parse_args()
+    if args.eye_size is not None and not all(1 <= size <= 16384 for size in args.eye_size):
+        parser.error("--eye-size dimensions must be between 1 and 16384")
     try:
-        report, graph, patched, database = plan(args.input_dir, args.schema or args.input_dir / "native-graph-schema.json")
+        report, graph, patched, database = plan(
+            args.input_dir, args.schema or args.input_dir / "native-graph-schema.json", args.eye_size)
         if args.output.exists():
             raise FileExistsError(args.output)
         if args.asset_directory:

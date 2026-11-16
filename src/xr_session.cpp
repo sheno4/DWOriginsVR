@@ -117,6 +117,12 @@ bool HasCopyDimensions(const D3D12_RESOURCE_DESC& desc, std::uint32_t width, std
            desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
 }
 
+bool HasEyeDimensions(const D3D12_RESOURCE_DESC& desc, const XrExtent2Di& extent) {
+    return extent.width > 0 && extent.height > 0 &&
+           HasCopyDimensions(desc, static_cast<std::uint32_t>(extent.width),
+                             static_cast<std::uint32_t>(extent.height));
+}
+
 ComPtr<IUnknown> ComIdentity(IUnknown* object) {
     ComPtr<IUnknown> identity;
     object->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()));
@@ -172,6 +178,7 @@ struct XrSession::Impl {
 
     struct EyeSwapchain {
         XrSwapchain handle{XR_NULL_HANDLE};
+        XrExtent2Di extent{};
         std::vector<XrSwapchainImageD3D12KHR> images;
         std::optional<std::uint32_t> acquired;
     };
@@ -468,6 +475,7 @@ bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye, const XrExtent2Di& e
             return false;
         }
     }
+    eye.extent = extent;
     return true;
 }
 
@@ -713,6 +721,7 @@ std::optional<StereoFrame> XrSession::Impl::BeginTrackedFrame() {
     StereoFrame result{};
     result.predictedDisplayTime = frameState.predictedDisplayTime;
     result.trackingOrigin = trackingOrigin;
+    result.renderExtents = eyeExtents;
     result.views.fill(XrView{XR_TYPE_VIEW});
     std::uint32_t count{};
     if (!CheckSession(xrLocateViews(session, &locate, &state, static_cast<std::uint32_t>(result.views.size()),
@@ -812,7 +821,9 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         return false;
     }
 
-    if (directCopyCompatible && HasCopyDimensions(destination->GetDesc(), width, height)) {
+    const auto sourceDesc = source->GetDesc();
+    if (directCopyCompatible &&
+        HasCopyDimensions(destination->GetDesc(), static_cast<std::uint32_t>(sourceDesc.Width), sourceDesc.Height)) {
         RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
         const auto commandSlot = static_cast<UINT>(&commands - copies.data());
@@ -841,9 +852,10 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
 bool XrSession::Impl::CopyEye(CopyCommands& commands, EyeSwapchain& eye, ID3D12Resource* source,
                              D3D12_RESOURCE_STATES sourceState) {
     const auto desc = source->GetDesc();
-    if (!HasCopyDimensions(desc, width, height) || desc.Format != format) {
+    const bool nativeExtent = mode == Mode::SameFrame && directCopyCompatible && HasEyeDimensions(desc, eye.extent);
+    if ((!nativeExtent && !HasCopyDimensions(desc, width, height)) || desc.Format != format) {
         if (!warnedSource) {
-            Log("Skipped an OpenXR frame because the game back buffer changed format or dimensions.");
+            Log("Skipped an OpenXR frame because its source size or format has no compatible transfer path.");
             warnedSource = true;
         }
         return false;
@@ -976,7 +988,8 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
             return false;
         }
         const auto desc = source.resource->GetDesc();
-        if (!HasCopyDimensions(desc, width, height) || desc.Format != format ||
+        if ((!HasEyeDimensions(desc, frame.renderExtents[eye]) && !HasCopyDimensions(desc, width, height)) ||
+            desc.Format != format ||
             !SupportsStereoSourceState(desc, source.sourceState)) {
             return false;
         }
@@ -1006,6 +1019,10 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<
     try {
         if (SamePose(frame.head, pendingStereo->head) &&
             std::equal(frame.views.begin(), frame.views.end(), pendingStereo->views.begin(), SameView) &&
+            std::equal(frame.renderExtents.begin(), frame.renderExtents.end(),
+                       pendingStereo->renderExtents.begin(), [](const XrExtent2Di& a, const XrExtent2Di& b) {
+                           return a.width == b.width && a.height == b.height;
+                       }) &&
             ValidateStereoSources(*pendingStereo, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
             copied = commands[1] && CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState) &&

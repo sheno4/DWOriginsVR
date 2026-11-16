@@ -181,8 +181,8 @@ struct Runtime {
     int swapchainCreates{};
     int swapchainDestroys{};
     int failSwapchainCreate{};
-    UINT eyeWidth{sourceWidth};
-    UINT eyeHeight{sourceHeight};
+    std::array<UINT, 2> eyeWidth{sourceWidth, sourceWidth};
+    std::array<UINT, 2> eyeHeight{sourceHeight, sourceHeight};
     bool pendingReady{true};
     std::optional<XrTime> pendingRecenter;
     bool running{};
@@ -320,8 +320,8 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateViewConfigurationViews(XrInstance, XrS
         return XR_ERROR_SIZE_INSUFFICIENT;
     }
     for (std::uint32_t eye = 0; eye < *count; ++eye) {
-        views[eye].maxImageRectWidth = views[eye].recommendedImageRectWidth = runtime.eyeWidth;
-        views[eye].maxImageRectHeight = views[eye].recommendedImageRectHeight = runtime.eyeHeight;
+        views[eye].maxImageRectWidth = views[eye].recommendedImageRectWidth = runtime.eyeWidth[eye];
+        views[eye].maxImageRectHeight = views[eye].recommendedImageRectHeight = runtime.eyeHeight[eye];
         views[eye].maxSwapchainSampleCount = views[eye].recommendedSwapchainSampleCount = 1;
     }
     return XR_SUCCESS;
@@ -526,8 +526,10 @@ void StartRuntime(const Gpu& gpu, bool scaled = false) {
     runtime.device = gpu.device.Get();
     runtime.queue = gpu.queue.Get();
     if (scaled) {
-        runtime.eyeWidth /= 2;
-        runtime.eyeHeight /= 2;
+        for (std::size_t eye = 0; eye < runtime.eyeWidth.size(); ++eye) {
+            runtime.eyeWidth[eye] /= 2;
+            runtime.eyeHeight[eye] /= 2;
+        }
     }
 }
 
@@ -562,8 +564,8 @@ void CheckLayer(const std::array<XrView, 2>& sourceViews, XrTime displayTime) {
     for (std::size_t eye = 0; eye < submitted.views.size(); ++eye) {
         const auto& view = submitted.views[eye];
         Require(view.subImage.swapchain == runtime.lastReleases[eye] && view.subImage.imageArrayIndex == 0 &&
-                view.subImage.imageRect.extent.width == static_cast<std::int32_t>(runtime.eyeWidth) &&
-                view.subImage.imageRect.extent.height == static_cast<std::int32_t>(runtime.eyeHeight),
+                view.subImage.imageRect.extent.width == static_cast<std::int32_t>(runtime.eyeWidth[eye]) &&
+                view.subImage.imageRect.extent.height == static_cast<std::int32_t>(runtime.eyeHeight[eye]),
                 "projection view references the wrong image region");
         Require(Equal(view.pose, sourceViews[eye].pose) && Equal(view.fov, sourceViews[eye].fov),
                 "projection view differs from its rendered eye pose or FOV");
@@ -649,6 +651,7 @@ void TestStereo(const Gpu& gpu) {
     rejectMutatedTracking([](auto& frame) { frame.head.position.y += 1; }, "modified head pose was accepted");
     rejectMutatedTracking([](auto& frame) { frame.views[0].pose.position.x += 1; }, "modified eye pose was accepted");
     rejectMutatedTracking([](auto& frame) { frame.views[1].fov.angleUp += 0.1f; }, "modified eye FOV was accepted");
+    rejectMutatedTracking([](auto& frame) { ++frame.renderExtents[1].width; }, "modified eye extent was accepted");
 
     auto reject = [&](auto corrupt, const char* failure) {
         const auto frame = BeginStereo(session);
@@ -833,6 +836,34 @@ void TestSourceReplacement(const Gpu& gpu) {
     std::puts("PASS: partial initialization rollback and same-size source replacement recovery");
 }
 
+void TestNativeEyeExtents(const Gpu& gpu) {
+    StartRuntime(gpu);
+    runtime.eyeWidth = {20, 25};
+    runtime.eyeHeight = {21, 30};
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "native eye extent configuration failed");
+    const auto frame = BeginStereo(session);
+    std::array<ComPtr<ID3D12Resource>, 2> textures;
+    std::array<dwvr::EyeRenderSource, 2> pair;
+    for (std::uint32_t eye = 0; eye < pair.size(); ++eye) {
+        const auto& extent = frame.renderExtents[eye];
+        Require(extent.width == static_cast<std::int32_t>(runtime.eyeWidth[eye]) &&
+                extent.height == static_cast<std::int32_t>(runtime.eyeHeight[eye]),
+                "engine producer did not receive the runtime's native eye extent");
+        textures[eye] = MakeTexture(gpu.device.Get(), runtime.eyeWidth[eye], runtime.eyeHeight[eye], sourceFormat,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+        pair[eye] = {textures[eye].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, gpu.queue.Get(),
+                     1, frame.serial, eye};
+    }
+    Require(session.EndStereoFrame(frame, pair) && runtime.releases == 2, "asymmetric native eye copy failed");
+    CheckLayer(frame.views, frame.predictedDisplayTime);
+    gpu.VerifyRestoredStates(pair);
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: same-frame textures at two distinct OpenXR eye sizes");
+}
+
 }  // namespace
 
 int main() {
@@ -843,6 +874,7 @@ int main() {
         TestScaledBlit(gpu);
         TestAfr(gpu);
         TestSourceReplacement(gpu);
+        TestNativeEyeExtents(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {
