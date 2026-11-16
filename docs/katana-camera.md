@@ -92,3 +92,15 @@
 实际 D3D12 目标绑定在 `0x221F1B6`。渲染目标描述记录在 `RSI`，其中 `+0x8` 为深度资源记录，`+0x10+8*i` 为各颜色记录。各记录的 `+0x10` 为原生资源指针。常规后处理颜色路径从已解析包装对象的 `+0x10` 直接取同类原生资源，并于 `0x221E479` 用作资源屏障的资源参数。已核实一条深度路径通过 `0x9D8C30` 取当前深度包装对象下的资源记录。
 
 交替眼的过渡版本让两眼共用已验证左眼的原版相机姿态，同时沿用同一次头部采样。右眼必须对应下一次游戏呈现，且裁剪面与左眼一致。这样可消除两眼之间原版相机的移动差异。世界模拟和动画仍逐游戏帧推进。
+
+## 解包渲染图与任务图
+
+读取原版 `system.rdb`、`root.rdb` 和各自的 RDX，将两类图资源解到本地 `build/unpacked/render-assets-21711288`。RDB 中的 `0xB1630F51` 对应可执行文件注册的 `RenderGraphFile`。14 份 `_RGK0000` 渲染图和 1 份 `_TGK0000` 任务图都通过了文件类型、原始长度及整文件节点边界校验。使用固定版本的独立 FData 读取器解压对应条目。[FData 读取器源码](https://github.com/eArmada8/yumia_fdata_tools/blob/9d8dc1fb7436f14ffec42acb6d719cea1214abbd/yumia_mod_lib.py)
+
+`manifest.json` 记录各文件的包名、偏移、长度和 SHA-256。`graph-nodes.csv` 记录 1,587 个 `INGK0000` 节点的边界、对象 ID 与类 ID。`node-types.csv` 核对了 82 个已观测类 ID，其中 77 个能从游戏的类型注册代码解析出类名。主要类包括 `ViewSetting`、`View`、`BeginScene`、`EndScene` 和 `CopyColorRenderTarget`。
+
+从可执行文件的属性表还原 `ViewSetting`、`View` 和 `BeginScene` 的字段名，并逐节点校验字段长度。`view-resources.csv` 保存其中 9,128 条视图及目标字段。13 个 `ViewSetting` 和 207 个 `BeginScene` 全部指定视图 0，226 个 `View` 节点只使用 0、2、5。单独激活槽位 6 不会为该槽位补上原生场景绑定。
+
+系统图 `0x102dd706` 与 `0x8698a511` 分别有 366 和 338 个节点。二者的 `ViewSetting` 都引用视图对象 `0xE1B6A687`、场景颜色 `0x064B746B`、HDR 颜色 `0x087260E1` 和深度 `0x104D2A22`，运动向量纹理引用为 `0x62590470`。根索引的 `0x23f56dfa` 图含 36 个节点。后续需要将图 ID 匹配到实际战斗，再核实独立注册的第二视图能使用独立的资源键和时序状态。
+
+另外解出六份相关对象库。五份含 `0xE1B6A687` 的 `View` 资源记录，资源类 ID 为 `0x97AF26FD`。系统对象库 `0x93FB3280` 含上述场景颜色、HDR 颜色、深度、运动向量和上一帧深度 `0x2FBBC100` 的定义。颜色、运动向量和上一帧深度归为原生 `Plane` 类，深度入口为 `FlexibleDepth` 类。`object-databases.json` 记录这六份文件及对应对象记录的偏移与类 ID。
