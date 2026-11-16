@@ -395,11 +395,12 @@ bool XrSession::Impl::ConfigureComposition(XrSystemId system) {
 
 bool XrSession::Impl::CreateSwapchains() {
     std::uint32_t count{};
-    if (!CheckXr(xrEnumerateSwapchainFormats(session, 0, &count, nullptr), "xrEnumerateSwapchainFormats")) {
+    if (!CheckSession(xrEnumerateSwapchainFormats(session, 0, &count, nullptr), "xrEnumerateSwapchainFormats")) {
         return false;
     }
     std::vector<std::int64_t> formats(count);
-    if (!CheckXr(xrEnumerateSwapchainFormats(session, count, &count, formats.data()), "xrEnumerateSwapchainFormats")) {
+    if (!CheckSession(xrEnumerateSwapchainFormats(session, count, &count, formats.data()),
+                      "xrEnumerateSwapchainFormats")) {
         return false;
     }
     std::string offered = "OpenXR offered swapchain DXGI formats:";
@@ -441,18 +442,19 @@ bool XrSession::Impl::CreateEyeSwapchain(EyeSwapchain& eye, const XrExtent2Di& e
     info.faceCount = 1;
     info.arraySize = 1;
     info.mipCount = 1;
-    if (!CheckXr(xrCreateSwapchain(session, &info, &eye.handle), "xrCreateSwapchain")) {
+    if (!CheckSession(xrCreateSwapchain(session, &info, &eye.handle), "xrCreateSwapchain")) {
         return false;
     }
 
     std::uint32_t count{};
-    if (!CheckXr(xrEnumerateSwapchainImages(eye.handle, 0, &count, nullptr), "xrEnumerateSwapchainImages") ||
+    if (!CheckSession(xrEnumerateSwapchainImages(eye.handle, 0, &count, nullptr), "xrEnumerateSwapchainImages") ||
         count == 0) {
         return false;
     }
     eye.images.assign(count, XrSwapchainImageD3D12KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
     auto* images = reinterpret_cast<XrSwapchainImageBaseHeader*>(eye.images.data());
-    if (!CheckXr(xrEnumerateSwapchainImages(eye.handle, count, &count, images), "xrEnumerateSwapchainImages")) {
+    if (!CheckSession(xrEnumerateSwapchainImages(eye.handle, count, &count, images),
+                      "xrEnumerateSwapchainImages")) {
         return false;
     }
     for (const auto& image : eye.images) {
@@ -888,19 +890,25 @@ bool XrSession::Impl::PrepareStereoSubmission() {
         return false;
     }
     if (!submissionInitialized) {
-        if (!swapchainsReady) {
-            swapchainsReady = CreateSwapchains();
+        try {
+            if (!swapchainsReady) {
+                swapchainsReady = CreateSwapchains();
+            }
+            if (!swapchainsReady || !CreateCopyCommands()) {
+                ReleaseSubmission();
+                return false;
+            }
+        } catch (...) {
+            ReleaseSubmission();
+            throw;
         }
-        canSubmit = swapchainsReady && CreateCopyCommands();
         submissionInitialized = true;
-        if (canSubmit) {
-            char message[200]{};
-            std::snprintf(message, sizeof(message),
-                          "OpenXR eyes %dx%d and %dx%d from game %ux%u, DXGI %u -> %u.",
-                          eyeExtents[0].width, eyeExtents[0].height, eyeExtents[1].width, eyeExtents[1].height,
-                          width, height, static_cast<unsigned>(format), static_cast<unsigned>(submissionFormat));
-            Log(message);
-        }
+        char message[200]{};
+        std::snprintf(message, sizeof(message),
+                      "OpenXR eyes %dx%d and %dx%d from game %ux%u, DXGI %u -> %u.",
+                      eyeExtents[0].width, eyeExtents[0].height, eyeExtents[1].width, eyeExtents[1].height,
+                      width, height, static_cast<unsigned>(format), static_cast<unsigned>(submissionFormat));
+        Log(message);
     }
     return canSubmit;
 }
@@ -1142,6 +1150,11 @@ bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRen
 void XrSession::InvalidateSource() {
     if (impl_) {
         impl_->InvalidateSource();
+        // Replacing a game swapchain may retain the old width, height and
+        // format. Allow allocation to recover even if Configure sees no change.
+        if (!impl_->submissionInitialized) {
+            impl_->canSubmit = TypelessFormat(impl_->format) != DXGI_FORMAT_UNKNOWN;
+        }
     }
 }
 

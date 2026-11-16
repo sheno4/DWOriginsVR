@@ -178,7 +178,9 @@ struct Runtime {
     ID3D12Device* device{};
     ID3D12CommandQueue* queue{};
     std::array<Swapchain, 4> swapchains{};
-    std::size_t swapchainCount{};
+    int swapchainCreates{};
+    int swapchainDestroys{};
+    int failSwapchainCreate{};
     UINT eyeWidth{sourceWidth};
     UINT eyeHeight{sourceHeight};
     bool pendingReady{true};
@@ -335,10 +337,15 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainFormats(XrSession, std::uint3
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* chain) {
-    if (runtime.swapchainCount >= runtime.swapchains.size()) {
+    if (++runtime.swapchainCreates == runtime.failSwapchainCreate) {
+        return XR_ERROR_OUT_OF_MEMORY;
+    }
+    const auto free = std::find_if(runtime.swapchains.begin(), runtime.swapchains.end(),
+                                   [](const Swapchain& swapchain) { return !swapchain.image; });
+    if (free == runtime.swapchains.end()) {
         return XR_ERROR_LIMIT_REACHED;
     }
-    auto& swapchain = runtime.swapchains[runtime.swapchainCount];
+    auto& swapchain = *free;
     try {
         swapchain.image = MakeTexture(runtime.device, info->width, info->height,
                                       static_cast<DXGI_FORMAT>(info->format), D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -346,13 +353,17 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCre
         std::fprintf(stderr, "%s\n", error.what());
         return XR_ERROR_RUNTIME_FAILURE;
     }
-    ++runtime.swapchainCount;
     *chain = reinterpret_cast<XrSwapchain>(&swapchain);
     return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain chain) {
-    *reinterpret_cast<Swapchain*>(chain) = {};
+    auto& swapchain = *reinterpret_cast<Swapchain*>(chain);
+    if (!swapchain.image || swapchain.acquired) {
+        return OrderingError();
+    }
+    swapchain = {};
+    ++runtime.swapchainDestroys;
     return XR_SUCCESS;
 }
 
@@ -793,6 +804,35 @@ void TestAfr(const Gpu& gpu) {
     std::puts("PASS: alternating eyes and cache expiry measured from the original tracking sample");
 }
 
+void TestSourceReplacement(const Gpu& gpu) {
+    StartRuntime(gpu);
+    const Sources sources(gpu);
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "source replacement configuration failed");
+
+    // One swapchain was already created when the runtime hit the error.
+    runtime.failSwapchainCreate = 2;
+    const auto failed = BeginStereo(session);
+    Require(!session.EndStereoFrame(failed, sources.For(failed)), "accepted a partial swapchain allocation");
+    CheckEmptyEnded(0);
+    Require(runtime.swapchainCreates == 2 && runtime.swapchainDestroys == 1 && runtime.acquisitions == 0,
+            "partial swapchain allocation was not rolled back");
+
+    // DXGI can replace the source buffers with identical dimensions and format.
+    session.InvalidateSource();
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "same-size source replacement did not retain its session");
+    const auto recovered = BeginStereo(session);
+    Require(session.EndStereoFrame(recovered, sources.For(recovered)), "source replacement did not recover");
+    CheckLayer(recovered.views, recovered.predictedDisplayTime);
+    session.Reset();
+    Require(runtime.swapchainCreates == 6 && runtime.swapchainDestroys == 5,
+            "source replacement leaked a swapchain");
+    CheckBalanced();
+    std::puts("PASS: partial initialization rollback and same-size source replacement recovery");
+}
+
 }  // namespace
 
 int main() {
@@ -802,6 +842,7 @@ int main() {
         TestCopyCapacity(gpu);
         TestScaledBlit(gpu);
         TestAfr(gpu);
+        TestSourceReplacement(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {
