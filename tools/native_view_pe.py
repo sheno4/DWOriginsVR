@@ -75,7 +75,7 @@ class PeImage:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("operation", choices=("call", "rip", "pointer", "hex", "vtable", "func"))
+    parser.add_argument("operation", choices=("call", "rip", "pointer", "hex", "vtable", "func", "descriptor"))
     parser.add_argument("values", nargs="+")
     parser.add_argument("--count", type=int, default=32)
     parser.add_argument("--section", default=".rdata")
@@ -87,6 +87,19 @@ def main():
             hits = image.find_bytes(arguments.section, bytes.fromhex(value))
         else:
             target = int(value, 16)
+            if arguments.operation == "descriptor":
+                # This layout is observed in this game's graph-node description
+                # tables. The caller must supply the table found at registration;
+                # adjacency to another function is not evidence of membership.
+                for label, slot in (("schema", 0x10), ("class_id_function", 0x20),
+                                    ("factory", 0x98), ("release", 0xA0)):
+                    pointer = image.read(image.offset(target + slot), "Q")
+                    rva = pointer - image.base
+                    raw = image.data[image.offset(rva):image.offset(rva) + 6]
+                    suffix = f" returns {struct.unpack_from('<I', raw, 1)[0]:08X}" \
+                        if label == "class_id_function" and raw[0] == 0xB8 and raw[5] == 0xC3 else ""
+                    print(f"  {label} +{slot:02X} -> {rva:08X}{suffix}")
+                continue
             if arguments.operation == "vtable":
                 for slot in range(arguments.count):
                     offset = slot * 8
