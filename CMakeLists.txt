@@ -48,6 +48,9 @@ if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS OR DWORIGINSVR_EXPERIMENTAL_STEREO)
     target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
 endif()
 if(DWORIGINSVR_EXPERIMENTAL_STEREO)
+    # The alternating-eye build is a developer artifact. Keep it out of the
+    # ASI loader's automatic module scan, even if copied to the game folder.
+    set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".afr-dev.dll")
     FetchContent_Declare(safetyhook
         GIT_REPOSITORY https://github.com/cursey/safetyhook.git
         GIT_TAG 19223663fb8a573253ffb2e82da87cc354bf5c16

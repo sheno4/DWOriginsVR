@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-当前为交替眼渲染实验版，尚未达到可用 VR Mod 的验收标准。支持的调查对象为 Steam Build `21711288`，对应 `DWORIGINS.exe` 文件版本 `1.0.1.2`。模块按可执行文件 SHA-256 验证这个构建。
+同帧双眼仍在开发。已从游戏目录移除交替眼开发模块。支持的调查对象为 Steam Build `21711288`，对应 `DWORIGINS.exe` 文件版本 `1.0.1.2`。模块按可执行文件 SHA-256 验证这个构建。
 
 - DXGI 接入用于识别游戏的 Direct3D 12 交换链和实际提交队列。OpenXR 会话复用该设备与队列，读取预测显示时刻的头部姿态、双眼姿态和视场角。
 - 已定位战场主视图的构造、剔除视锥和后处理读取位置。桌面诊断自动记录渲染视图及 DXGI 呈现时间线。
@@ -27,7 +27,7 @@ cmake --build build --config Release --target DWOriginsVR
 
 ## 实验双眼版本
 
-构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 开启交替眼路径。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
+构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 
 实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。每只眼的提交尺寸取自当前 OpenXR 运行时的推荐值，游戏缓冲区仍由原版画质和分辨率设置决定。尺寸或 SDR 像素格式不同时，在 GPU 上进行缩放或转换。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)
 

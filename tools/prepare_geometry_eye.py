@@ -126,7 +126,7 @@ def plan(input_dir, schema_path):
         key = slot["object_id"]
         if key:
             slot["eye_object_id"] = target_records[key]["eye_object_id"]
-    return {
+    report = {
         "build": 21711288, "graph_id": GRAPH_ID, "graph_sha256": GRAPH_SHA256,
         "source_database": DATABASE, "source_database_sha256": DATABASE_SHA256,
         "node_interval": [FIRST, LAST], "target_records": target_records,
@@ -141,6 +141,41 @@ def plan(input_dir, schema_path):
             "Extend through lighting, postprocessing and independent output before OpenXR submission.",
         ],
     }
+    return report, graph, patched, data
+
+
+def geometry_assets(report, graph, patched, database):
+    """Emit the isolated interval and its object definitions for loader development."""
+    root = graph["nodes"][0]
+    if root["class_id"] != "0x00000000" or root["size"] != 36 or root["fields"]:
+        raise ValueError("unexpected graph entry record")
+    selected = [root, *graph["nodes"][FIRST:LAST + 1]]
+    fragment = bytearray(patched[:0x20])
+    for index, node in enumerate(selected):
+        offset = node["offset"]
+        length = node["size"]
+        record = bytearray(patched[offset:offset + length])
+        if struct.unpack_from("<I", record, 28)[0] != 1:
+            raise ValueError(f"expected one serialized successor at node {node['index']}")
+        struct.pack_into("<I", record, 32, index + 1 if index + 1 < len(selected) else 0)
+        fragment.extend(record)
+        fragment.extend(bytes.fromhex(node["padding_hex"]))
+    struct.pack_into("<I", fragment, 0x10, len(selected))
+    struct.pack_into("<I", fragment, 0x1C, len(fragment))
+
+    records = sorted(report["target_records"].values(), key=lambda entry: entry["eye_object_id"])
+    object_file = bytearray(database[:0x1C])
+    for entry in records:
+        data = bytes.fromhex(entry["record_hex"])
+        object_file.extend(data)
+        object_file.extend(bytes(-len(data) % 4))
+    struct.pack_into("<I", object_file, 0x10, len(records))
+    struct.pack_into("<I", object_file, 0x18, len(object_file))
+    read_object_records(Path("right-geometry-targets.kidsobjdb"), "right-geometry-targets", object_file)
+    return {
+        "right-geometry.kidsrender": fragment,
+        "right-geometry-targets.kidsobjdb": object_file,
+    }
 
 
 def main():
@@ -148,9 +183,19 @@ def main():
     parser.add_argument("--input-dir", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--schema", type=Path, help="defaults to native-graph-schema.json in input directory")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--asset-directory", type=Path, help="new directory for standalone prototype assets")
     args = parser.parse_args()
     try:
-        report = plan(args.input_dir, args.schema or args.input_dir / "native-graph-schema.json")
+        report, graph, patched, database = plan(args.input_dir, args.schema or args.input_dir / "native-graph-schema.json")
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        if args.asset_directory:
+            assets = geometry_assets(report, graph, patched, database)
+            args.asset_directory.mkdir()
+            for name, data in assets.items():
+                (args.asset_directory / name).write_bytes(data)
+            report["prototype_assets"] = {name: hashlib.sha256(data).hexdigest()
+                                          for name, data in assets.items()}
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2)
             stream.write("\n")
