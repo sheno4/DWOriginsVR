@@ -204,15 +204,20 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
 }
 
 void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
-                    ID3D12Resource* destination, ID3D12Resource* source) const {
-    const auto beforeCopy = Transition(source, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->ResourceBarrier(1, &beforeCopy);
+                    ID3D12Resource* destination, ID3D12Resource* source,
+                    D3D12_RESOURCE_STATES sourceState) const {
+    if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        const auto beforeCopy = Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        commands->ResourceBarrier(1, &beforeCopy);
+    }
     commands->CopyResource(staging_.Get(), source);
-    const std::array beforeDraw{
-        Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
-        Transition(staging_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-    };
-    commands->ResourceBarrier(static_cast<UINT>(beforeDraw.size()), beforeDraw.data());
+    if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        const auto restoreSource = Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+        commands->ResourceBarrier(1, &restoreSource);
+    }
+    const auto beforeDraw = Transition(staging_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    commands->ResourceBarrier(1, &beforeDraw);
 
     auto rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += static_cast<SIZE_T>(rtvStride_) * commandSlot;

@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.28)
+project(DWOriginsVRStereoTests LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "The stereo test requires x64 Windows MSVC and D3D12 WARP.")
+endif()
+
+find_path(OPENXR_INCLUDE_DIR openxr/openxr.h REQUIRED)
+
+add_executable(xr_stereo_pair_test
+    xr_stereo_pair_test.cpp
+    ../src/xr_session.cpp
+    ../src/xr_blit.cpp
+)
+set_property(TARGET xr_stereo_pair_test PROPERTY CXX_SCAN_FOR_MODULES OFF)
+target_compile_features(xr_stereo_pair_test PRIVATE cxx_std_20)
+target_compile_definitions(xr_stereo_pair_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(xr_stereo_pair_test PRIVATE /W4 /permissive- /utf-8)
+target_include_directories(xr_stereo_pair_test PRIVATE ../src "${OPENXR_INCLUDE_DIR}")
+target_link_libraries(xr_stereo_pair_test PRIVATE d3d12 d3dcompiler dxgi)
+
+enable_testing()
+add_test(NAME xr_stereo_pair COMMAND xr_stereo_pair_test)
+set_tests_properties(xr_stereo_pair PROPERTIES TIMEOUT 30)

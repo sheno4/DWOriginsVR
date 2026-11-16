@@ -17,6 +17,24 @@ struct EyeFrame {
     std::array<XrView, 2> views;
 };
 
+struct StereoFrame {
+    std::uint64_t serial{};
+    XrTime predictedDisplayTime{};
+    std::uint64_t trackingOrigin{};
+    XrPosef head{};
+    std::array<XrView, 2> views{};
+};
+
+struct EyeRenderSource {
+    ID3D12Resource* resource{};
+    D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+    std::uint32_t subresource{};
+    ID3D12CommandQueue* producerQueue{};
+    std::uint64_t sceneEpoch{};
+    std::uint64_t frameSerial{};
+    std::uint32_t eye{};
+};
+
 // Serialize calls on the render path. A new source size or format can use the
 // existing session as long as the D3D12 graphics binding stays the same.
 class XrSession {
@@ -29,18 +47,38 @@ public:
     bool Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format,
                    std::uint32_t width, std::uint32_t height);
     bool NeedsReconfigure() const noexcept;
+
+    // Compatibility path for one game-rendered eye per Present.
     std::optional<EyeFrame> BeginFrame();
     bool PrepareStereoSubmission();
 
     // The source must contain the requested eye and be in PRESENT state on
     // the bound queue. The present serial identifies the originating game frame.
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
+
+    // Sample both eyes once, before the engine builds either view. A returned
+    // frame must be ended unchanged, even when the producer has no eyes.
+    std::optional<StereoFrame> BeginStereoFrame();
+
+    // The engine producer supplies one nonzero sceneEpoch from the snapshot
+    // used to render both views and enqueues both writes on the bound queue
+    // before ending the frame. Pass the left and right sources in that order,
+    // as distinct, non-overlapping textures in the configured size and format,
+    // each with one subresource (0). States are COMMON/PRESENT, COPY_DEST,
+    // RENDER_TARGET, UNORDERED_ACCESS, or a combination of COPY_SOURCE and
+    // pixel/non-pixel shader read states. The producer supplies the actual state
+    // and guarantees ownership and disjoint backing memory until transfer.
+    // An invalid pair for the current token ends with zero layers. An outdated
+    // token leaves the current frame open. True means OpenXR accepted the pair.
+    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources);
+
     void InvalidateSource();
     void Reset();
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t stereoSerial_{};
 };
 
 }  // namespace dwvr

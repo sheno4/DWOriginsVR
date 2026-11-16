@@ -117,6 +117,43 @@ bool HasCopyDimensions(const D3D12_RESOURCE_DESC& desc, std::uint32_t width, std
            desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
 }
 
+ComPtr<IUnknown> ComIdentity(IUnknown* object) {
+    ComPtr<IUnknown> identity;
+    object->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()));
+    return identity;
+}
+
+bool SupportsStereoSourceState(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state) {
+    constexpr auto shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto readStates = shaderRead | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    switch (state) {
+    case D3D12_RESOURCE_STATE_COMMON:
+    case D3D12_RESOURCE_STATE_COPY_DEST:
+        return true;
+    case D3D12_RESOURCE_STATE_RENDER_TARGET:
+        return (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+    case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+        return (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    default:
+        return (state & ~readStates) == 0 &&
+               ((state & shaderRead) == 0 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0);
+    }
+}
+
+bool SamePose(const XrPosef& first, const XrPosef& second) {
+    return first.orientation.x == second.orientation.x && first.orientation.y == second.orientation.y &&
+           first.orientation.z == second.orientation.z && first.orientation.w == second.orientation.w &&
+           first.position.x == second.position.x && first.position.y == second.position.y &&
+           first.position.z == second.position.z;
+}
+
+bool SameView(const XrView& first, const XrView& second) {
+    return first.type == second.type && first.next == second.next && SamePose(first.pose, second.pose) &&
+           first.fov.angleLeft == second.fov.angleLeft && first.fov.angleRight == second.fov.angleRight &&
+           first.fov.angleUp == second.fov.angleUp && first.fov.angleDown == second.fov.angleDown;
+}
+
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* texture, D3D12_RESOURCE_STATES before,
                                   D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER barrier{};
@@ -131,6 +168,8 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* texture, D3D12_RESOURCE_STATES
 }  // namespace
 
 struct XrSession::Impl {
+    enum class Mode { None, Alternating, SameFrame };
+
     struct EyeSwapchain {
         XrSwapchain handle{XR_NULL_HANDLE};
         std::vector<XrSwapchainImageD3D12KHR> images;
@@ -175,6 +214,7 @@ struct XrSession::Impl {
     std::array<StereoPair, 2> stereoPairs;
     std::optional<std::size_t> displayedPair;
     std::optional<IncompletePair> incompletePair;
+    Mode mode{Mode::None};
     bool running{};
     bool reopen{};
     bool exiting{};
@@ -187,9 +227,11 @@ struct XrSession::Impl {
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
     std::optional<EyeFrame> pendingEye;
+    std::optional<StereoFrame> pendingStereo;
     std::uint64_t trackingOrigin{};
 
-    std::array<CopyCommands, 3> copies;
+    // Three in-flight stereo pairs, with one command slot per eye.
+    std::array<CopyCommands, 6> copies;
     ComPtr<ID3D12Fence> fence;
     std::uint64_t lastFence{};
     bool signalFailed{};
@@ -203,7 +245,7 @@ struct XrSession::Impl {
     bool CreateEyeSwapchain(EyeSwapchain& eye, const XrExtent2Di& extent);
     bool CreateCopyCommands();
     void RecordDirectCopy(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
-                          ID3D12Resource* source);
+                          ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState);
     void Close();
     void DrainCopies();
     void InvalidateSource();
@@ -214,12 +256,20 @@ struct XrSession::Impl {
     void PollEvents();
     void SessionStateChanged(XrSessionState state);
     bool CheckSession(XrResult result, const char* operation);
+    void SetMode(Mode requested);
+    std::optional<StereoFrame> BeginTrackedFrame();
     std::optional<EyeFrame> BeginFrame();
+    std::optional<StereoFrame> BeginStereoFrame(std::uint64_t serial);
     bool PrepareStereoSubmission();
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
-    bool CopyEye(EyeSwapchain& eye, ID3D12Resource* source);
-    CopyCommands* GetCopyCommands();
-    bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source);
+    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources);
+    bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
+    bool FinishFrame(const StereoPair* pair = nullptr);
+    bool CopyEye(CopyCommands& commands, EyeSwapchain& eye, ID3D12Resource* source,
+                 D3D12_RESOURCE_STATES sourceState);
+    std::array<CopyCommands*, 2> GetReadyCopies();
+    bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
+                   D3D12_RESOURCE_STATES sourceState);
     void ClearHistory();
 };
 
@@ -461,8 +511,7 @@ void XrSession::Impl::DrainCopies() {
 }
 
 void XrSession::Impl::InvalidateSource() {
-    ClearHistory();
-    EndFrame(nullptr);
+    SetMode(Mode::None);
     DrainCopies();
     for (auto& copy : copies) {
         copy.source.Reset();
@@ -614,10 +663,16 @@ void XrSession::Impl::ClearHistory() {
     incompletePair.reset();
 }
 
-std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
-    if (frameBegun) {
-        EndFrame(nullptr);
+void XrSession::Impl::SetMode(Mode requested) {
+    if (mode != requested) {
+        FinishFrame();
+        ClearHistory();
+        loggedStereo = false;
+        mode = requested;
     }
+}
+
+std::optional<StereoFrame> XrSession::Impl::BeginTrackedFrame() {
     PollEvents();
     if (reopen || exiting) {
         Close();
@@ -628,17 +683,18 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     }
 
     XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
-    if (!CheckSession(xrWaitFrame(session, &wait, &frameState), "xrWaitFrame")) {
+    const auto waitResult = xrWaitFrame(session, &wait, &frameState);
+    if (!CheckSession(waitResult, "xrWaitFrame") && waitResult != XR_SESSION_LOSS_PENDING) {
         return std::nullopt;
     }
     XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
     const auto beginResult = xrBeginFrame(session, &begin);
+    frameBegun = XR_SUCCEEDED(beginResult);
     if (beginResult != XR_FRAME_DISCARDED && !CheckSession(beginResult, "xrBeginFrame")) {
         reopen = true;
         return std::nullopt;
     }
-    frameBegun = true;
-    if (frameState.shouldRender == XR_FALSE) {
+    if (reopen || frameState.shouldRender == XR_FALSE) {
         return std::nullopt;
     }
     if (spaceChange && frameState.predictedDisplayTime >= *spaceChange) {
@@ -652,7 +708,8 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     locate.displayTime = frameState.predictedDisplayTime;
     locate.space = localSpace;
     XrViewState state{XR_TYPE_VIEW_STATE};
-    EyeFrame result{};
+    StereoFrame result{};
+    result.predictedDisplayTime = frameState.predictedDisplayTime;
     result.trackingOrigin = trackingOrigin;
     result.views.fill(XrView{XR_TYPE_VIEW});
     std::uint32_t count{};
@@ -668,9 +725,20 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
         return std::nullopt;
     }
     result.head = head.pose;
+    return result;
+}
+
+std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
+    SetMode(Mode::Alternating);
+    EndFrame(nullptr);
+    const auto sample = BeginTrackedFrame();
+    if (!sample) {
+        return std::nullopt;
+    }
+    EyeFrame result{0, sample->trackingOrigin, sample->head, sample->views};
     if (incompletePair) {
         const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
-        const auto age = frameState.predictedDisplayTime - incompletePair->displayTime;
+        const auto age = sample->predictedDisplayTime - incompletePair->displayTime;
         if (age > 0 && age <= std::min(period * 3, kMaxCachedAge)) {
             // Draw the other eye from the same tracking sample as the first.
             result = incompletePair->poses;
@@ -683,19 +751,33 @@ std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
     return result;
 }
 
-XrSession::Impl::CopyCommands* XrSession::Impl::GetCopyCommands() {
+std::optional<StereoFrame> XrSession::Impl::BeginStereoFrame(std::uint64_t serial) {
+    SetMode(Mode::SameFrame);
+    FinishFrame();
+    auto sample = BeginTrackedFrame();
+    if (!sample) {
+        FinishFrame();
+        return std::nullopt;
+    }
+    sample->serial = serial;
+    pendingStereo = sample;
+    return sample;
+}
+
+std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() {
     const auto completed = fence->GetCompletedValue();
     if (completed == std::numeric_limits<std::uint64_t>::max()) {
         Log("The D3D12 device was removed while copying to OpenXR.");
         reopen = true;
-        return nullptr;
+        return {};
     }
-    CopyCommands* ready = nullptr;
+    std::array<CopyCommands*, 2> ready{};
+    std::size_t count{};
     for (auto& copy : copies) {
         if (copy.fenceValue <= completed) {
             copy.source.Reset();
-            if (!ready) {
-                ready = &copy;
+            if (count < ready.size()) {
+                ready[count++] = &copy;
             }
         }
     }
@@ -703,22 +785,25 @@ XrSession::Impl::CopyCommands* XrSession::Impl::GetCopyCommands() {
 }
 
 void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
-                                     ID3D12Resource* destination, ID3D12Resource* source) {
+                                      ID3D12Resource* destination, ID3D12Resource* source,
+                                      D3D12_RESOURCE_STATES sourceState) {
     // XR_KHR_D3D12_enable requires RENDER_TARGET when the color image is
-    // handed off in either direction. The game back buffer comes from Present.
+    // handed off in either direction.
     std::array transitions{
-        Transition(source, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
         Transition(destination, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+        Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE),
     };
-    commands->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+    const UINT count = sourceState == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
+    commands->ResourceBarrier(count, transitions.data());
     commands->CopyResource(destination, source);
     for (auto& barrier : transitions) {
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
-    commands->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
+    commands->ResourceBarrier(count, transitions.data());
 }
 
-bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source) {
+bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
+                               D3D12_RESOURCE_STATES sourceState) {
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
@@ -726,10 +811,10 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
 
     if (directCopyCompatible && HasCopyDimensions(destination->GetDesc(), width, height)) {
-        RecordDirectCopy(commands.list.Get(), destination, source);
+        RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
         const auto commandSlot = static_cast<UINT>(&commands - copies.data());
-        blit.Record(commands.list.Get(), commandSlot, destination, source);
+        blit.Record(commands.list.Get(), commandSlot, destination, source, sourceState);
     }
 
     if (!CheckD3D(commands.list->Close(), "ID3D12GraphicsCommandList::Close")) {
@@ -751,17 +836,14 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     return true;
 }
 
-bool XrSession::Impl::CopyEye(EyeSwapchain& eye, ID3D12Resource* source) {
+bool XrSession::Impl::CopyEye(CopyCommands& commands, EyeSwapchain& eye, ID3D12Resource* source,
+                             D3D12_RESOURCE_STATES sourceState) {
     const auto desc = source->GetDesc();
     if (!HasCopyDimensions(desc, width, height) || desc.Format != format) {
         if (!warnedSource) {
             Log("Skipped an OpenXR frame because the game back buffer changed format or dimensions.");
             warnedSource = true;
         }
-        return false;
-    }
-    auto* commands = GetCopyCommands();
-    if (!commands) {
         return false;
     }
     if (!eye.acquired) {
@@ -791,7 +873,7 @@ bool XrSession::Impl::CopyEye(EyeSwapchain& eye, ID3D12Resource* source) {
         Log("The OpenXR runtime acquired an unknown swapchain image index.");
         reopen = true;
     }
-    const bool copied = validIndex && CopyImage(*commands, eye.images[index].texture, source);
+    const bool copied = validIndex && CopyImage(commands, eye.images[index].texture, source, sourceState);
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (!CheckSession(xrReleaseSwapchainImage(eye.handle, &release), "xrReleaseSwapchainImage")) {
         reopen = true;
@@ -802,7 +884,7 @@ bool XrSession::Impl::CopyEye(EyeSwapchain& eye, ID3D12Resource* source) {
 }
 
 bool XrSession::Impl::PrepareStereoSubmission() {
-    if (!frameBegun || !pendingEye || reopen || !canSubmit) {
+    if (!frameBegun || (!pendingEye && !pendingStereo) || reopen || !canSubmit) {
         return false;
     }
     if (!submissionInitialized) {
@@ -824,26 +906,17 @@ bool XrSession::Impl::PrepareStereoSubmission() {
 }
 
 void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
-    if (!frameBegun) {
+    if (!frameBegun || mode != Mode::Alternating) {
         return;
     }
-    std::array<XrCompositionLayerProjectionView, 2> views;
-    views.fill(XrCompositionLayerProjectionView{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
-    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    projection.space = localSpace;
-    projection.viewCount = static_cast<std::uint32_t>(views.size());
-    projection.views = views.data();
-    const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
-
-    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
-    info.displayTime = frameState.predictedDisplayTime;
-    info.environmentBlendMode = kBlendMode;
+    const auto displayTime = frameState.predictedDisplayTime;
     if (renderedEye && present != 0 && PrepareStereoSubmission()) {
         const auto writePair = displayedPair ? 1 - *displayedPair : 0;
         auto& pair = stereoPairs[writePair];
         const auto eyeIndex = pendingEye->eye;
         const bool followsLeft = incompletePair && present == incompletePair->present + 1;
-        if ((eyeIndex == 0 || followsLeft) && CopyEye(pair.eyes[eyeIndex], renderedEye)) {
+        auto* commands = eyeIndex == 0 || followsLeft ? GetReadyCopies()[0] : nullptr;
+        if (commands && CopyEye(*commands, pair.eyes[eyeIndex], renderedEye, D3D12_RESOURCE_STATE_PRESENT)) {
             const auto eyeBit = 1U << eyeIndex;
             if ((loggedCopiedEyes & eyeBit) == 0) {
                 loggedCopiedEyes |= eyeBit;
@@ -851,10 +924,10 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t presen
                                   : "Copied a game-rendered right eye to OpenXR.");
             }
             if (eyeIndex == 0) {
-                incompletePair = IncompletePair{*pendingEye, info.displayTime, present};
+                incompletePair = IncompletePair{*pendingEye, displayTime, present};
             } else {
                 pair.views = pendingEye->views;
-                pair.displayTime = info.displayTime;
+                pair.displayTime = incompletePair->displayTime;
                 displayedPair = writePair;
             }
         }
@@ -862,27 +935,128 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t presen
     if (pendingEye && pendingEye->eye == 1) {
         incompletePair.reset();
     }
-    if (pendingEye && displayedPair && !reopen) {
+    const StereoPair* projectionPair = nullptr;
+    if (pendingEye && displayedPair) {
         const auto& pair = stereoPairs[*displayedPair];
-        const auto age = info.displayTime - pair.displayTime;
+        const auto age = displayTime - pair.displayTime;
         if (age >= 0 && age <= kMaxCachedAge) {
-            for (std::size_t i = 0; i < views.size(); ++i) {
-                views[i].pose = pair.views[i].pose;
-                views[i].fov = pair.views[i].fov;
-                views[i].subImage.swapchain = pair.eyes[i].handle;
-                views[i].subImage.imageRect.extent = eyeExtents[i];
-            }
-            info.layerCount = 1;
-            info.layers = &layer;
+            projectionPair = &pair;
         }
+    }
+    FinishFrame(projectionPair);
+}
+
+bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
+                                          const std::array<EyeRenderSource, 2>& sources) const {
+    const auto epoch = sources[0].sceneEpoch;
+    if (epoch == 0 || sources[1].sceneEpoch != epoch) {
+        return false;
+    }
+
+    const auto boundQueue = ComIdentity(queue.Get());
+    const auto boundDevice = ComIdentity(device.Get());
+    if (!boundQueue || !boundDevice) {
+        return false;
+    }
+
+    std::array<ComPtr<IUnknown>, 2> resources;
+    for (std::size_t eye = 0; eye < sources.size(); ++eye) {
+        const auto& source = sources[eye];
+        if (!source.resource || !source.producerQueue || source.subresource != 0 ||
+            source.frameSerial != frame.serial || source.eye != eye ||
+            ComIdentity(source.producerQueue).Get() != boundQueue.Get()) {
+            return false;
+        }
+        const auto desc = source.resource->GetDesc();
+        if (!HasCopyDimensions(desc, width, height) || desc.Format != format ||
+            !SupportsStereoSourceState(desc, source.sourceState)) {
+            return false;
+        }
+        ComPtr<ID3D12Device> resourceDevice;
+        if (FAILED(source.resource->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()))) || !resourceDevice ||
+            ComIdentity(resourceDevice.Get()).Get() != boundDevice.Get()) {
+            return false;
+        }
+        resources[eye] = ComIdentity(source.resource);
+        if (!resources[eye]) {
+            return false;
+        }
+    }
+    return resources[0].Get() != resources[1].Get();
+}
+
+bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) {
+    if (!frameBegun || !pendingStereo || frame.serial != pendingStereo->serial ||
+        frame.predictedDisplayTime != pendingStereo->predictedDisplayTime ||
+        frame.trackingOrigin != pendingStereo->trackingOrigin) {
+        return false;
+    }
+
+    const auto writePair = displayedPair ? 1 - *displayedPair : 0;
+    auto& pair = stereoPairs[writePair];
+    bool copied = false;
+    try {
+        if (SamePose(frame.head, pendingStereo->head) &&
+            std::equal(frame.views.begin(), frame.views.end(), pendingStereo->views.begin(), SameView) &&
+            ValidateStereoSources(*pendingStereo, sources) && PrepareStereoSubmission()) {
+            const auto commands = GetReadyCopies();
+            copied = commands[1] && CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState) &&
+                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState);
+        }
+    } catch (...) {
+        FinishFrame();
+        throw;
+    }
+    if (!copied) {
+        FinishFrame();
+        return false;
+    }
+
+    pair.views = pendingStereo->views;
+    pair.displayTime = pendingStereo->predictedDisplayTime;
+    if (!FinishFrame(&pair)) {
+        return false;
+    }
+    displayedPair = writePair;
+    return true;
+}
+
+bool XrSession::Impl::FinishFrame(const StereoPair* pair) {
+    if (!frameBegun) {
+        return false;
+    }
+    std::array<XrCompositionLayerProjectionView, 2> views;
+    views.fill(XrCompositionLayerProjectionView{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
+    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    info.displayTime = frameState.predictedDisplayTime;
+    info.environmentBlendMode = kBlendMode;
+    if (pair && !reopen) {
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            views[i].pose = pair->views[i].pose;
+            views[i].fov = pair->views[i].fov;
+            views[i].subImage.swapchain = pair->eyes[i].handle;
+            views[i].subImage.imageRect.extent = eyeExtents[i];
+        }
+        projection.space = localSpace;
+        projection.viewCount = static_cast<std::uint32_t>(views.size());
+        projection.views = views.data();
+        info.layerCount = 1;
+        info.layers = &layer;
     }
 
     frameBegun = false;
     pendingEye.reset();
-    if (CheckSession(xrEndFrame(session, &info), "xrEndFrame") && info.layerCount != 0 && !loggedStereo) {
+    pendingStereo.reset();
+    const bool accepted = CheckSession(xrEndFrame(session, &info), "xrEndFrame");
+    if (accepted && info.layerCount != 0 && !loggedStereo) {
         loggedStereo = true;
-        Log("OpenXR accepted a stereo projection layer with two game-rendered eye images.");
+        Log(mode == Mode::SameFrame ? "OpenXR accepted a same-frame stereo projection layer."
+                                    : "OpenXR accepted an alternating-frame stereo projection layer.");
     }
+    return accepted && (!pair || info.layerCount != 0);
 }
 
 XrSession::XrSession() = default;
@@ -955,6 +1129,14 @@ void XrSession::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
     if (impl_) {
         impl_->EndFrame(renderedEye, present);
     }
+}
+
+std::optional<StereoFrame> XrSession::BeginStereoFrame() {
+    return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->BeginStereoFrame(++stereoSerial_) : std::nullopt;
+}
+
+bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) {
+    return impl_ && impl_->EndStereoFrame(frame, sources);
 }
 
 void XrSession::InvalidateSource() {

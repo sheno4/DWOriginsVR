@@ -16,17 +16,17 @@ namespace dwvr {
 namespace {
 
 constexpr std::size_t kPublishRva = 0x1ad8535;
-constexpr std::size_t kDrawMaskRva = 0x1d0148a;
-constexpr std::size_t kAttachGraphRva = 0x1d02fbb;
+constexpr std::size_t kNatureMaskRva = 0x1d0148a;
+constexpr std::size_t kAttachNatureRva = 0x1d02fbb;
 constexpr std::size_t kInputReferencesRva = 0x1fcf736;
 constexpr std::size_t kResolveInputsRva = 0x1fd05b2;
 constexpr std::uint8_t kPublishBytes[]{
     0x4c, 0x8b, 0xb6, 0x10, 0x86, 0x01, 0x00, 0x4d, 0x8d, 0xae, 0x58, 0x01, 0x00, 0x00,
 };
-constexpr std::uint8_t kDrawMaskBytes[]{
+constexpr std::uint8_t kNatureMaskBytes[]{
     0x89, 0x5c, 0x24, 0x50, 0x8b, 0xc3, 0x89, 0x5c, 0x24, 0x60,
 };
-constexpr std::uint8_t kAttachGraphBytes[]{
+constexpr std::uint8_t kAttachNatureBytes[]{
     0x48, 0x89, 0x9e, 0xf0, 0x3c, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x10, 0x01, 0x00, 0x00,
 };
 constexpr std::uint8_t kInputReferencesBytes[]{
@@ -52,7 +52,7 @@ using MatrixBits = std::array<std::uint32_t, 16>;
 
 struct ViewTrace {
     Address view = 0;
-    Address graph = 0;
+    Address nature = 0;
     MatrixBits viewMatrix{};
 };
 
@@ -61,8 +61,8 @@ struct RenderSnapshot {
     std::uint64_t generation = 0;
     ULONGLONG publishedAt = 0;
     std::uint32_t cullMask = 0;
-    std::uint32_t drawMask = 0;
-    std::uint32_t graphMask = 0;
+    std::uint32_t natureUpdateMask = 0;
+    std::uint32_t natureMask = 0;
     std::array<ViewTrace, kSlots.size()> views{};
 };
 
@@ -71,7 +71,7 @@ std::atomic<bool> active{false};
 std::array<RenderSnapshot, 8> snapshots{};
 std::size_t nextSnapshot = 0;
 std::uint64_t generation = 0;
-std::array<ULONGLONG, kSlots.size()> lastGraphReport{};
+std::array<ULONGLONG, kSlots.size()> lastNatureReport{};
 std::array<ULONGLONG, kSlots.size()> lastReferenceReport{};
 std::array<ULONGLONG, kSlots.size()> lastResolvedReport{};
 
@@ -128,18 +128,20 @@ void ObservePublish(SafetyHookContext& context) noexcept {
     ReleaseSRWLockExclusive(&traceLock);
 }
 
-void ObserveDrawMask(SafetyHookContext& context) noexcept {
+void ObserveNatureMask(SafetyHookContext& context) noexcept {
     if (!active.load(std::memory_order_acquire) || context.rdi == 0 ||
         !TryAcquireSRWLockExclusive(&traceLock)) {
         return;
     }
     if (auto* snapshot = FindSnapshot(context.rdi)) {
-        snapshot->drawMask = static_cast<std::uint32_t>(context.rbx);
+        snapshot->natureUpdateMask = static_cast<std::uint32_t>(context.rbx);
     }
     ReleaseSRWLockExclusive(&traceLock);
 }
 
-void ObserveGraph(SafetyHookContext& context) noexcept {
+// The attached object is StaticNature (sky/cloud/ocean/fog), not the root
+// render graph. Neither this mask nor this association proves a scene draw.
+void ObserveNature(SafetyHookContext& context) noexcept {
     if (!active.load(std::memory_order_acquire) || context.rsi == 0 ||
         context.rsp == 0 || context.rbx == 0) {
         return;
@@ -156,17 +158,17 @@ void ObserveGraph(SafetyHookContext& context) noexcept {
             if (view.view != context.rsi || ViewAt(package, kSlots[i]) != context.rsi) {
                 continue;
             }
-            view.graph = context.rbx;
+            view.nature = context.rbx;
             view.viewMatrix = Read<MatrixBits>(context.rsi + kViewMatrix);
-            snapshot->graphMask |= 1u << kSlots[i];
-            if (ShouldReport(now, lastGraphReport[i])) {
+            snapshot->natureMask |= 1u << kSlots[i];
+            if (ShouldReport(now, lastNatureReport[i])) {
                 char message[240]{};
                 std::snprintf(message, sizeof(message),
-                              "Katana view graph slot=%u generation=%llu package=%p view=%p graph=%p "
-                              "cull_mask=%08X draw_mask=%08X.",
+                              "Katana view nature slot=%u generation=%llu package=%p view=%p nature=%p "
+                              "cull_mask=%08X nature_update_mask=%08X.",
                               kSlots[i], static_cast<unsigned long long>(snapshot->generation),
                               reinterpret_cast<void*>(package), reinterpret_cast<void*>(view.view),
-                              reinterpret_cast<void*>(view.graph), snapshot->cullMask, snapshot->drawMask);
+                              reinterpret_cast<void*>(view.nature), snapshot->cullMask, snapshot->natureUpdateMask);
                 Log(message);
             }
         }
@@ -189,15 +191,15 @@ void ReportInputs(Address frameBase, const char* path, Address color, Address de
         const auto* snapshot = FindSnapshot(package);
         const bool current = snapshot && now - snapshot->publishedAt <= kMaxSnapshotAgeMs;
         const auto source = ViewAt(package, slot);
-        const bool matches = current && snapshot->views[i].graph != 0 &&
+        const bool matches = current && snapshot->views[i].nature != 0 &&
                              snapshot->views[i].view == source &&
                              snapshot->views[i].viewMatrix == Read<MatrixBits>(copy + kViewMatrix);
         char message[320]{};
         std::snprintf(message, sizeof(message),
-                      "Katana %s slot=%u generation=%llu graph_match=%u graph_mask=%08X "
+                      "Katana %s slot=%u generation=%llu nature_match=%u nature_mask=%08X "
                       "package=%p view=%p color=%p depth=%p previous_depth_ref=%p far=%.0f.",
                       path, slot, static_cast<unsigned long long>(current ? snapshot->generation : 0),
-                      static_cast<unsigned>(matches), current ? snapshot->graphMask : 0,
+                      static_cast<unsigned>(matches), current ? snapshot->natureMask : 0,
                       reinterpret_cast<void*>(package), reinterpret_cast<void*>(source),
                       reinterpret_cast<void*>(color), reinterpret_cast<void*>(depth),
                       reinterpret_cast<void*>(previousDepthRef),
@@ -233,8 +235,8 @@ struct ProbeSite {
 
 constexpr std::array kSites{
     ProbeSite{kPublishRva, kPublishBytes, &ObservePublish},
-    ProbeSite{kDrawMaskRva, kDrawMaskBytes, &ObserveDrawMask},
-    ProbeSite{kAttachGraphRva, kAttachGraphBytes, &ObserveGraph},
+    ProbeSite{kNatureMaskRva, kNatureMaskBytes, &ObserveNatureMask},
+    ProbeSite{kAttachNatureRva, kAttachNatureBytes, &ObserveNature},
     ProbeSite{kInputReferencesRva, kInputReferencesBytes, &ObserveInputReferences},
     ProbeSite{kResolveInputsRva, kResolveInputsBytes, &ObserveResolvedInputs},
 };
@@ -263,7 +265,7 @@ bool InstallKatanaRenderTrace(HMODULE game) noexcept {
         }
         hooks.release();
         active.store(true, std::memory_order_release);
-        Log("Installed read-only Katana view graph and render input trace.");
+        Log("Installed read-only Katana nature binding and render input trace.");
         return true;
     } catch (...) {
         Log("Could not allocate Katana's view graph trace.");

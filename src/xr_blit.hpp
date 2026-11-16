@@ -12,9 +12,11 @@ public:
                     UINT commandSlots);
 
     // The caller must wait for this command slot's fence before reusing its
-    // RTV. All recorded work uses one DIRECT queue.
+    // RTV. All recorded work uses one DIRECT queue. sourceState must be the
+    // source's actual state on that queue; it is restored after the copy.
     void Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
-                ID3D12Resource* destination, ID3D12Resource* source) const;
+                ID3D12Resource* destination, ID3D12Resource* source,
+                D3D12_RESOURCE_STATES sourceState) const;
 
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;

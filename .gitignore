@@ -2,3 +2,4 @@
 /out/
 /.vs/
 *.log
+/tools/__pycache__/
