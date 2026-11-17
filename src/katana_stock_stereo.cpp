@@ -50,6 +50,7 @@ struct Recording {
     void* writer{};
     ColorBinding base;
     std::uint32_t slot{};
+    std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
 };
@@ -181,6 +182,23 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ObserveWorldView(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.base.surface || reinterpret_cast<const void*>(ctx.r12) != work.context ||
+        reinterpret_cast<const void*>(ctx.r14) != work.scene.package ||
+        static_cast<std::uint32_t>(ctx.r15) != work.slot ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot)) {
+        return;
+    }
+    // The native View has accepted this view after checking its render data.
+    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto* view = reinterpret_cast<const void*>(ctx.rdx);
+    const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
+    if (view && view == expected) {
+        work.viewEyes |= 1u << eye;
+    }
+}
+
 void ObserveApplyPass(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.base.surface || !ctx.rcx || ctx.rsp + kApplyPassStack != work.stack ||
@@ -213,7 +231,7 @@ void AfterWorldApply(SafetyHookContext& ctx) noexcept {
     const auto color = GetColorBinding(work.writer);
     const auto eye = work.slot == kRightView ? 1u : 0u;
     if (!color || color->depth != work.base.depth || color->surface != work.base.surface ||
-        work.colorEyes != eye || (work.applyEyes & (1u << eye)) == 0) {
+        work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
         return;
     }
     // Copy before the native child can draw its screen layout for slot 2.
@@ -253,11 +271,13 @@ struct Site {
 constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
+constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kApplyPass[]{0xff, 0x50, 0x20, 0xff, 0xc7, 0x3b, 0x7e, 0x1c, 0x72, 0xdb};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
     Site{0x1ca0fb7, kEnter, &EnterChild},
+    Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x24b6e7b, kApplyPass, &ObserveApplyPass},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},

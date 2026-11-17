@@ -12,9 +12,7 @@
 namespace dwvr {
 namespace {
 
-constexpr std::size_t kFileSize = 11788;
-constexpr std::size_t kNodeCount = 21;
-constexpr std::array<std::size_t, 4> kBeginSceneIndices{2, 8, 9, 15};
+constexpr std::size_t kMaxNodeCount = 66;
 constexpr std::uint32_t kRenderGraphFileType = 0xb1630f51;
 constexpr std::size_t kFileProviderVtable = 0x336a768;
 constexpr std::size_t kGraphProviderVtable = 0x336bd90;
@@ -36,13 +34,29 @@ constexpr std::size_t kPackageDomain = 0x2c0;
 constexpr std::size_t kViewSlots = 0x158;
 constexpr std::uint32_t kRightSlot = 4;
 
-// This asset ends with stock node 99 to close the depth pass that begins at
-// node 42. Every record has one edge and none use a special skipped node ID.
-constexpr std::array<UCHAR, 32> kGeometryDigest{
-    0x0d, 0x19, 0x5e, 0xb6, 0x90, 0x9f, 0x15, 0x98,
-    0xef, 0x20, 0xb9, 0xb4, 0x97, 0x6f, 0x9f, 0x73,
-    0xc8, 0x34, 0x43, 0x50, 0x6b, 0x28, 0x87, 0x1b,
-    0xc2, 0xfb, 0xde, 0xc2, 0x0d, 0x31, 0xf0, 0x64,
+struct GeometryAsset {
+    std::size_t bytes;
+    std::size_t nodes;
+    std::span<const std::size_t> beginScenes;
+    std::array<UCHAR, 32> digest;
+};
+
+constexpr std::size_t kShortPasses[]{2, 8, 9, 15};
+constexpr std::size_t kFullPasses[]{2, 8, 9, 15, 20, 25, 31, 37, 41, 51, 56, 60};
+// Both generated assets terminate at original EndScene node 99.
+constexpr GeometryAsset kGeometryAssets[]{
+    {11788, 21, kShortPasses, {
+        0x0d, 0x19, 0x5e, 0xb6, 0x90, 0x9f, 0x15, 0x98,
+        0xef, 0x20, 0xb9, 0xb4, 0x97, 0x6f, 0x9f, 0x73,
+        0xc8, 0x34, 0x43, 0x50, 0x6b, 0x28, 0x87, 0x1b,
+        0xc2, 0xfb, 0xde, 0xc2, 0x0d, 0x31, 0xf0, 0x64,
+    }},
+    {38656, kMaxNodeCount, kFullPasses, {
+        0xd0, 0xb6, 0x4c, 0xc8, 0x0f, 0x2a, 0x91, 0x4d,
+        0x0b, 0xb7, 0x87, 0xcb, 0x58, 0xed, 0x35, 0x3d,
+        0x08, 0x5b, 0xc4, 0xe9, 0x9b, 0xf2, 0xe8, 0x2f,
+        0x66, 0x19, 0x98, 0xc5, 0xbf, 0x38, 0xe2, 0x4b,
+    }},
 };
 
 struct MemoryStream;
@@ -124,20 +138,27 @@ Function Virtual(void* object, std::size_t offset) noexcept {
     return Read<Function>(Read<void*>(object, 0), offset);
 }
 
-bool ValidGraph(std::span<const std::byte> bytes) noexcept {
-    if (bytes.size() != kFileSize) {
-        return false;
+const GeometryAsset* VerifiedGraph(std::span<const std::byte> bytes) noexcept {
+    const GeometryAsset* asset = nullptr;
+    for (const auto& candidate : kGeometryAssets) {
+        if (candidate.bytes == bytes.size()) {
+            asset = &candidate;
+            break;
+        }
+    }
+    if (!asset) {
+        return nullptr;
     }
     BCRYPT_ALG_HANDLE algorithm{};
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        return false;
+        return nullptr;
     }
     std::array<UCHAR, 32> digest{};
     const auto status = BCryptHash(algorithm, nullptr, 0,
         reinterpret_cast<UCHAR*>(const_cast<std::byte*>(bytes.data())),
         static_cast<ULONG>(bytes.size()), digest.data(), static_cast<ULONG>(digest.size()));
     BCryptCloseAlgorithmProvider(algorithm, 0);
-    return status >= 0 && digest == kGeometryDigest;
+    return status >= 0 && digest == asset->digest ? asset : nullptr;
 }
 
 std::size_t Skip(MemoryStream* stream, std::size_t bytes) noexcept {
@@ -208,17 +229,23 @@ bool ValidatePass(HMODULE game, void* pass, void* manager, void* context, const 
     const auto flags = Read<std::uint32_t>(pass, 0x38);
     // The native preflight can complete with a rejected attachment. It sets
     // bit 26 on rejection and bit 29 once the result has been cached.
-    if ((flags & 0x64000000) != 0x60000000) {
+    if ((flags & 0x24000000) != 0x20000000) {
         return false;
     }
     std::array<const void*, 8> attachments{};
+    const void* depthSurface{};
     const auto colors = flags & 0xff;
-    if (colors >= attachments.size()) {
+    const auto depthCount = (flags >> 30) & 1u;
+    const auto attachmentCount = colors + depthCount;
+    if (colors > attachments.size() || attachmentCount == 0) {
         return false;
     }
     const auto* wrappers = Read<const void*>(pass, 0x18);
     const auto* surfaces = Read<const void*>(pass, 0x20);
-    for (std::uint32_t index = 0; index <= colors; ++index) {
+    if (!wrappers || !surfaces) {
+        return false;
+    }
+    for (std::uint32_t index = 0; index < attachmentCount; ++index) {
         const auto* wrapper = Read<const void*>(wrappers, index * sizeof(void*));
         auto* target = wrapper == nullptr ? nullptr : Read<void*>(wrapper, 0x20);
         const auto surface = Read<std::uint32_t>(surfaces, index * sizeof(std::uint32_t));
@@ -233,9 +260,14 @@ bool ValidatePass(HMODULE game, void* pass, void* manager, void* context, const 
             Read<std::uint32_t>(descriptor, 0x4c) != height) {
             return false;
         }
-        attachments[index] = descriptor;
+        if (index < depthCount) {
+            depthSurface = descriptor;
+        } else {
+            attachments[index - depthCount] = descriptor;
+        }
     }
-    return At<ValidateAttachments>(game, kValidateAttachments)(attachments.data() + 1, attachments[0], colors);
+    return At<ValidateAttachments>(game, kValidateAttachments)(colors ? attachments.data() : nullptr,
+                                                               depthSurface, colors);
 }
 
 }  // namespace
@@ -255,7 +287,8 @@ KatanaEyeGraphStatus KatanaEyeGraph::Load(HMODULE game, void* manager, void* res
     if (game == nullptr || game != GetSupportedGame()) {
         return Status::UnsupportedGame;
     }
-    if (!ValidGraph(graphBytes)) {
+    const auto* asset = VerifiedGraph(graphBytes);
+    if (!asset) {
         return Status::InvalidGraph;
     }
     if (manager == nullptr || domain >= 8) {
@@ -300,7 +333,8 @@ KatanaEyeGraphStatus KatanaEyeGraph::Load(HMODULE game, void* manager, void* res
     }
 
     const auto createNode = At<CreateNode>(game, kCreateNode);
-    std::array<void*, kNodeCount> nodes{};
+    std::array<void*, kMaxNodeCount> nodeStorage{};
+    const auto nodes = std::span{nodeStorage}.first(asset->nodes);
     const auto* records = Read<const std::byte*>(file_, 0x20);
     for (std::size_t index = 0; index < nodes.size(); ++index) {
         // The optional name table supplies labels. 0x1915C60 accepts a null
@@ -312,8 +346,9 @@ KatanaEyeGraphStatus KatanaEyeGraph::Load(HMODULE game, void* manager, void* res
             return Status::NodeCreationFailed;
         }
     }
-    for (std::size_t index = 0; index < geometryPasses_.size(); ++index) {
-        geometryPasses_[index] = Read<void*>(nodes[kBeginSceneIndices[index]], 0x30);
+    geometryPassCount_ = asset->beginScenes.size();
+    for (std::size_t index = 0; index < geometryPassCount_; ++index) {
+        geometryPasses_[index] = Read<void*>(nodes[asset->beginScenes[index]], 0x30);
     }
 
     // Native modes 0 and 1 use the provider's +0x58 allocator path for
@@ -372,8 +407,8 @@ bool KatanaEyeGraph::PrepareGeometryTargets(void* context, const void* package,
     // BeginScene uses slot 0 for the surface scale even when its views
     // render at an explicit right-eye offset.
     const auto scale = At<SurfaceScale>(game_, kReadSurfaceScale)(package, 0);
-    for (auto* pass : geometryPasses_) {
-        if (!ValidatePass(game_, pass, manager_, context, package, scale, width, height)) {
+    for (auto* pass : std::span{geometryPasses_}.first(geometryPassCount_)) {
+        if (!pass || !ValidatePass(game_, pass, manager_, context, package, scale, width, height)) {
             return false;
         }
     }
@@ -402,6 +437,7 @@ void KatanaEyeGraph::Reset() noexcept {
     allocationMode_ = 0;
     domain_ = 0;
     geometryPasses_.fill(nullptr);
+    geometryPassCount_ = 0;
     ready_ = false;
 }
 

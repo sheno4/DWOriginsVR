@@ -36,7 +36,7 @@ public:
                               std::uint32_t ownerNameHash = 0) noexcept;
     KatanaEyeGraphStatus PollDependencies() noexcept;
 
-    // Resolve the four geometry passes against the current package, on the
+    // Resolve the geometry passes against the current package, on the
     // render thread. This can allocate native surfaces without recording draws.
     bool PrepareGeometryTargets(void* context, const void* package,
                                 const KatanaNativeViewPair& views,
@@ -55,7 +55,8 @@ private:
 
     KatanaEyeResources resources_;
     NativeGraph graph_;
-    std::array<void*, 4> geometryPasses_{};
+    std::array<void*, 12> geometryPasses_{};
+    std::size_t geometryPassCount_{};
     HMODULE game_{};
     void* manager_{};
     void* resourceThread_{};

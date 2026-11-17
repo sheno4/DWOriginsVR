@@ -82,22 +82,23 @@ def target_extent_offsets(record, type_widths):
     return result
 
 
-def plan(input_dir, schema_path, eye_size=None):
+def plan(input_dir, schema_path, eye_size=None, *, full_geometry=False):
     schema = json.loads(schema_path.read_bytes())
     graph = schema["graphs"][GRAPH_ID]
     if schema["build"] != 21711288 or graph["sha256"] != GRAPH_SHA256:
         raise ValueError("expected the audited main render graph for build 21711288")
     source = verified_bytes(input_dir / "system/0x8698a511.kidsrender", GRAPH_SHA256)
-    nodes = graph["nodes"][FIRST:LAST + 1]
-    if (len(nodes) != LAST - FIRST + 1
+    last = NATIVE_OUTER_DEPTH_CLOSE if full_geometry else LAST
+    nodes = graph["nodes"][FIRST:last + 1]
+    if (len(nodes) != last - FIRST + 1
             or any(node["index"] != index or "class_name" not in node
                    or any("name" not in item for item in node["fields"])
                    for index, node in enumerate(nodes, FIRST))
             or any(node.get("view_id", 0) != 0 for node in nodes)):
         raise ValueError("unexpected node schema or camera slot in the geometry interval")
     links = [(edge["from_node_index"], edge["to_node_index"]) for edge in graph["edges"]
-             if FIRST <= edge["from_node_index"] <= LAST]
-    if links != [(i, i + 1) for i in range(FIRST, LAST + 1)]:
+             if FIRST <= edge["from_node_index"] <= last]
+    if links != [(i, i + 1) for i in range(FIRST, last + 1)]:
         raise ValueError("geometry interval does not have the expected serialized order")
 
     slots = collect_target_slots(nodes)
@@ -157,7 +158,7 @@ def plan(input_dir, schema_path, eye_size=None):
     report = {
         "build": 21711288, "graph_id": GRAPH_ID, "graph_sha256": GRAPH_SHA256,
         "source_database": DATABASE, "source_database_sha256": DATABASE_SHA256,
-        "node_interval": [FIRST, LAST], "eye_target_size": eye_size, "target_records": target_records,
+        "node_interval": [FIRST, last], "eye_target_size": eye_size, "target_records": target_records,
         "field_edits": edits, "attachment_slots": slots,
         "patched_graph_sha256": hashlib.sha256(patched).hexdigest(),
         "ready_for_game": False,
@@ -177,18 +178,18 @@ def geometry_assets(report, graph, patched, database):
     root = graph["nodes"][0]
     if root["class_id"] != "0x00000000" or root["size"] != 36 or root["fields"]:
         raise ValueError("unexpected graph entry record")
-    interval = graph["nodes"][FIRST:LAST + 1]
-    passes = [node["class_name"] for node in interval]
     close = graph["nodes"][NATIVE_OUTER_DEPTH_CLOSE]
-    if (passes.count("BeginScene") != 4 or passes.count("EndScene") != 3
-            or close.get("class_name") != "EndScene" or close["record_id"] != "0xed355f90"
+    if (close.get("class_name") != "EndScene" or close["record_id"] != "0xed355f90"
             or field(close, "WriteBackMask", 4) != [0x01000000]):
-        raise ValueError("unexpected render target stack layout")
-    # The sequence has an outer depth binding (node 42) still open after 53.
-    # Its original close is node 99. That mask returns to the caller's render
-    # target stack without writing a color attachment.
-    selected = [root, *interval, close]
-    report["prototype_scope_close"] = close["record_id"]
+        raise ValueError("unexpected outer depth scope close")
+    _, last = report["node_interval"]
+    passes = graph["nodes"][FIRST:last + 1]
+    if last == LAST:
+        # The short prototype omits the rest of the original depth scope.
+        passes = [*passes, close]
+        report["prototype_scope_close"] = close["record_id"]
+    check_geometry_scopes(passes)
+    selected = [root, *passes]
     fragment = bytearray(patched[:0x20])
     for index, node in enumerate(selected):
         offset = node["offset"]
@@ -217,6 +218,26 @@ def geometry_assets(report, graph, patched, database):
     }
 
 
+def check_geometry_scopes(nodes):
+    target_depth = 0
+    skip_depths = []
+    for node in nodes:
+        name = node["class_name"]
+        if name == "BeginScene":
+            target_depth += 1
+        elif name == "EndScene":
+            target_depth -= 1
+            if target_depth < 0:
+                raise ValueError("geometry closes an inherited target")
+        elif name == "BeginCheckSkip":
+            skip_depths.append(target_depth)
+        elif name == "EndCheckSkip":
+            if not skip_depths or skip_depths.pop() != target_depth:
+                raise ValueError("skipping a geometry block changes the target stack depth")
+    if target_depth or skip_depths:
+        raise ValueError("geometry leaves an open render scope")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, default=DEFAULT_INPUT)
@@ -225,12 +246,15 @@ def main():
     parser.add_argument("--asset-directory", type=Path, help="new directory for standalone prototype assets")
     parser.add_argument("--eye-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
                         help="write absolute target dimensions required by that OpenXR eye")
+    parser.add_argument("--full-geometry", action="store_true",
+                        help="include every stock geometry node through the original outer depth close")
     args = parser.parse_args()
     if args.eye_size is not None and not all(1 <= size <= 16384 for size in args.eye_size):
         parser.error("--eye-size dimensions must be between 1 and 16384")
     try:
         report, graph, patched, database = plan(
-            args.input_dir, args.schema or args.input_dir / "native-graph-schema.json", args.eye_size)
+            args.input_dir, args.schema or args.input_dir / "native-graph-schema.json", args.eye_size,
+            full_geometry=args.full_geometry)
         if args.output.exists():
             raise FileExistsError(args.output)
         if args.asset_directory:
