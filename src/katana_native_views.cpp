@@ -20,6 +20,7 @@ constexpr std::size_t kRegisteredSlots = 0x19860;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
+constexpr std::size_t kViewRect = 0x1e9c;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
 
@@ -30,6 +31,8 @@ constexpr std::uint8_t kCameraBytes[]{0xe8, 0xe5, 0x34, 0x01, 0x00, 0x44, 0x8b, 
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x48, 0x8b, 0x5b, 0x30, 0x48, 0x85, 0xdb, 0x75, 0xe5};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
+// 0x1C7DBB0's native viewport accessor reads x, y, width and height as floats.
+constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00, 0x00};
 
 struct Request {
     StereoFrame frame;
@@ -140,8 +143,8 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
         (Read<std::uint32_t>(ctx.rsi + kBuiltSlots) & kEyeMask) != kEyeMask) {
         return;
     }
-    job.views = {Read<const std::byte*>(job.package + kViewSlots),
-                 Read<const std::byte*>(job.package + kViewSlots + sizeof(void*) * kRightSlot)};
+    auto* rightView = Read<std::byte*>(job.package + kViewSlots + sizeof(void*) * kRightSlot);
+    job.views = {Read<const std::byte*>(job.package + kViewSlots), rightView};
     constexpr auto viewBytes = KatanaCameraBasis{}.size();
     if (!job.views[0] || !job.views[1] || job.views[0] == job.views[1] ||
         !job.cameras->MatchesView(0, {job.views[0], viewBytes}) ||
@@ -149,6 +152,15 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
         job.views = {};
         return;
     }
+    constexpr std::array fullView{0.0f, 0.0f, 1.0f, 1.0f};
+    const auto leftRect = Read<std::array<float, 4>>(reinterpret_cast<std::uintptr_t>(job.views[0]) + kViewRect);
+    if (leftRect != fullView) {
+        job.views = {};
+        return;
+    }
+    // Slot 4 can be authored for a split viewport. Use the full normalized
+    // viewport on this frame's new right-eye view before it goes to culling.
+    std::memcpy(rightView + kViewRect, leftRect.data(), sizeof(leftRect));
     // Extend the original cull loop after it filters against the persistent
     // task mask. It still calls the engine once for each view and scene entry.
     ctx.rbp |= 1u << kRightSlot;
@@ -220,6 +232,10 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         return false;
     }
     auto* image = reinterpret_cast<std::byte*>(game);
+    if (std::memcmp(image + 0x1c7dbd0, kViewRectBytes, sizeof(kViewRectBytes)) != 0) {
+        Log("Native stereo view producer skipped due to a different viewport layout.");
+        return false;
+    }
     for (const auto& site : kSites) {
         if (std::memcmp(image + site.rva, site.bytes.data(), site.bytes.size()) != 0) {
             Log("Native stereo view producer skipped due to different game instructions.");

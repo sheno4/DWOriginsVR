@@ -33,6 +33,11 @@ constexpr std::size_t kScenePackageVtable = 0x35258b0;
 constexpr std::size_t kPackageDomain = 0x2c0;
 constexpr std::size_t kViewSlots = 0x158;
 constexpr std::uint32_t kRightSlot = 4;
+constexpr std::size_t kContextWriter = 0x20;
+constexpr std::size_t kContextDepthMode = 0x1681c0;
+constexpr std::size_t kWriterTargetCapacity = 0x2998;
+constexpr std::size_t kWriterTargetIndex = 0x299c;
+constexpr std::int32_t kNestedTargetCount = 2;
 
 struct GeometryAsset {
     std::size_t bytes;
@@ -219,6 +224,18 @@ std::uint32_t PackageDomain(const void* package, void* manager) noexcept {
     return domain == 8 ? Read<std::uint32_t>(manager, 0x2f0) : domain;
 }
 
+bool CanBindPrivateTargets(const void* context) noexcept {
+    const auto* writer = Read<const void*>(context, kContextWriter);
+    if (!writer || (Read<std::uint32_t>(context, kContextDepthMode) & 0x30) != 0) {
+        return false;
+    }
+    const auto capacity = Read<std::int32_t>(writer, kWriterTargetCapacity);
+    const auto index = Read<std::int32_t>(writer, kWriterTargetIndex);
+    // Native BeginScene can fail a push on capacity. EndScene still pops, so
+    // both nested target levels in the audited geometry must fit up front.
+    return index >= -1 && capacity >= kNestedTargetCount && index < capacity - kNestedTargetCount;
+}
+
 bool ValidatePass(HMODULE game, void* pass, void* manager, void* context, const void* package,
                   float scale, std::uint32_t width, std::uint32_t height) noexcept {
     const auto* parameters = static_cast<const std::byte*>(package) + kPackageDomain;
@@ -401,7 +418,8 @@ bool KatanaEyeGraph::PrepareGeometryTargets(void* context, const void* package,
         PackageDomain(package, manager_) != domain_ ||
         Read<const void*>(package, kViewSlots) != views.views[0] ||
         Read<const void*>(package, kViewSlots + sizeof(void*) * kRightSlot) != views.views[1] ||
-        Virtual<const void*>(context, 0x220) != At<const void*>(game_, kNoDepthOverride)) {
+        Virtual<const void*>(context, 0x220) != At<const void*>(game_, kNoDepthOverride) ||
+        !CanBindPrivateTargets(context)) {
         return false;
     }
     // BeginScene uses slot 0 for the surface scale even when its views
