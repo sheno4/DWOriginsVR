@@ -121,11 +121,6 @@ public:
         }
 
         if (!configured_) {
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
-            if (!nativeScene_) {
-                return;
-            }
-#endif
             if (now < nextConfigure_) {
                 return;
             }
@@ -266,11 +261,12 @@ private:
         }
         claimedViews_.reset();
         nativeEyes_ = {};
-        if (!nativeScene_) {
-            return;
-        }
         auto frame = xr_.BeginStereoFrame();
         if (!frame) {
+            return;
+        }
+        if (!nativeScene_) {
+            xr_.EndStereoFrame(*frame, {});
             return;
         }
         if (!anchor_ || anchorOrigin_ != frame->trackingOrigin) {

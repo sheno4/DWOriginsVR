@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -59,7 +60,21 @@ thread_local Recording recording;
 std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
+std::atomic<std::uint32_t> reportedStages{};
 std::uintptr_t imageBase{};
+
+enum class Stage : std::uint32_t {
+    Graph = 1u << 0,
+    Scene = 1u << 1,
+    ColorTarget = 1u << 2,
+    Draw = 1u << 3,
+    RightOwner = 1u << 4,
+};
+
+bool FirstReport(Stage stage) noexcept {
+    const auto bit = static_cast<std::uint32_t>(stage);
+    return (reportedStages.fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
+}
 
 template <typename T>
 T Read(const void* address, std::size_t offset = 0) noexcept {
@@ -153,6 +168,9 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
     auto* writer = Read<void*>(renderContext, kWriter);
     const auto activeColor = GetColorBinding(writer);
     if (slot == kNestedView) {
+        if (FirstReport(Stage::Graph)) {
+            Log("Katana is executing the authored dual-view render graph.");
+        }
         recording = {};
         recording.stack = ctx.rsp;
         recording.context = renderContext;
@@ -161,8 +179,29 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         if (const auto frame = TakeKatanaScenePackage(manager, package)) {
             recording.scene = *frame;
         }
-        if (!recording.scene.scene || !activeColor || !IsFullView(View(package, 0)) ||
-            !IsDefaultSdrColor(renderContext, writer, activeColor->surface)) {
+        const auto* left = View(package, 0);
+        if (!recording.scene.scene) {
+            if (left && Read<float>(left, 0x144) == 250000.0f && FirstReport(Stage::Scene)) {
+                Log("Katana dual-view world draw has no matching native view job package.");
+            }
+            return;
+        }
+        const bool fullView = IsFullView(left);
+        if (!activeColor || !fullView || !IsDefaultSdrColor(renderContext, writer, activeColor->surface)) {
+            if (FirstReport(Stage::ColorTarget)) {
+                char message[238]{};
+                std::snprintf(message, sizeof(message),
+                              "Katana dual-view color target rejected: set=%u full=%u hdr=%u override=%u "
+                              "intermediate=%u target=%ux%u context=%ux%u.",
+                              static_cast<unsigned>(activeColor.has_value()), static_cast<unsigned>(fullView),
+                              writer ? static_cast<unsigned>(Read<std::uint8_t>(writer, 0x4378)) : 0u,
+                              static_cast<unsigned>(writer && Read<const void*>(writer, 0x47a8)),
+                              static_cast<unsigned>(Read<const void*>(renderContext, 0xb8) != nullptr),
+                              activeColor ? Read<std::uint32_t>(activeColor->surface, 0x48) : 0u,
+                              activeColor ? Read<std::uint32_t>(activeColor->surface, 0x4c) : 0u,
+                              Read<std::uint32_t>(renderContext, 0x778), Read<std::uint32_t>(renderContext, 0x77c));
+                Log(message);
+            }
             return;
         }
         recording.base = *activeColor;
@@ -254,6 +293,16 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         ResetKatanaEyeCapture(work.pair->frameSerial);
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;
+    if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {
+        char message[144]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana dual-view world color incomplete: viewMask=%u applyMask=%u colorEyes=%u restored=%u.",
+                      work.viewEyes, work.applyEyes, work.colorEyes, static_cast<unsigned>(stateRestored));
+        Log(message);
+    }
+    if (hasColor && !work.scene.rightOwnerReady && FirstReport(Stage::RightOwner)) {
+        Log("Katana dual-view world color ready. Waiting for the original right camera resource.");
+    }
     PrepareKatanaNativeScene(hasColor ? work.scene.scene : nullptr);
     SetKatanaStereoScene(hasColor && work.scene.rightOwnerReady ? work.scene.scene : nullptr);
     if (hasColor && !reportedColor.exchange(true)) {
