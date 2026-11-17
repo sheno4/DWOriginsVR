@@ -269,7 +269,8 @@ struct XrSession::Impl {
     std::optional<StereoFrame> BeginStereoFrame(std::uint64_t serial);
     bool PrepareStereoSubmission();
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
-    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources);
+    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
+                        bool repeatOnMissing);
     bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
     bool FinishFrame(const StereoPair* pair = nullptr);
     bool CopyEye(CopyCommands& commands, EyeSwapchain& eye, ID3D12Resource* source,
@@ -278,6 +279,7 @@ struct XrSession::Impl {
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
                    D3D12_RESOURCE_STATES sourceState);
     void ClearHistory();
+    const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };
 
 bool XrSession::Impl::Open() {
@@ -673,6 +675,15 @@ void XrSession::Impl::ClearHistory() {
     incompletePair.reset();
 }
 
+const XrSession::Impl::StereoPair* XrSession::Impl::RecentPair(XrDuration maxAge) const noexcept {
+    if (!displayedPair) {
+        return nullptr;
+    }
+    const auto& pair = stereoPairs[*displayedPair];
+    const auto age = frameState.predictedDisplayTime - pair.displayTime;
+    return age >= 0 && age <= maxAge ? &pair : nullptr;
+}
+
 void XrSession::Impl::SetMode(Mode requested) {
     if (mode != requested) {
         FinishFrame();
@@ -955,15 +966,7 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t presen
     if (pendingEye && pendingEye->eye == 1) {
         incompletePair.reset();
     }
-    const StereoPair* projectionPair = nullptr;
-    if (pendingEye && displayedPair) {
-        const auto& pair = stereoPairs[*displayedPair];
-        const auto age = displayTime - pair.displayTime;
-        if (age >= 0 && age <= kMaxCachedAge) {
-            projectionPair = &pair;
-        }
-    }
-    FinishFrame(projectionPair);
+    FinishFrame(pendingEye ? RecentPair(kMaxCachedAge) : nullptr);
 }
 
 bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
@@ -1006,24 +1009,30 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
     return resources[0].Get() != resources[1].Get();
 }
 
-bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) {
+bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
+                                     bool repeatOnMissing) {
     if (!frameBegun || !pendingStereo || frame.serial != pendingStereo->serial ||
         frame.predictedDisplayTime != pendingStereo->predictedDisplayTime ||
         frame.trackingOrigin != pendingStereo->trackingOrigin) {
         return false;
     }
 
+    const bool unchanged = SamePose(frame.head, pendingStereo->head) &&
+        std::equal(frame.views.begin(), frame.views.end(), pendingStereo->views.begin(), SameView) &&
+        std::equal(frame.renderExtents.begin(), frame.renderExtents.end(),
+                   pendingStereo->renderExtents.begin(), [](const XrExtent2Di& a, const XrExtent2Di& b) {
+                       return a.width == b.width && a.height == b.height;
+                   });
+    if (unchanged && repeatOnMissing && !sources[0].resource && !sources[1].resource) {
+        const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge / 2);
+        FinishFrame(RecentPair(period * 2));
+        return false;
+    }
     const auto writePair = displayedPair ? 1 - *displayedPair : 0;
     auto& pair = stereoPairs[writePair];
     bool copied = false;
     try {
-        if (SamePose(frame.head, pendingStereo->head) &&
-            std::equal(frame.views.begin(), frame.views.end(), pendingStereo->views.begin(), SameView) &&
-            std::equal(frame.renderExtents.begin(), frame.renderExtents.end(),
-                       pendingStereo->renderExtents.begin(), [](const XrExtent2Di& a, const XrExtent2Di& b) {
-                           return a.width == b.width && a.height == b.height;
-                       }) &&
-            ValidateStereoSources(*pendingStereo, sources) && PrepareStereoSubmission()) {
+        if (unchanged && ValidateStereoSources(*pendingStereo, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
             copied = commands[1] && CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState) &&
                      CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState);
@@ -1160,8 +1169,15 @@ std::optional<StereoFrame> XrSession::BeginStereoFrame() {
     return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->BeginStereoFrame(++stereoSerial_) : std::nullopt;
 }
 
-bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) {
-    return impl_ && impl_->EndStereoFrame(frame, sources);
+bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
+                               bool repeatOnMissing) {
+    return impl_ && impl_->EndStereoFrame(frame, sources, repeatOnMissing);
+}
+
+void XrSession::DiscardStereoHistory() {
+    if (impl_) {
+        impl_->ClearHistory();
+    }
 }
 
 void XrSession::InvalidateSource() {

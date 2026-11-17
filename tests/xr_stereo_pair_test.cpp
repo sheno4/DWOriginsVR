@@ -864,17 +864,63 @@ void TestNativeEyeExtents(const Gpu& gpu) {
     std::puts("PASS: same-frame textures at two distinct OpenXR eye sizes");
 }
 
+void TestMissingStereoPair(const Gpu& gpu) {
+    StartRuntime(gpu);
+    runtime.step = runtime.period;
+    Sources sources(gpu);
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "missing-pair configuration failed");
+    const auto complete = BeginStereo(session);
+    Require(session.EndStereoFrame(complete, sources.For(complete)), "the initial eye pair was rejected");
+
+    const auto acquisitions = runtime.acquisitions;
+    const auto missing = BeginStereo(session);
+    Require(!session.EndStereoFrame(missing, {}, true), "reprojection counted as a new eye pair");
+    CheckLayer(complete.views, missing.predictedDisplayTime);
+    Require(runtime.acquisitions == acquisitions, "reprojection acquired a new swapchain image");
+
+    const auto incomplete = BeginStereo(session);
+    auto oneSource = sources.For(incomplete);
+    oneSource[1] = {};
+    auto ends = runtime.submissions.size();
+    Require(!session.EndStereoFrame(incomplete, oneSource, true), "one eye was accepted as an eye pair");
+    CheckEmptyEnded(ends);
+
+    const auto expired = BeginStereo(session);
+    ends = runtime.submissions.size();
+    Require(!session.EndStereoFrame(expired, {}, true), "expired reprojection counted as a new eye pair");
+    CheckEmptyEnded(ends);
+
+    gpu.Wait();
+    const auto refreshed = BeginStereo(session);
+    Require(session.EndStereoFrame(refreshed, sources.For(refreshed)), "fresh stereo did not recover");
+    session.DiscardStereoHistory();
+    const auto changedScene = BeginStereo(session);
+    ends = runtime.submissions.size();
+    Require(!session.EndStereoFrame(changedScene, {}, true), "discarded reprojection counted as new stereo");
+    CheckEmptyEnded(ends);
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: transient missing pairs reproject only fresh complete stereo within the scene");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const Gpu gpu;
+        if (argc == 2 && std::strcmp(argv[1], "--missing-pair") == 0) {
+            TestMissingStereoPair(gpu);
+            return 0;
+        }
         TestStereo(gpu);
         TestCopyCapacity(gpu);
         TestScaledBlit(gpu);
         TestAfr(gpu);
         TestSourceReplacement(gpu);
         TestNativeEyeExtents(gpu);
+        TestMissingStereoPair(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {

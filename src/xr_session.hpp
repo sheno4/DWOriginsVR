@@ -71,10 +71,14 @@ public:
     // RENDER_TARGET, UNORDERED_ACCESS, or a combination of COPY_SOURCE and
     // pixel/non-pixel shader read states. The producer supplies the actual state
     // and guarantees ownership and disjoint backing memory until transfer.
-    // An invalid pair for the current token ends with zero layers. An outdated
-    // token leaves the current frame open. True means OpenXR accepted the pair.
-    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources);
+    // An invalid pair ends with zero layers. The caller can reproject a recent
+    // complete pair when both sources are missing and the scene still matches.
+    // An outdated token leaves the current frame open. True means OpenXR
+    // accepted the newly rendered pair.
+    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
+                        bool repeatOnMissing = false);
 
+    void DiscardStereoHistory();
     void InvalidateSource();
     void Reset();
 

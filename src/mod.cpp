@@ -193,6 +193,7 @@ public:
         if (scene != nativeScene_) {
             nativeScene_ = scene;
             CancelNativeCapture();
+            xr_.DiscardStereoHistory();
             anchor_.reset();
         }
     }
@@ -260,7 +261,7 @@ private:
                                     claimedViews_->sceneEpoch, nativeFrame_->serial, eye};
                 }
             }
-            xr_.EndStereoFrame(*nativeFrame_, sources);
+            xr_.EndStereoFrame(*nativeFrame_, sources, nativeScene_ != nullptr);
             nativeFrame_.reset();
         }
         claimedViews_.reset();
