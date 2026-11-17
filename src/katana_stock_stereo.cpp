@@ -291,9 +291,13 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     if (!game || ready.load(std::memory_order_acquire)) {
         return false;
     }
+#ifdef DWORIGINSVR_SELECT_STOCK_STEREO
+    const bool chooseStock = true;
+#else
     wchar_t select[2]{};
     const bool chooseStock = GetEnvironmentVariableW(L"DWORIGINSVR_STOCK_STEREO", select, 2) == 1 &&
                              select[0] == L'1';
+#endif
     const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
     auto* image = reinterpret_cast<std::byte*>(game);
     for (const auto& site : sites) {

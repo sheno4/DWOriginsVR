@@ -27,7 +27,7 @@ cmake --build build --config Release --target DWOriginsVR
 
 ## 实验双眼版本
 
-构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。该模块在游戏原有的双视图渲染图运行时接入，并校验两只眼各自覆盖完整画面。开发进程在图加载前设置 `DWORIGINSVR_STOCK_STEREO=1` 可选择该图。该切换用于默认 SDR 全尺寸颜色路径的开发验证。
+构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。该模块在游戏原有的双视图渲染图运行时接入，并校验两只眼各自覆盖完整画面。加上 `-DDWORIGINSVR_SELECT_STOCK_STEREO=ON` 可在正常 Steam 启动时自动选择该图。也可在开发进程加载渲染图前设置 `DWORIGINSVR_STOCK_STEREO=1`。该路径用于 SDR、原生渲染比例的战斗画面验证。
 
 构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 

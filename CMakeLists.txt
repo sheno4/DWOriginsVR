@@ -12,10 +12,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS "Start OpenXR during game diagnostics" OFF)
 option(DWORIGINSVR_EXPERIMENTAL_STEREO "Build the experimental Katana alternating-eye path" OFF)
 option(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT "Build the Katana same-frame stereo development module" OFF)
+option(DWORIGINSVR_SELECT_STOCK_STEREO "Select the authored Katana dual-view graph on startup" OFF)
 set(DWORIGINSVR_KATANA_UNITS_PER_METRE "100.0" CACHE STRING "Experimental Katana world scale")
 
 if(DWORIGINSVR_EXPERIMENTAL_STEREO AND DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
     message(FATAL_ERROR "Choose one Katana camera producer.")
+endif()
+if(DWORIGINSVR_SELECT_STOCK_STEREO AND NOT DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    message(FATAL_ERROR "The stock two-view graph requires the same-frame development module.")
 endif()
 
 include(FetchContent)
@@ -77,6 +81,9 @@ endif()
 if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
     set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".native-dev.dll")
     target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    if(DWORIGINSVR_SELECT_STOCK_STEREO)
+        target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_SELECT_STOCK_STEREO)
+    endif()
     target_sources(DWOriginsVR PRIVATE
         src/katana_eye_capture.cpp
         src/katana_eye_graph.cpp
