@@ -16,6 +16,9 @@ DATABASE = "referenced-object-db/system/0x93fb3280.kidsobjdb"
 DATABASE_SHA256 = "ffdd97db1fcfc444e28337debc4422e8ec07114390fc5cb00e6826928a067d59"
 FIRST, LAST = 35, 53
 NATIVE_OUTER_DEPTH_CLOSE = 99
+MESHLET_LOD = 14
+MESHLET_PREP = 34
+MESHLET_HISTORY = 317
 TARGET_CLASSES = {"0x72233e17": "Plane", "0xd8272294": "Array"}
 SIZE_FIELDS = {0xB809B0DA: "width", 0xAFA78DC7: "height"}
 
@@ -100,6 +103,19 @@ def plan(input_dir, schema_path, eye_size=None, *, full_geometry=False):
              if FIRST <= edge["from_node_index"] <= last]
     if links != [(i, i + 1) for i in range(FIRST, last + 1)]:
         raise ValueError("geometry interval does not have the expected serialized order")
+    if full_geometry:
+        lod, setup, history = (graph["nodes"][i] for i in (MESHLET_LOD, MESHLET_PREP, MESHLET_HISTORY))
+        if (lod.get("class_name") != "MeshletResolveLODPass" or lod["record_id"] != "0x084caadd"
+                or field(lod, "MeshletResolveLODShaderObjectNameHash", 4) != [0x7ed01e3f]
+                or setup.get("class_name") != "MeshletResolveLODPass" or setup["record_id"] != "0x3a516ba2"
+                or history.get("class_name") != "MeshletGenerateHiZMap" or history["record_id"] != "0x917109cf"
+                or field(history, "Flags", 4) != [0]
+                or field(history, "SceneDepthTextureObjectNameHash", 4) != [0xe13ddb4f]):
+            raise ValueError("unexpected meshlet setup or history output")
+        # The original in-geometry HiZ pass is conditional on prior history.
+        # The stock end-of-frame pass has no such condition and seeds its
+        # selected view's history from that eye's final geometry depth.
+        nodes = [lod, setup, *nodes, history]
 
     slots = collect_target_slots(nodes)
     target_ids = {slot["object_id"] for slot in slots if slot["object_id"]}
@@ -170,6 +186,8 @@ def plan(input_dir, schema_path, eye_size=None, *, full_geometry=False):
             "Extend through lighting, postprocessing and independent output before OpenXR submission.",
         ],
     }
+    if full_geometry:
+        report["meshlet_nodes"] = [MESHLET_LOD, MESHLET_PREP, MESHLET_HISTORY]
     return report, graph, patched, data
 
 
@@ -188,6 +206,8 @@ def geometry_assets(report, graph, patched, database):
         # The short prototype omits the rest of the original depth scope.
         passes = [*passes, close]
         report["prototype_scope_close"] = close["record_id"]
+    else:
+        passes = [graph["nodes"][MESHLET_LOD], graph["nodes"][MESHLET_PREP], *passes, graph["nodes"][MESHLET_HISTORY]]
     check_geometry_scopes(passes)
     selected = [root, *passes]
     fragment = bytearray(patched[:0x20])
