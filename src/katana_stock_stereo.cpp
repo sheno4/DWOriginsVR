@@ -35,7 +35,6 @@ constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
 constexpr std::size_t kWriterTargetIndex = 0x299c;
 constexpr std::size_t kChildStack = 0xd0;
-constexpr std::size_t kApplyPassStack = 0x4ce0;
 
 struct ColorBinding {
     std::int32_t depth{};
@@ -54,6 +53,7 @@ struct Recording {
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
+    bool worldPackage{};
 };
 
 thread_local Recording recording;
@@ -61,7 +61,6 @@ std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
 std::atomic<std::uint32_t> reportedStages{};
-std::uintptr_t imageBase{};
 
 enum class Stage : std::uint32_t {
     Graph = 1u << 0,
@@ -180,8 +179,9 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             recording.scene = *frame;
         }
         const auto* left = View(package, 0);
+        recording.worldPackage = left && Read<float>(left, 0x144) == 250000.0f;
         if (!recording.scene.scene) {
-            if (left && Read<float>(left, 0x144) == 250000.0f && FirstReport(Stage::Scene)) {
+            if (recording.worldPackage && FirstReport(Stage::Scene)) {
                 Log("Katana dual-view world draw has no matching native view job package.");
             }
             return;
@@ -238,20 +238,21 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void ObserveApplyPass(SafetyHookContext& ctx) noexcept {
+void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
-    if (!work.base.surface || !ctx.rcx || ctx.rsp + kApplyPassStack != work.stack ||
-        ctx.r8 != reinterpret_cast<std::uintptr_t>(work.writer) ||
-        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot)) {
+    if (!work.base.surface || !ctx.rdx || reinterpret_cast<const void*>(ctx.r13) != work.context ||
+        reinterpret_cast<const void*>(ctx.rsi) != work.scene.package ||
+        reinterpret_cast<const void*>(ctx.r15) != work.writer ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot) ||
+        ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
         return;
     }
-    // This material call must be inside Apply's native INPUT_SCENE pass.
-    if (ReadAt<std::uintptr_t>(ctx.rsp + 0x498) != imageBase + 0x1fd4544) {
-        return;
-    }
-    const auto color = GetColorBinding(work.writer);
-    if (color && color->surface == work.base.surface) {
-        work.applyEyes |= work.slot == kRightView ? 2u : 1u;
+    // Native Apply is about to copy this exact submitted view into its
+    // local postprocess input. Its material subpasses may be offscreen.
+    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
+    if (reinterpret_cast<const void*>(ctx.rdx) == expected) {
+        work.applyEyes |= 1u << eye;
     }
 }
 
@@ -303,8 +304,14 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     if (hasColor && !work.scene.rightOwnerReady && FirstReport(Stage::RightOwner)) {
         Log("Katana dual-view world color ready. Waiting for the original right camera resource.");
     }
-    PrepareKatanaNativeScene(hasColor ? work.scene.scene : nullptr);
-    SetKatanaStereoScene(hasColor && work.scene.rightOwnerReady ? work.scene.scene : nullptr);
+    const bool hasWorldView = work.scene.scene && work.base.surface && stateRestored && (work.viewEyes & 1);
+    if (hasWorldView) {
+        PrepareKatanaNativeScene(work.scene.scene);
+        SetKatanaStereoScene(work.scene.rightOwnerReady ? work.scene.scene : nullptr);
+    } else if (work.scene.scene || !work.worldPackage) {
+        PrepareKatanaNativeScene(nullptr);
+        SetKatanaStereoScene(nullptr);
+    }
     if (hasColor && !reportedColor.exchange(true)) {
         Log("Matched Katana's final full-view color pass to its native world scene package.");
     }
@@ -321,13 +328,13 @@ constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
-constexpr std::uint8_t kApplyPass[]{0xff, 0x50, 0x20, 0xff, 0xc7, 0x3b, 0x7e, 0x1c, 0x72, 0xdb};
+constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
-    Site{0x24b6e7b, kApplyPass, &ObserveApplyPass},
+    Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x18e76cf, kSelectA, &SelectGraph},
@@ -363,7 +370,6 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
                 return false;
             }
         }
-        imageBase = reinterpret_cast<std::uintptr_t>(image);
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
