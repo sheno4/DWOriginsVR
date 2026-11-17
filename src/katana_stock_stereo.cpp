@@ -1,0 +1,302 @@
+#include "katana_stock_stereo.hpp"
+
+#include "katana_eye_capture.hpp"
+#include "katana_native_views.hpp"
+#include "log.hpp"
+#include "mod.hpp"
+
+#include <safetyhook.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <span>
+
+namespace dwvr {
+namespace {
+
+constexpr std::uint32_t kBattleTask = 0xbd13a52e;
+constexpr std::uint32_t kBattleGraph = 0x8698a511;
+constexpr std::uint32_t kDualViewGraph = 0x4c54a89c;
+constexpr std::uint32_t kGraphRoot = 0x102e0433;
+constexpr std::uint32_t kRenderGraphClass = 0xc10c91f9;
+constexpr std::uint32_t kDualViewNode = 0x65055a15;
+constexpr std::uint32_t kApplyClass = 0xb2d30063;
+constexpr std::uint32_t kWorldApply = 0x00010cb5;
+constexpr std::uint32_t kNestedView = 0x80000000;
+constexpr std::uint32_t kRightView = 4;
+constexpr std::size_t kTargetEntrySize = 0x268;
+constexpr std::size_t kSlotArray = 0x158;
+constexpr std::size_t kViewport = 0x1e9c;
+constexpr std::size_t kWriter = 0x20;
+constexpr std::size_t kWriterTargets = 0x2990;
+constexpr std::size_t kWriterTargetCount = 0x2998;
+constexpr std::size_t kWriterTargetIndex = 0x299c;
+constexpr std::size_t kChildStack = 0xd0;
+constexpr std::size_t kApplyPassStack = 0x4ce0;
+
+struct ColorBinding {
+    std::int32_t depth{};
+    const void* surface{};
+};
+
+struct Recording {
+    KatanaScenePackage scene;
+    std::optional<KatanaNativeViewPair> pair;
+    std::uintptr_t stack{};
+    const void* context{};
+    const void* graph{};
+    void* writer{};
+    ColorBinding base;
+    std::uint32_t slot{};
+    std::uint32_t applyEyes{};
+    std::uint32_t colorEyes{};
+};
+
+thread_local Recording recording;
+std::atomic<bool> ready{};
+std::atomic<bool> reportedSelection{};
+std::atomic<bool> reportedColor{};
+std::uintptr_t imageBase{};
+
+template <typename T>
+T Read(const void* address, std::size_t offset = 0) noexcept {
+    T result{};
+    std::memcpy(&result, static_cast<const std::byte*>(address) + offset, sizeof(result));
+    return result;
+}
+
+template <typename T>
+T ReadAt(std::uintptr_t address) noexcept {
+    return Read<T>(reinterpret_cast<const void*>(address));
+}
+
+bool IsNode(const void* record, const void* instance, std::uint32_t id, std::uint32_t type) noexcept {
+    if (!record || Read<const void*>(record, 0x30) != instance) {
+        return false;
+    }
+    const auto* headerRef = Read<const void*>(record, 0x20);
+    const auto* header = headerRef ? Read<const void*>(headerRef) : nullptr;
+    return header && Read<std::uint32_t>(header, 0x0c) == id && Read<std::uint32_t>(header, 0x10) == type;
+}
+
+bool IsDualViewRoot(const void* manager, const void* instance) noexcept {
+    const auto* resource = Read<const void*>(manager, 0x120);
+    const auto* graph = resource ? Read<const void*>(resource, 0x20) : nullptr;
+    const auto* root = graph ? Read<const void*>(graph) : nullptr;
+    if (!IsNode(root, nullptr, kGraphRoot, 0)) {
+        return false;
+    }
+    const auto* firstNode = Read<const void*>(root, 0x38);
+    return IsNode(firstNode, instance, kDualViewNode, kRenderGraphClass);
+}
+
+std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept {
+    if (!writer) {
+        return std::nullopt;
+    }
+    const auto* targets = Read<const std::byte*>(writer, kWriterTargets);
+    const auto index = Read<std::int32_t>(writer, kWriterTargetIndex);
+    if (!targets || index < 0 || index >= Read<std::int32_t>(writer, kWriterTargetCount)) {
+        return std::nullopt;
+    }
+    const auto* target = targets + static_cast<std::size_t>(index) * kTargetEntrySize;
+    const auto* surface = Read<const void*>(target, 0x10);
+    if (Read<std::uint32_t>(target) != 1 || !surface) {
+        return std::nullopt;
+    }
+    return ColorBinding{index, surface};
+}
+
+const void* View(const void* package, std::uint32_t slot) noexcept {
+    return Read<const void*>(package, kSlotArray + slot * sizeof(void*));
+}
+
+bool IsFullView(const void* view) noexcept {
+    constexpr std::array full{0.0f, 0.0f, 1.0f, 1.0f};
+    return view && Read<std::array<float, 4>>(view, kViewport) == full;
+}
+
+bool IsDefaultSdrColor(const void* context, const void* writer, const void* surface) noexcept {
+    return Read<std::uint8_t>(writer, 0x4378) == 0 && Read<const void*>(writer, 0x47a8) == nullptr &&
+           Read<const void*>(context, 0xb8) == nullptr &&
+           Read<std::uint32_t>(surface, 0x48) == Read<std::uint32_t>(context, 0x778) &&
+           Read<std::uint32_t>(surface, 0x4c) == Read<std::uint32_t>(context, 0x77c);
+}
+
+void SelectGraph(SafetyHookContext& ctx) noexcept {
+    if (ready.load(std::memory_order_acquire) && static_cast<std::uint32_t>(ctx.rdx) == kBattleTask &&
+        static_cast<std::uint32_t>(ctx.r8) == kBattleGraph) {
+        ctx.r8 = kDualViewGraph;
+        if (!reportedSelection.exchange(true)) {
+            Log("Native stereo development requested Katana's authored dual-view render graph.");
+        }
+    }
+}
+
+void EnterChild(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r13 || !ctx.r12 || !ctx.rbp || !ctx.rbx) {
+        return;
+    }
+    const auto* renderContext = reinterpret_cast<const void*>(ctx.r13);
+    const auto* manager = reinterpret_cast<const void*>(ctx.rbp);
+    const auto* package = reinterpret_cast<const void*>(ctx.r12);
+    const auto* graph = ReadAt<const void*>(ctx.rbx + 0x20);
+    const auto slot = Read<std::uint32_t>(renderContext, 0x788);
+    const auto childMembers = ReadAt<std::uintptr_t>(ctx.rsp + 0x30);
+    if (!graph || childMembers < 0x18 ||
+        !IsDualViewRoot(manager, reinterpret_cast<const void*>(childMembers - 0x18))) {
+        return;
+    }
+    auto* writer = Read<void*>(renderContext, kWriter);
+    const auto activeColor = GetColorBinding(writer);
+    if (slot == kNestedView) {
+        recording = {};
+        recording.stack = ctx.rsp;
+        recording.context = renderContext;
+        recording.graph = graph;
+        recording.writer = writer;
+        if (const auto frame = TakeKatanaScenePackage(manager, package)) {
+            recording.scene = *frame;
+        }
+        if (!recording.scene.scene || !activeColor || !IsFullView(View(package, 0)) ||
+            !IsDefaultSdrColor(renderContext, writer, activeColor->surface)) {
+            return;
+        }
+        recording.base = *activeColor;
+        auto pair = ClaimKatanaStereoViews(recording.scene);
+        if (pair && pair->views[0] == View(package, 0) && pair->views[1] == View(package, kRightView) &&
+            IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
+            recording.pair = pair;
+        }
+        return;
+    }
+
+    if (slot == (kNestedView | kRightView) && ctx.rsp == recording.stack &&
+        renderContext == recording.context && package == recording.scene.package &&
+        graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
+        activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
+        recording.slot = kRightView;
+    }
+}
+
+void ObserveApplyPass(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.base.surface || !ctx.rcx || ctx.rsp + kApplyPassStack != work.stack ||
+        ctx.r8 != reinterpret_cast<std::uintptr_t>(work.writer) ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot)) {
+        return;
+    }
+    // This material call must be inside Apply's native INPUT_SCENE pass.
+    if (ReadAt<std::uintptr_t>(ctx.rsp + 0x498) != imageBase + 0x1fd4544) {
+        return;
+    }
+    const auto color = GetColorBinding(work.writer);
+    if (color && color->surface == work.base.surface) {
+        work.applyEyes |= work.slot == kRightView ? 2u : 1u;
+    }
+}
+
+void AfterWorldApply(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.stack || ctx.rsp + kChildStack != work.stack || !work.base.surface ||
+        reinterpret_cast<const void*>(ctx.r12) != work.context || !(ctx.rdi & 0xff) ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot)) {
+        return;
+    }
+    const auto* record = reinterpret_cast<const void*>(ctx.rbx);
+    const auto* instance = record ? Read<const void*>(record, 0x30) : nullptr;
+    if (!instance || !IsNode(record, instance, kWorldApply, kApplyClass)) {
+        return;
+    }
+    const auto color = GetColorBinding(work.writer);
+    const auto eye = work.slot == kRightView ? 1u : 0u;
+    if (!color || color->depth != work.base.depth || color->surface != work.base.surface ||
+        work.colorEyes != eye || (work.applyEyes & (1u << eye)) == 0) {
+        return;
+    }
+    // Copy before the native child can draw its screen layout for slot 2.
+    ++work.colorEyes;
+    if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
+        ResetKatanaEyeCapture(work.pair->frameSerial);
+        work.pair.reset();
+    }
+}
+
+void LeaveWrapper(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.stack || ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context) {
+        return;
+    }
+    const auto activeColor = GetColorBinding(work.writer);
+    const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&
+                               activeColor->surface == work.base.surface;
+    if (work.pair && (work.colorEyes != 2 || !stateRestored)) {
+        ResetKatanaEyeCapture(work.pair->frameSerial);
+    }
+    const bool hasColor = work.colorEyes != 0 && stateRestored;
+    PrepareKatanaNativeScene(hasColor ? work.scene.scene : nullptr);
+    SetKatanaStereoScene(hasColor && work.scene.rightOwnerReady ? work.scene.scene : nullptr);
+    if (hasColor && !reportedColor.exchange(true)) {
+        Log("Matched Katana's final full-view color pass to its native world scene package.");
+    }
+    work = {};
+}
+
+struct Site {
+    std::size_t rva;
+    std::span<const std::uint8_t> expected;
+    void (*callback)(SafetyHookContext&) noexcept;
+};
+
+constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
+constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
+constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
+constexpr std::uint8_t kApplyPass[]{0xff, 0x50, 0x20, 0xff, 0xc7, 0x3b, 0x7e, 0x1c, 0x72, 0xdb};
+constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
+constexpr std::array kSites{
+    Site{0x1ca0fb7, kEnter, &EnterChild},
+    Site{0x24b6e7b, kApplyPass, &ObserveApplyPass},
+    Site{0x1c54c07, kAfterApply, &AfterWorldApply},
+    Site{0x1ca1009, kLeave, &LeaveWrapper},
+    Site{0x18e76cf, kSelectA, &SelectGraph},
+    Site{0xd8f909, kSelectB, &SelectGraph},
+};
+
+}
+
+bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
+    if (!game || ready.load(std::memory_order_acquire)) {
+        return false;
+    }
+    wchar_t select[2]{};
+    const bool chooseStock = GetEnvironmentVariableW(L"DWORIGINSVR_STOCK_STEREO", select, 2) == 1 &&
+                             select[0] == L'1';
+    const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
+    auto* image = reinterpret_cast<std::byte*>(game);
+    for (const auto& site : sites) {
+        if (std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) != 0) {
+            Log("Native dual-view graph capture skipped due to different game instructions.");
+            return false;
+        }
+    }
+    try {
+        auto hooks = std::make_unique<std::array<SafetyHookMid, kSites.size()>>();
+        for (std::size_t i = 0; i < sites.size(); ++i) {
+            (*hooks)[i] = safetyhook::create_mid(image + sites[i].rva, sites[i].callback);
+            if (!(*hooks)[i]) {
+                return false;
+            }
+        }
+        imageBase = reinterpret_cast<std::uintptr_t>(image);
+        hooks.release();
+        ready.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}

@@ -15,6 +15,7 @@ GRAPH_SHA256 = "0771bea7f7c9c093bc4dd49fa77c9711d80d972dd3ffbd2ee21e6ebad5eb64a7
 DATABASE = "referenced-object-db/system/0x93fb3280.kidsobjdb"
 DATABASE_SHA256 = "ffdd97db1fcfc444e28337debc4422e8ec07114390fc5cb00e6826928a067d59"
 FIRST, LAST = 35, 53
+NATIVE_OUTER_DEPTH_CLOSE = 99
 TARGET_CLASSES = {"0x72233e17": "Plane", "0xd8272294": "Array"}
 SIZE_FIELDS = {0xB809B0DA: "width", 0xAFA78DC7: "height"}
 
@@ -176,7 +177,18 @@ def geometry_assets(report, graph, patched, database):
     root = graph["nodes"][0]
     if root["class_id"] != "0x00000000" or root["size"] != 36 or root["fields"]:
         raise ValueError("unexpected graph entry record")
-    selected = [root, *graph["nodes"][FIRST:LAST + 1]]
+    interval = graph["nodes"][FIRST:LAST + 1]
+    passes = [node["class_name"] for node in interval]
+    close = graph["nodes"][NATIVE_OUTER_DEPTH_CLOSE]
+    if (passes.count("BeginScene") != 4 or passes.count("EndScene") != 3
+            or close.get("class_name") != "EndScene" or close["record_id"] != "0xed355f90"
+            or field(close, "WriteBackMask", 4) != [0x01000000]):
+        raise ValueError("unexpected render target stack layout")
+    # The sequence has an outer depth binding (node 42) still open after 53.
+    # Its original close is node 99. That mask returns to the caller's render
+    # target stack without writing a color attachment.
+    selected = [root, *interval, close]
+    report["prototype_scope_close"] = close["record_id"]
     fragment = bytearray(patched[:0x20])
     for index, node in enumerate(selected):
         offset = node["offset"]

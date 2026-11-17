@@ -176,8 +176,6 @@ class SchemaEnumerator:
         properties = []
         for type_word, field_id, name_va, _ in SCHEMA_PROPERTY.iter_unpack(data):
             name_rva = name_va - self.image.base
-            if not type_word & 0xFFFFFF:
-                raise ValueError(f"schema has zero-width property {field_id:#x}")
             properties.append({
                 "property_id": hex_id(field_id), "name": ascii_name(self.image, name_rva),
                 "name_rva": name_rva, "type": (type_word >> 24) & 0xF,
@@ -238,11 +236,15 @@ class FactoryAudit:
         writes = list(self.assignments(body))
         direct = [entry for entry in writes if entry["vtable_rva"] != BASE_VTABLE]
         tables = {entry["vtable_rva"] for entry in direct}
-        base_objects = {entry["object_register"] for entry in writes if entry["vtable_rva"] == BASE_VTABLE}
         # A unique derived vptr replacing a base vptr on the same register is the
         # supported inline-construction pattern. Other writes remain evidence only.
-        if len(tables) == 1 and any(entry["object_register"] in base_objects for entry in direct):
-            return {"status": "inline_vptr", "candidates": direct}
+        if len(tables) == 1:
+            for derived in direct:
+                for base in writes:
+                    if (base["vtable_rva"] == BASE_VTABLE
+                            and base["object_register"] == derived["object_register"]
+                            and base["store_rva"] < derived["store_rva"]):
+                        return {"status": "inline_vptr", "base_assignment": base, "candidates": direct}
         # Check one explicit constructor call depth. A helper can write unrelated
         # objects, so this route is recorded for review without confirming ownership.
         for call in body:
@@ -439,6 +441,13 @@ def audit(args):
     return {
         "build": 21711288, "image_sha256": digest, "image_base": image.base,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "analysis_versions": {"capstone": capstone.__version__, "unicorn": unicorn.__version__},
+        "evidence_scope": {
+            "edges": "Serialized successor indices, with target zero marked as terminal.",
+            "properties": "Names require an exact property ID, element type and count from the class schema.",
+            "references": "Reference fields are assigned by native schema name. Database matches are candidates for engine lookup.",
+            "runtime": "Factory vptr assignments and corresponding virtual slots are static evidence.",
+        },
         "type_widths": widths, "type_width_table_rva": TYPE_WIDTHS,
         "registrar_rva": REGISTRAR, "descriptor_slots": DESCRIPTOR_SLOTS,
         "runtime_execute_slot": EXECUTE_SLOT,
@@ -450,7 +459,8 @@ def audit(args):
                                                 if row["node_count"]),
             "observed_classes_with_inline_vptr": sum(row.get("runtime", {}).get("status") == "inline_vptr"
                                                      for row in schemas.values() if row["node_count"]),
-            **sum((Counter(graph["counts"]) for graph in graphs.values()), Counter()),
+            **{key: sum(graph["counts"][key] for graph in graphs.values())
+               for key in next(iter(graphs.values()))["counts"]},
         },
         "unresolved_fields": [
             {"class_id": class_id, "property_id": property_id, "type": type_id,

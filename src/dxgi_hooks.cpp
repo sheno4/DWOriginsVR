@@ -180,7 +180,7 @@ struct SwapChainHooks {
 SwapChainHooks g_nativeHooks;
 SwapChainHooks g_factoryHooks;
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 struct ResizeHooks {
     Hook<ResizeBuffers> resizeBuffers;
     Hook<ResizeBuffers1> resizeBuffers1;
@@ -272,7 +272,7 @@ bool NotifyResize(IDXGISwapChain* chain) noexcept {
     if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
         return false;
     }
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
     if (chain3.Get() == g_katanaGameChain.load(std::memory_order_acquire)) {
         OnGameResize(chain3.Get());
         return true;
@@ -388,7 +388,7 @@ bool InstallChainHooks(IDXGISwapChain3* chain) noexcept {
     return present && present1 && resize && resize1;
 }
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 template <std::size_t Slot>
 HRESULT STDMETHODCALLTYPE OnProxyResize(
     IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
@@ -649,7 +649,7 @@ bool AttachNativePresentation(CreateFactory createFactory) noexcept {
 
 } // namespace
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 bool TrackKatanaSwapchainResize(IDXGISwapChain3* chain) noexcept {
     const InstallLock lock;
     if (!InstallResizeMethod<ResizeBuffers>(MethodAddress(chain, kResizeBuffersSlot), &SwapChainHooks::resizeBuffers,

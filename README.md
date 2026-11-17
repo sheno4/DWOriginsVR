@@ -9,8 +9,8 @@
 - DXGI 接入用于识别游戏的 Direct3D 12 交换链和实际提交队列。OpenXR 会话复用该设备与队列，读取预测显示时刻的头部姿态、双眼姿态和视场角。
 - 已定位战场主视图的构造、剔除视锥和后处理读取位置。桌面诊断自动记录渲染视图及 DXGI 呈现时间线。
 - 实验版在原生视图构造前合成每眼相机，让游戏在相邻帧轮流绘制左右眼。已通过编译和离线矩阵验证，也已在实机确认 OpenXR 接受两眼投影层。用户反馈闪烁和双眼错位，同一游戏时刻的双眼绘制尚未实现。
-- 已解出渲染图、任务图及相关对象定义。原生多视图是待验证的实现候选；第二视图的合法构造、实际绘制和资源生命周期还没有打通。后续工作的边界、判据和顺序见 [同帧双眼路线审查](docs/stereo-route-review.md)。
-- 已新增同帧眼对提交接口，支持离屏输入状态、帧与姿态校验、双眼原子发布；软件 D3D12 和模拟 OpenXR 的数值验证通过。游戏侧仍调用交替眼路径，待接通真正的第二次原生场景绘制。此次没有宣称完成游戏内同帧双眼。
+- 同帧开发模块从同一提交包匹配两个原生视图，在各眼场景颜色写入之后记录独立的 D3D12 拷贝。只有两次拷贝都提交到 OpenXR 使用的队列，才会发布这一帧的眼对。
+- 游戏自带的双视图渲染图已接入这条开发链路。它使用与原版战斗不同的渲染配置，目前用于验证双眼链路。保留原版战斗渲染的右眼离屏图仍在开发。两条路径的游戏内画面均待验证。相关入口见 [原生渲染入口](docs/native-render-entry.md)。
 
 相机结构、地址和单次日志采集范围见 [游戏相机静态分析](docs/katana-camera.md)。
 
@@ -26,6 +26,8 @@ cmake --build build --config Release --target DWOriginsVR
 默认 Visual Studio 生成器输出 `build/Release/DWOriginsVR.asi`。默认构建使用桌面诊断模式，模块入口兼容调用 `InitializeASI` 的 Ultimate ASI Loader。仅在验证 OpenXR 接入时启用配置项 `DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS`。桌面诊断也会尝试观测注入前已创建的 DX12 交换链。OpenXR 会话要求捕获该交换链的真实提交队列。
 
 ## 实验双眼版本
+
+构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。该模块在游戏原有的双视图渲染图运行时接入，并校验两只眼各自覆盖完整画面。开发进程在图加载前设置 `DWORIGINSVR_STOCK_STEREO=1` 可选择该图。该切换用于默认 SDR 全尺寸颜色路径的开发验证。
 
 构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 

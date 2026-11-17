@@ -6,8 +6,14 @@
 #include "log.hpp"
 #include "xr_session.hpp"
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 #include "katana_present_source.hpp"
+#endif
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+#include "katana_eye_capture.hpp"
+#include "katana_stock_stereo.hpp"
+#endif
+#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
 #include "katana_render_trace.hpp"
 #include "katana_stereo_hooks.hpp"
 #endif
@@ -88,7 +94,7 @@ public:
         const auto width = static_cast<uint32_t>(desc.Width);
         if (swapchain != swapchain_ || queue != queue_ || width != width_ ||
             desc.Height != height_ || desc.Format != format_) {
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
             if (!TrackKatanaSwapchainResize(swapchain)) {
                 return;
             }
@@ -96,7 +102,7 @@ public:
             InvalidateSourceLocked();
             if (queue != queue_) {
                 loggedTracking_ = false;
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
                 anchor_.reset();
 #endif
             }
@@ -115,6 +121,11 @@ public:
         }
 
         if (!configured_) {
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+            if (!nativeScene_) {
+                return;
+            }
+#endif
             if (now < nextConfigure_) {
                 return;
             }
@@ -130,6 +141,9 @@ public:
             }
         }
 
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+        PresentNative();
+#else
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
         // Only the eye built and consumed since the previous game Present
         // may label this buffer. Discard a missing or late camera request.
@@ -156,8 +170,9 @@ public:
 #else
         xr_.EndFrame(nullptr);
 #endif
+#endif
         configured_ = !xr_.NeedsReconfigure();
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
         if (!configured_) {
             anchor_.reset();
         }
@@ -172,10 +187,117 @@ public:
         }
     }
 
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    void SelectNativeScene(const void* scene) {
+        std::lock_guard lock(mutex_);
+        if (scene != nativeScene_) {
+            nativeScene_ = scene;
+            CancelNativeCapture();
+            anchor_.reset();
+        }
+    }
+
+    std::optional<KatanaNativeViewPair> ClaimNativeViews(const KatanaScenePackage& frame) {
+        std::lock_guard lock(mutex_);
+        if (!nativeFrame_ || claimedViews_ || !frame.scene || frame.scene != nativeScene_ ||
+            !frame.package || frame.sceneEpoch == 0) {
+            return std::nullopt;
+        }
+        claimedViews_ = TakeKatanaNativeViews(nativeFrame_->serial, frame.package);
+        if (claimedViews_ && (claimedViews_->scene != frame.scene || claimedViews_->sceneEpoch != frame.sceneEpoch)) {
+            claimedViews_.reset();
+        }
+        return claimedViews_;
+    }
+
+    bool PublishNativeEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs) {
+        std::lock_guard lock(mutex_);
+        if (!HasNativePair(pair, outputs[0].queue) || outputs[1].queue != queue_ ||
+            !outputs[0].texture || !outputs[1].texture || outputs[0].texture == outputs[1].texture) {
+            return false;
+        }
+        for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
+            const auto& output = outputs[eye];
+            nativeEyes_[eye] = {output.texture, output.state, output.subresource};
+        }
+        return true;
+    }
+
+    std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair) {
+        std::lock_guard lock(mutex_);
+        constexpr auto maxExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+        if (!HasNativePair(pair, queue_) || width_ > maxExtent || height_ > maxExtent) {
+            return std::nullopt;
+        }
+        return KatanaEyeTargets{queue_, nativeFrame_->renderExtents,
+                                {static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)}, format_};
+    }
+#endif
+
 private:
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    struct NativeEye {
+        ComPtr<ID3D12Resource> texture;
+        D3D12_RESOURCE_STATES state{};
+        std::uint32_t subresource{};
+    };
+
+    bool HasNativePair(const KatanaNativeViewPair& pair, ID3D12CommandQueue* queue) const noexcept {
+        return queue && queue == queue_ && claimedViews_ && pair == *claimedViews_ &&
+               pair.sceneEpoch != 0 && nativeFrame_ && pair.frameSerial == nativeFrame_->serial &&
+               !nativeEyes_[0].texture;
+    }
+
+    void PresentNative() {
+        CancelKatanaNativeViews();
+        if (nativeFrame_) {
+            ResetKatanaEyeCapture(nativeFrame_->serial);
+            std::array<EyeRenderSource, 2> sources{};
+            if (claimedViews_ && nativeEyes_[0].texture && nativeEyes_[1].texture) {
+                for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
+                    const auto& output = nativeEyes_[eye];
+                    sources[eye] = {output.texture.Get(), output.state, output.subresource, queue_,
+                                    claimedViews_->sceneEpoch, nativeFrame_->serial, eye};
+                }
+            }
+            xr_.EndStereoFrame(*nativeFrame_, sources);
+            nativeFrame_.reset();
+        }
+        claimedViews_.reset();
+        nativeEyes_ = {};
+        if (!nativeScene_) {
+            return;
+        }
+        auto frame = xr_.BeginStereoFrame();
+        if (!frame) {
+            return;
+        }
+        if (!anchor_ || anchorOrigin_ != frame->trackingOrigin) {
+            anchor_ = frame->head;
+            anchorOrigin_ = frame->trackingOrigin;
+        }
+        if (!xr_.PrepareStereoSubmission() || !RequestKatanaNativeViews(*frame, *anchor_, nativeScene_)) {
+            xr_.EndStereoFrame(*frame, {});
+            return;
+        }
+        nativeFrame_ = frame;
+    }
+
+    void CancelNativeCapture() noexcept {
+        CancelKatanaNativeViews();
+        ResetKatanaEyeCapture(nativeFrame_ ? nativeFrame_->serial : 0);
+        claimedViews_.reset();
+        nativeEyes_ = {};
+    }
+#endif
+
     void InvalidateSourceLocked() {
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
         ClearKatanaStereo();
+#endif
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+        CancelNativeCapture();
+        nativeFrame_.reset();
 #endif
         xr_.InvalidateSource();
     }
@@ -190,9 +312,15 @@ private:
     uint32_t height_ = 0;
     bool configured_ = false;
     bool loggedTracking_ = false;
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
     std::optional<XrPosef> anchor_;
     std::uint64_t anchorOrigin_ = 0;
+#endif
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    const void* nativeScene_ = nullptr;
+    std::optional<StereoFrame> nativeFrame_;
+    std::optional<KatanaNativeViewPair> claimedViews_;
+    std::array<NativeEye, 2> nativeEyes_;
 #endif
 };
 
@@ -228,6 +356,11 @@ void Initialize() {
     if (cameraProbe && InstallKatanaStereo(game) && InstallKatanaPresentSource(game)) {
         gameSession.store(new GameSession, std::memory_order_release);
     }
+#elif defined(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    if (InstallKatanaNativeViewProducer(game) && InstallKatanaPresentSource(game) &&
+        InstallKatanaEyeCapture(game) && InstallKatanaStockStereoGraph(game)) {
+        gameSession.store(new GameSession, std::memory_order_release);
+    }
 #else
     gameSession.store(new GameSession, std::memory_order_release);
 #endif
@@ -237,7 +370,7 @@ void Initialize() {
 }
 
 void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
     // Desktop timing can include presents generated by a downstream proxy.
     ObservePresentation(swapchain, queue);
 #else
@@ -259,7 +392,7 @@ void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexce
 #endif
 }
 
-#ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
+#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 void OnKatanaGameFrame(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
                        ID3D12Resource* renderedBuffer, std::uint64_t present) noexcept {
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
@@ -269,6 +402,52 @@ void OnKatanaGameFrame(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
             Log("Unexpected error processing the verified Katana game frame.");
         }
     }
+}
+#endif
+
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+void SetKatanaStereoScene(const void* scene) noexcept {
+    if (auto* session = gameSession.load(std::memory_order_acquire)) {
+        try {
+            session->SelectNativeScene(scene);
+        } catch (...) {
+            Log("Unable to switch the native stereo scene.");
+        }
+    }
+}
+
+std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePackage& frame) noexcept {
+    if (auto* session = gameSession.load(std::memory_order_acquire)) {
+        try {
+            return session->ClaimNativeViews(frame);
+        } catch (...) {
+            Log("Unable to match the native stereo views to the render package.");
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& pair) noexcept {
+    if (auto* session = gameSession.load(std::memory_order_acquire)) {
+        try {
+            return session->EyeTargets(pair);
+        } catch (...) {
+            Log("Unable to retrieve the native stereo target properties.");
+        }
+    }
+    return std::nullopt;
+}
+
+bool PublishKatanaStereoEyes(const KatanaNativeViewPair& pair,
+                             const std::array<KatanaEyeOutput, 2>& outputs) noexcept {
+    if (auto* session = gameSession.load(std::memory_order_acquire)) {
+        try {
+            return session->PublishNativeEyes(pair, outputs);
+        } catch (...) {
+            Log("Unable to stage the native stereo eye outputs.");
+        }
+    }
+    return false;
 }
 #endif
 

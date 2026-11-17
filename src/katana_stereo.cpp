@@ -246,4 +246,38 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
     return true;
 }
 
+std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
+                                                      const XrPosef& anchor,
+                                                      const std::array<XrView, 2>& eyes,
+                                                      float unitsPerMeter) noexcept {
+    KatanaEyeCameras pair;
+    if (nativeCamera.size() < pair.cameras_[0].size()) {
+        return std::nullopt;
+    }
+    for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
+        auto& out = pair.cameras_[eye];
+        std::memcpy(out.data(), nativeCamera.data(), out.size());
+        if (!ApplyKatanaEye(out, anchor, eyes[eye], unitsPerMeter)) {
+            return std::nullopt;
+        }
+    }
+    return pair;
+}
+
+bool KatanaEyeCameras::Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept {
+    if (eye >= cameras_.size() || nativeCamera.size() < cameras_[eye].size()) {
+        return false;
+    }
+    std::memcpy(nativeCamera.data() + cameraFieldsOffset, cameras_[eye].data() + cameraFieldsOffset,
+                sizeof(CameraFields));
+    return true;
+}
+
+bool KatanaEyeCameras::MatchesView(std::size_t eye, std::span<const std::byte> view) const noexcept {
+    constexpr auto offset = cameraFieldsOffset + offsetof(CameraFields, view);
+    constexpr auto length = 2 * sizeof(XMFLOAT4X4);
+    return eye < cameras_.size() && view.size() >= offset + length &&
+           std::memcmp(view.data() + offset, cameras_[eye].data() + offset, length) == 0;
+}
+
 }  // namespace dwvr

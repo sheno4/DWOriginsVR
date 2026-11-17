@@ -1,0 +1,48 @@
+#pragma once
+
+#include "xr_session.hpp"
+
+#include <Windows.h>
+#include <array>
+#include <cstddef>
+#include <optional>
+
+namespace dwvr {
+
+struct KatanaNativeViewPair {
+    std::uint64_t frameSerial{};
+    std::uint64_t sceneEpoch{};
+    const void* scene{};
+    const void* package{};
+    std::array<const std::byte*, 2> views{};
+    bool operator==(const KatanaNativeViewPair&) const = default;
+};
+
+struct KatanaScenePackage {
+    const void* scene{};
+    const void* manager{};
+    const void* package{};
+    std::uint64_t sceneEpoch{};
+    bool rightOwnerReady{};
+};
+
+// The native recorder arms this only after identifying the scene and its
+// registered slot 4 owners. Install separately from the legacy AFR hooks.
+bool InstallKatanaNativeViewProducer(HMODULE game) noexcept;
+// Select an observed world scene for preparation on its next native view job.
+void PrepareKatanaNativeScene(const void* scene) noexcept;
+bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor,
+                              const void* scene) noexcept;
+void CancelKatanaNativeViews() noexcept;
+
+// Call while the main native graph is consuming this exact live package.
+// A returned identity is one completed native camera job, not a game tick.
+std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager,
+                                                         const void* package) noexcept;
+
+// Match both the requested XR frame and the renderer's consumed package.
+// The game owns the package and views for the duration of that consumption.
+std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSerial,
+                                                        const void* package) noexcept;
+
+}  // namespace dwvr

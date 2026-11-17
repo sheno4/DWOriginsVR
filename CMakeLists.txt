@@ -11,7 +11,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS "Start OpenXR during game diagnostics" OFF)
 option(DWORIGINSVR_EXPERIMENTAL_STEREO "Build the experimental Katana alternating-eye path" OFF)
+option(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT "Build the Katana same-frame stereo development module" OFF)
 set(DWORIGINSVR_KATANA_UNITS_PER_METRE "100.0" CACHE STRING "Experimental Katana world scale")
+
+if(DWORIGINSVR_EXPERIMENTAL_STEREO AND DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    message(FATAL_ERROR "Choose one Katana camera producer.")
+endif()
 
 include(FetchContent)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -44,13 +49,10 @@ add_library(DWOriginsVR MODULE
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")
 target_compile_definitions(DWOriginsVR PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS OR DWORIGINSVR_EXPERIMENTAL_STEREO)
+if(DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS OR DWORIGINSVR_EXPERIMENTAL_STEREO OR DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
     target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS)
 endif()
-if(DWORIGINSVR_EXPERIMENTAL_STEREO)
-    # The alternating-eye build is a developer artifact. Keep it out of the
-    # ASI loader's automatic module scan, even if copied to the game folder.
-    set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".afr-dev.dll")
+if(DWORIGINSVR_EXPERIMENTAL_STEREO OR DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
     FetchContent_Declare(safetyhook
         GIT_REPOSITORY https://github.com/cursey/safetyhook.git
         GIT_TAG 19223663fb8a573253ffb2e82da87cc354bf5c16
@@ -59,15 +61,31 @@ if(DWORIGINSVR_EXPERIMENTAL_STEREO)
     FetchContent_MakeAvailable(safetyhook)
     target_sources(DWOriginsVR PRIVATE
         src/katana_present_source.cpp
-        src/katana_render_trace.cpp
         src/katana_stereo.cpp
-        src/katana_stereo_hooks.cpp
     )
     target_compile_definitions(DWOriginsVR PRIVATE
-        DWORIGINSVR_EXPERIMENTAL_STEREO
+        DWORIGINSVR_KATANA_PRESENT_SOURCE
         DWORIGINSVR_KATANA_UNITS_PER_METRE=${DWORIGINSVR_KATANA_UNITS_PER_METRE}
     )
     target_link_libraries(DWOriginsVR PRIVATE safetyhook::safetyhook)
+endif()
+if(DWORIGINSVR_EXPERIMENTAL_STEREO)
+    set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".afr-dev.dll")
+    target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_EXPERIMENTAL_STEREO)
+    target_sources(DWOriginsVR PRIVATE src/katana_render_trace.cpp src/katana_stereo_hooks.cpp)
+endif()
+if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".native-dev.dll")
+    target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
+    target_sources(DWOriginsVR PRIVATE
+        src/katana_eye_capture.cpp
+        src/katana_eye_graph.cpp
+        src/katana_eye_output.cpp
+        src/katana_eye_resources.cpp
+        src/katana_native_views.cpp
+        src/katana_right_slot.cpp
+        src/katana_stock_stereo.cpp
+    )
 endif()
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(DWOriginsVR PRIVATE bcrypt d3d12 d3dcompiler dxgi minhook openxr_loader)
