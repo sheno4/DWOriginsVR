@@ -68,6 +68,7 @@ enum class Stage : std::uint32_t {
     ColorTarget = 1u << 2,
     Draw = 1u << 3,
     RightOwner = 1u << 4,
+    StereoColors = 1u << 5,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -291,6 +292,14 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&
                                activeColor->surface == work.base.surface;
     if (work.pair && (work.colorEyes != 2 || !stateRestored)) {
+        if (FirstReport(Stage::StereoColors)) {
+            char message[146]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana paired draw incomplete: right=%u viewMask=%u applyMask=%u colorEyes=%u restored=%u.",
+                          static_cast<unsigned>(work.slot == kRightView), work.viewEyes, work.applyEyes,
+                          work.colorEyes, static_cast<unsigned>(stateRestored));
+            Log(message);
+        }
         ResetKatanaEyeCapture(work.pair->frameSerial);
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;

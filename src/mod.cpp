@@ -188,6 +188,7 @@ public:
         if (scene != nativeScene_) {
             nativeScene_ = scene;
             CancelNativeCapture();
+            nativeFrameDeadline_ = {};
             xr_.DiscardStereoHistory();
             anchor_.reset();
         }
@@ -203,6 +204,10 @@ public:
         if (claimedViews_ && (claimedViews_->scene != frame.scene || claimedViews_->sceneEpoch != frame.sceneEpoch)) {
             claimedViews_.reset();
         }
+        if (claimedViews_ && !loggedNativeClaim_) {
+            loggedNativeClaim_ = true;
+            Log("Katana render graph claimed a same-frame native eye pair.");
+        }
         return claimedViews_;
     }
 
@@ -215,6 +220,10 @@ public:
         for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
             const auto& output = outputs[eye];
             nativeEyes_[eye] = {output.texture, output.state, output.subresource};
+        }
+        if (!loggedNativeOutput_) {
+            loggedNativeOutput_ = true;
+            Log("Katana submitted both eye color copies on the OpenXR queue.");
         }
         return true;
     }
@@ -245,16 +254,27 @@ private:
     }
 
     void PresentNative() {
-        CancelKatanaNativeViews();
         if (nativeFrame_) {
+            const bool outputReady = claimedViews_ && nativeEyes_[0].texture && nativeEyes_[1].texture;
+            // The next Present can precede the render worker's consumption
+            // of a newly built package. Keep its sample open through that
+            // handoff, up to a bounded deadline if the game stops producing.
+            if (!outputReady && Clock::now() < nativeFrameDeadline_) {
+                return;
+            }
+            CancelKatanaNativeViews();
             ResetKatanaEyeCapture(nativeFrame_->serial);
             std::array<EyeRenderSource, 2> sources{};
-            if (claimedViews_ && nativeEyes_[0].texture && nativeEyes_[1].texture) {
+            if (outputReady) {
                 for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
                     const auto& output = nativeEyes_[eye];
                     sources[eye] = {output.texture.Get(), output.state, output.subresource, queue_,
                                     claimedViews_->sceneEpoch, nativeFrame_->serial, eye};
                 }
+            } else if (nativeScene_ && !loggedNativeDeadline_) {
+                loggedNativeDeadline_ = true;
+                Log(claimedViews_ ? "Katana eye color submission missed its frame deadline."
+                                  : "Katana eye view handoff missed its frame deadline.");
             }
             xr_.EndStereoFrame(*nativeFrame_, sources, nativeScene_ != nullptr);
             nativeFrame_.reset();
@@ -278,6 +298,7 @@ private:
             return;
         }
         nativeFrame_ = frame;
+        nativeFrameDeadline_ = Clock::now() + std::chrono::milliseconds(45);
     }
 
     void CancelNativeCapture() noexcept {
@@ -316,8 +337,12 @@ private:
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     const void* nativeScene_ = nullptr;
     std::optional<StereoFrame> nativeFrame_;
+    Clock::time_point nativeFrameDeadline_{};
     std::optional<KatanaNativeViewPair> claimedViews_;
     std::array<NativeEye, 2> nativeEyes_;
+    bool loggedNativeClaim_{};
+    bool loggedNativeOutput_{};
+    bool loggedNativeDeadline_{};
 #endif
 };
 

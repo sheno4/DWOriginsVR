@@ -253,6 +253,10 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
         if (currentRequest && job.cullMask == kEyeMask && package == job.package) {
             completed = KatanaNativeViewPair{serial, epoch, scene, framePackage, job.views};
             publishedPair = true;
+        } else if (currentRequest && !pending && !completed) {
+            // An active XR sample may span several game Presents. Give its
+            // scene another native view job if this one was incomplete.
+            pending = job.request;
         }
         ReleaseSRWLockExclusive(&handoff);
     }
