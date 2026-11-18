@@ -1,6 +1,5 @@
 #include "katana_right_slot.hpp"
 
-#include "katana_native_views.hpp"
 #include "log.hpp"
 
 #include <atomic>
@@ -62,12 +61,12 @@ const char* SlotStatusName(SlotStatus status) noexcept {
         case SlotStatus::SceneType: return "unexpected scene type";
         case SlotStatus::Instructions: return "native instruction check failed";
         case SlotStatus::LeftOwners: return "left owners unavailable";
-        case SlotStatus::ExistingOwners: return "right slot occupied without usable registered owners";
+        case SlotStatus::ExistingOwners: return "slot 4 occupied without usable registered owners";
         case SlotStatus::ResourceScopes: return "resource scope unavailable";
         case SlotStatus::ResourceLookup: return "native lookup did not return both owners";
         case SlotStatus::LeftOwnersChanged: return "left owners changed during lookup";
         case SlotStatus::SharedOwners: return "right and left share resource owners or instances";
-        case SlotStatus::RegistrationRejected: return "native registration rejected the right slot";
+        case SlotStatus::RegistrationRejected: return "native registration rejected slot 4";
     }
     return "unknown";
 }
@@ -89,7 +88,8 @@ void ReportSlotCheck(const SlotCheck& check) noexcept {
     Log(message);
 }
 
-constexpr std::uint32_t kRightBit = 1u << kKatanaStereoRightSlot;
+constexpr std::uint32_t kRightSlot = 4;
+constexpr std::uint32_t kRightBit = 1u << kRightSlot;
 constexpr std::uint32_t kSceneLockBit = 0x8000;
 constexpr std::size_t kSceneVtable = 0x3525920;
 constexpr std::size_t kSceneLock = 0x1985c;
@@ -248,7 +248,7 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
         const SceneSlotLock lock(image, scene);
         left = ReadOwners(scene, 0);
         const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
-        const auto right = ReadOwners(scene, kKatanaStereoRightSlot);
+        const auto right = ReadOwners(scene, kRightSlot);
         if (!(registered & 1u) || !left.Ready()) {
             return {SlotStatus::LeftOwners};
         }
@@ -282,7 +282,7 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
         return {SlotStatus::LeftOwnersChanged};
     }
     const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
-    const auto existing = ReadOwners(scene, kKatanaStereoRightSlot);
+    const auto existing = ReadOwners(scene, kRightSlot);
     if (registered & kRightBit) {
         return {(registered & 1u) && existing.Ready() ? SlotStatus::Ready : SlotStatus::ExistingOwners};
     }
@@ -295,7 +295,7 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
     }
     // The native insert retains both wrappers. View teardown at 0x1D03EDB
     // releases all 32 slot pairs. The temporary lookups release independently.
-    return {At<RegisterSlot>(image, kRegisterSlot)(scene, kKatanaStereoRightSlot, right.viewParam, right.camera)
+    return {At<RegisterSlot>(image, kRegisterSlot)(scene, kRightSlot, right.viewParam, right.camera)
                 ? SlotStatus::Registered : SlotStatus::RegistrationRejected};
 }
 

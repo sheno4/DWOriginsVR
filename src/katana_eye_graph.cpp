@@ -32,6 +32,7 @@ constexpr std::size_t kNoDepthOverride = 0x8fa800;
 constexpr std::size_t kScenePackageVtable = 0x35258b0;
 constexpr std::size_t kPackageDomain = 0x2c0;
 constexpr std::size_t kViewSlots = 0x158;
+constexpr std::uint32_t kRightSlot = 4;
 constexpr std::size_t kContextWriter = 0x20;
 constexpr std::size_t kContextDepthMode = 0x1681c0;
 constexpr std::size_t kWriterTargetCapacity = 0x2998;
@@ -417,7 +418,7 @@ bool KatanaEyeGraph::PrepareGeometryTargets(void* context, const void* package,
         Read<const void*>(package, 0) != At<const void*>(game_, kScenePackageVtable) ||
         PackageDomain(package, manager_) != domain_ ||
         Read<const void*>(package, kViewSlots) != views.views[0] ||
-        Read<const void*>(package, kViewSlots + sizeof(void*) * kKatanaStereoRightSlot) != views.views[1] ||
+        Read<const void*>(package, kViewSlots + sizeof(void*) * kRightSlot) != views.views[1] ||
         Virtual<const void*>(context, 0x220) != At<const void*>(game_, kNoDepthOverride) ||
         !CanBindPrivateTargets(context)) {
         return false;
