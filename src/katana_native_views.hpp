@@ -5,9 +5,13 @@
 #include <Windows.h>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
 namespace dwvr {
+
+// The stock dual-view graph and the primary-view preparation both use 0 and 6.
+inline constexpr std::uint32_t kKatanaStereoRightSlot = 6;
 
 struct KatanaNativeViewPair {
     std::uint64_t frameSerial{};
@@ -27,7 +31,7 @@ struct KatanaScenePackage {
 };
 
 // The native recorder arms this only after identifying the scene and its
-// registered slot 4 owners. Install separately from the legacy AFR hooks.
+// registered owners. Install separately from the legacy AFR hooks.
 bool InstallKatanaNativeViewProducer(HMODULE game) noexcept;
 // Select an observed world scene for preparation on its next native view job.
 void PrepareKatanaNativeScene(const void* scene) noexcept;

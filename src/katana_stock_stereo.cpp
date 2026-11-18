@@ -26,8 +26,6 @@ constexpr std::uint32_t kDualViewNode = 0x65055a15;
 constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
-constexpr std::uint32_t kRightView = 4;
-constexpr std::uint32_t kAuthoredRightView = 6;
 constexpr std::uint32_t kSharedEffectsView = 1;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kTargetEntrySize = 0x268;
@@ -64,7 +62,6 @@ std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
 std::atomic<std::uint32_t> reportedStages{};
-std::uintptr_t authoredRightEntry{};
 
 enum class Stage : std::uint32_t {
     Graph = 1u << 0,
@@ -74,6 +71,7 @@ enum class Stage : std::uint32_t {
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
     SharedEffects = 1u << 6,
+    StereoEnvironment = 1u << 7,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -156,20 +154,6 @@ void SelectGraph(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void RouteRightChild(SafetyHookContext& ctx) noexcept {
-    const auto& work = recording;
-    if (!work.pair || work.colorEyes != 1 || ctx.rsp != work.stack ||
-        ctx.r14 != authoredRightEntry || static_cast<std::uint32_t>(ctx.rsi) != kAuthoredRightView ||
-        reinterpret_cast<const void*>(ctx.r13) != work.context ||
-        reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
-        View(work.scene.package, kRightView) != work.pair->views[1]) {
-        return;
-    }
-    // Preserve the wrapper's second graph instance and redirect only its
-    // local view-slot index, before the game checks for the submitted view.
-    ctx.rsi = kRightView;
-}
-
 void EnterChild(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.r13 || !ctx.r12 || !ctx.rbp || !ctx.rbx) {
         return;
@@ -226,18 +210,19 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         }
         recording.base = *activeColor;
         auto pair = ClaimKatanaStereoViews(recording.scene);
-        if (pair && pair->views[0] == View(package, 0) && pair->views[1] == View(package, kRightView) &&
+        if (pair && pair->views[0] == View(package, 0) &&
+            pair->views[1] == View(package, kKatanaStereoRightSlot) &&
             IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
             recording.pair = pair;
         }
         return;
     }
 
-    if (slot == (kNestedView | kRightView) && ctx.rsp == recording.stack &&
+    if (slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
         renderContext == recording.context && package == recording.scene.package &&
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
-        recording.slot = kRightView;
+        recording.slot = kKatanaStereoRightSlot;
     }
 }
 
@@ -250,7 +235,7 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
         return;
     }
     // The native View has accepted this view after checking its render data.
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* view = reinterpret_cast<const void*>(ctx.rdx);
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (view && view == expected) {
@@ -260,12 +245,13 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
 
 void RouteSharedEffectsView(SafetyHookContext& ctx) noexcept {
     const auto& work = recording;
-    if (!work.pair || work.slot != kRightView || !ctx.r14 ||
+    constexpr auto relativeSlot = kKatanaStereoRightSlot + kSharedEffectsView;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || work.colorEyes != 1 || !ctx.r14 ||
         reinterpret_cast<const void*>(ctx.r10) != work.context ||
         reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
-        static_cast<std::uint32_t>(ctx.rcx) != kRightView + kSharedEffectsView ||
+        static_cast<std::uint32_t>(ctx.rcx) != relativeSlot ||
         (ReadAt<std::uint8_t>(ctx.r14 + 0x137) & 0x7fu) != kSharedEffectsView ||
-        View(work.scene.package, kRightView + kSharedEffectsView) ||
+        View(work.scene.package, relativeSlot) ||
         !View(work.scene.package, kSharedEffectsView)) {
         return;
     }
@@ -288,7 +274,7 @@ void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     }
     // Native Apply is about to copy this exact submitted view into its
     // local postprocess input. Its material subpasses may be offscreen.
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (reinterpret_cast<const void*>(ctx.rdx) == expected) {
         work.applyEyes |= 1u << eye;
@@ -308,7 +294,7 @@ void AfterWorldApply(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto color = GetColorBinding(work.writer);
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (!color || color->depth != work.base.depth || color->surface != work.base.surface ||
         work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
         return;
@@ -334,11 +320,20 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             char message[146]{};
             std::snprintf(message, sizeof(message),
                           "Katana paired draw incomplete: right=%u viewMask=%u applyMask=%u colorEyes=%u restored=%u.",
-                          static_cast<unsigned>(work.slot == kRightView), work.viewEyes, work.applyEyes,
+                          static_cast<unsigned>(work.slot == kKatanaStereoRightSlot), work.viewEyes, work.applyEyes,
                           work.colorEyes, static_cast<unsigned>(stateRestored));
             Log(message);
         }
         ResetKatanaEyeCapture(work.pair->frameSerial);
+    } else if (work.pair && FirstReport(Stage::StereoEnvironment)) {
+        // The separate environment task publishes this native per-view binding.
+        constexpr std::size_t environmentOffset = 0x3cf0;
+        const auto left = Read<const void*>(work.pair->views[0], environmentOffset);
+        const auto right = Read<const void*>(work.pair->views[1], environmentOffset);
+        char message[128]{};
+        std::snprintf(message, sizeof(message), "Katana primary stereo environment ready: left=%u right=%u.",
+                      static_cast<unsigned>(left != nullptr), static_cast<unsigned>(right != nullptr));
+        Log(message);
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;
     if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {
@@ -374,14 +369,12 @@ struct Site {
 constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
-constexpr std::uint8_t kRouteRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
-    Site{0x1ca0ed3, kRouteRight, &RouteRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
@@ -407,7 +400,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
 #endif
     const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
     auto* image = reinterpret_cast<std::byte*>(game);
-    constexpr std::array<std::uint32_t, 2> authoredViews{0, kAuthoredRightView};
+    constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
     if (std::memcmp(image + kAuthoredViewTable, authoredViews.data(), sizeof(authoredViews)) != 0) {
         Log("Native dual-view graph capture skipped due to a different view-slot table.");
         return false;
@@ -426,7 +419,6 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
                 return false;
             }
         }
-        authoredRightEntry = reinterpret_cast<std::uintptr_t>(image + kAuthoredViewTable + sizeof(std::uint32_t));
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
