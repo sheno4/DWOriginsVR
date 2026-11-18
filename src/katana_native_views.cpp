@@ -7,6 +7,7 @@
 #include <safetyhook.hpp>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -55,6 +56,7 @@ struct Job {
 
 std::atomic<bool> ready{false};
 std::atomic<std::uintptr_t> selectedScene{};
+std::atomic<std::uint32_t> reportedStages{};
 HMODULE imageModule{};
 SRWLOCK handoff = SRWLOCK_INIT;
 std::optional<Request> pending;
@@ -64,6 +66,20 @@ std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> currentSerial{};
 std::uint64_t nextSceneEpoch{};
 thread_local Job job;
+
+enum class Stage : std::uint32_t {
+    SceneSelected,
+    RightOwnerAttempt,
+    RightOwnerLost,
+    ScenePackageMissing,
+    EyePairMissing,
+    EyePairReady,
+};
+
+bool FirstReport(Stage stage) noexcept {
+    const auto bit = 1u << static_cast<std::uint32_t>(stage);
+    return (reportedStages.fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
+}
 
 template <typename T>
 T Read(std::uintptr_t address) noexcept {
@@ -87,11 +103,24 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
     job.stack = ctx.rsp;
     job.scene = ctx.rcx;
     job.manager = ctx.r8;
-    if (selectedScene.load(std::memory_order_acquire) != ctx.rcx ||
-        !EnsureKatanaRightSlot(imageModule, reinterpret_cast<void*>(ctx.rcx),
-                              reinterpret_cast<void*>(ctx.rdx), reinterpret_cast<void*>(ctx.r8)) ||
-        (Read<std::uint32_t>(ctx.rcx + kRegisteredSlots) & kEyeMask) != kEyeMask ||
+    if (selectedScene.load(std::memory_order_acquire) != ctx.rcx) {
+        return;
+    }
+    if (FirstReport(Stage::RightOwnerAttempt)) {
+        char message[144]{};
+        std::snprintf(message, sizeof(message), "Katana view job matched the selected battle scene (active package=%p).",
+                      Read<void*>(ctx.rcx + kActivePackage));
+        Log(message);
+    }
+    if (!EnsureKatanaRightSlot(imageModule, reinterpret_cast<void*>(ctx.rcx),
+                              reinterpret_cast<void*>(ctx.rdx), reinterpret_cast<void*>(ctx.r8))) {
+        return;
+    }
+    if ((Read<std::uint32_t>(ctx.rcx + kRegisteredSlots) & kEyeMask) != kEyeMask ||
         !HasOwners(ctx.rcx, kRightSlot)) {
+        if (FirstReport(Stage::RightOwnerLost)) {
+            Log("Katana view job lost a registered camera owner before the native build.");
+        }
         return;
     }
     job.rightOwnerReady = true;
@@ -183,6 +212,8 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     }
     const auto package = Read<std::uintptr_t>(job.scene + kActivePackage);
     const auto view = package ? Read<std::uintptr_t>(package + kViewSlots) : 0;
+    bool publishedPair = false;
+    bool currentRequest = false;
     if (view && Read<float>(view + 0x144) == 250000.0f) {
         AcquireSRWLockExclusive(&handoff);
         const auto epoch = ++nextSceneEpoch;
@@ -202,11 +233,21 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
             nextPreparedScene = (nextPreparedScene + 1) % preparedScenes.size();
         }
         const auto serial = currentSerial.load(std::memory_order_relaxed);
-        if (job.request && serial == job.request->frame.serial && job.cullMask == kEyeMask &&
-            package == job.package) {
+        currentRequest = job.request && serial == job.request->frame.serial;
+        if (currentRequest && job.cullMask == kEyeMask && package == job.package) {
             completed = KatanaNativeViewPair{serial, epoch, scene, framePackage, job.views};
+            publishedPair = true;
         }
         ReleaseSRWLockExclusive(&handoff);
+    }
+    if (publishedPair && FirstReport(Stage::EyePairReady)) {
+        Log("Katana produced and culled both eyes in the same native view job.");
+    } else if (currentRequest && !publishedPair && FirstReport(Stage::EyePairMissing)) {
+        char message[144]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana view job did not produce both eyes (cameraMask=%#x, cullMask=%#x, samePackage=%u).",
+                      job.cameraMask, job.cullMask, static_cast<unsigned>(package == job.package));
+        Log(message);
     }
     job = {};
 }
@@ -262,6 +303,9 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
 
 void PrepareKatanaNativeScene(const void* scene) noexcept {
     selectedScene.store(reinterpret_cast<std::uintptr_t>(scene), std::memory_order_release);
+    if (scene && FirstReport(Stage::SceneSelected)) {
+        Log("Katana renderer selected a battle scene for native right-slot preparation.");
+    }
 }
 
 bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor, const void* scene) noexcept {
@@ -289,15 +333,31 @@ std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager, co
         return std::nullopt;
     }
     std::optional<KatanaScenePackage> result;
+    bool packageSeen = false;
+    bool managerSeen = false;
     AcquireSRWLockExclusive(&handoff);
     for (auto& entry : preparedScenes) {
-        if (entry.manager == manager && entry.package == package) {
+        const bool matchesPackage = entry.package == package;
+        const bool matchesManager = entry.manager == manager;
+        if (matchesPackage && matchesManager) {
             result = entry;
             entry = {};
             break;
         }
+        packageSeen |= matchesPackage;
+        managerSeen |= matchesManager;
     }
     ReleaseSRWLockExclusive(&handoff);
+    if (!result) {
+        const auto view = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(package) + kViewSlots);
+        if (view && Read<float>(view + 0x144) == 250000.0f && FirstReport(Stage::ScenePackageMissing)) {
+            char message[144]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana battle view package missing from view jobs (packageSeen=%u, managerSeen=%u).",
+                          static_cast<unsigned>(packageSeen), static_cast<unsigned>(managerSeen));
+            Log(message);
+        }
+    }
     return result;
 }
 

@@ -1,11 +1,92 @@
 #include "katana_right_slot.hpp"
 
+#include "log.hpp"
+
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace dwvr {
 namespace {
+
+enum class SlotStatus : std::uint32_t {
+    Ready,
+    Registered,
+    SceneType,
+    Instructions,
+    LeftOwners,
+    ExistingOwners,
+    ResourceScopes,
+    ResourceLookup,
+    LeftOwnersChanged,
+    SharedOwners,
+    RegistrationRejected,
+};
+
+enum class LookupStatus {
+    Unchecked,
+    Ready,
+    Missing,
+    EmptyHolder,
+    EmptyWrapper,
+    DifferentProvider,
+    EmptyInstance,
+};
+
+struct SlotCheck {
+    SlotStatus status;
+    std::uint32_t domain{};
+    LookupStatus viewParam{};
+    LookupStatus camera{};
+};
+
+const char* LookupStatusName(LookupStatus status) noexcept {
+    switch (status) {
+        case LookupStatus::Ready: return "ready";
+        case LookupStatus::Missing: return "missing";
+        case LookupStatus::EmptyHolder: return "empty holder";
+        case LookupStatus::EmptyWrapper: return "empty wrapper";
+        case LookupStatus::DifferentProvider: return "different provider";
+        case LookupStatus::EmptyInstance: return "empty instance";
+        default: return "unchecked";
+    }
+}
+
+const char* SlotStatusName(SlotStatus status) noexcept {
+    switch (status) {
+        case SlotStatus::Ready: return "native owners already registered";
+        case SlotStatus::Registered: return "native owners registered";
+        case SlotStatus::SceneType: return "unexpected scene type";
+        case SlotStatus::Instructions: return "native instruction check failed";
+        case SlotStatus::LeftOwners: return "left owners unavailable";
+        case SlotStatus::ExistingOwners: return "slot 4 occupied without usable registered owners";
+        case SlotStatus::ResourceScopes: return "resource scope unavailable";
+        case SlotStatus::ResourceLookup: return "native lookup did not return both owners";
+        case SlotStatus::LeftOwnersChanged: return "left owners changed during lookup";
+        case SlotStatus::SharedOwners: return "right and left share resource owners or instances";
+        case SlotStatus::RegistrationRejected: return "native registration rejected slot 4";
+    }
+    return "unknown";
+}
+
+void ReportSlotCheck(const SlotCheck& check) noexcept {
+    static std::atomic<std::uint32_t> reported{};
+    const auto bit = 1u << static_cast<std::uint32_t>(check.status);
+    if (reported.fetch_or(bit, std::memory_order_relaxed) & bit) {
+        return;
+    }
+    char message[224]{};
+    if (check.status == SlotStatus::ResourceScopes || check.status == SlotStatus::ResourceLookup) {
+        std::snprintf(message, sizeof(message), "Katana right slot: %s (domain=%u, viewParam=%s, camera=%s).",
+                      SlotStatusName(check.status), check.domain, LookupStatusName(check.viewParam),
+                      LookupStatusName(check.camera));
+    } else {
+        std::snprintf(message, sizeof(message), "Katana right slot: %s.", SlotStatusName(check.status));
+    }
+    Log(message);
+}
 
 constexpr std::uint32_t kRightSlot = 4;
 constexpr std::uint32_t kRightBit = 1u << kRightSlot;
@@ -13,13 +94,6 @@ constexpr std::uint32_t kSceneLockBit = 0x8000;
 constexpr std::size_t kSceneVtable = 0x3525920;
 constexpr std::size_t kSceneLock = 0x1985c;
 constexpr std::size_t kRegisteredSlots = 0x19860;
-constexpr std::size_t kBuiltSlots = 0x19870;
-constexpr std::size_t kActivePackage = 0x18610;
-constexpr std::size_t kFirstPackage = 0x210;
-constexpr std::size_t kPackageStride = 0x60c0;
-constexpr std::size_t kPackageCount = 4;
-constexpr std::size_t kPackageViews = 0x158;
-constexpr std::size_t kViewCameraFar = 0x144;
 
 // The native View E1B6A687 pairs these keys at index 4. Each has a distinct
 // stock record in system/0x908ab6e2.kidsobjdb.
@@ -82,18 +156,6 @@ Owners ReadOwners(const void* scene, std::uint32_t slot) noexcept {
     return {Read<void*>(scene, 0x10 + 16 * slot), Read<void*>(scene, 0x18 + 16 * slot)};
 }
 
-const void* BattlePackage(const void* scene) noexcept {
-    const auto package = Read<std::uintptr_t>(scene, kActivePackage);
-    const auto first = reinterpret_cast<std::uintptr_t>(scene) + kFirstPackage;
-    if (package < first || package - first >= kPackageCount * kPackageStride ||
-        (package - first) % kPackageStride != 0 || !(Read<std::uint32_t>(scene, kBuiltSlots) & 1u)) {
-        return nullptr;
-    }
-    const auto* active = reinterpret_cast<const void*>(package);
-    const auto* view = Read<const void*>(active, kPackageViews);
-    return view && Read<float>(view, kViewCameraFar) == 250000.0f ? active : nullptr;
-}
-
 class SceneSlotLock {
 public:
     SceneSlotLock(const std::byte* image, void* scene) noexcept
@@ -135,6 +197,19 @@ public:
         return provider && Read<const void*>(provider, 0) == expectedProvider ? wrapper : nullptr;
     }
 
+    LookupStatus Status(const void* wrapper) const noexcept {
+        if (wrapper) {
+            return Read<const void*>(wrapper, 0x20) ? LookupStatus::Ready : LookupStatus::EmptyInstance;
+        }
+        if (!holder_) {
+            return LookupStatus::Missing;
+        }
+        if (!Read<const void*>(holder_, 0x20)) {
+            return LookupStatus::EmptyHolder;
+        }
+        return Read<const void*>(holder_, 0x08) ? LookupStatus::DifferentProvider : LookupStatus::EmptyWrapper;
+    }
+
 private:
     ReleaseLookup release_;
     void* manager_;
@@ -142,8 +217,7 @@ private:
     void* holder_;
 };
 
-bool HasResourceScopes(const std::byte* image, const void* manager) noexcept {
-    const auto domain = Read<std::uint32_t>(manager, 0x2f0);
+bool HasResourceScopes(const std::byte* image, const void* manager, std::uint32_t domain) noexcept {
     if (domain > 7 || !Read<const void*>(manager, 0x2d0)) {
         return false;
     }
@@ -154,44 +228,41 @@ bool HasResourceScopes(const std::byte* image, const void* manager) noexcept {
     return scope && Read<const void*>(scope, 0);
 }
 
-}  // namespace
-
-bool EnsureKatanaRightSlot(HMODULE game, void* scene, void* resourceThread, void* manager) noexcept {
-    if (!game || !scene || !manager) {
-        return false;
+SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThread, void* manager) noexcept {
+    if (Read<const void*>(scene, 0) != image + kSceneVtable) {
+        return {SlotStatus::SceneType};
     }
-    const auto* image = reinterpret_cast<const std::byte*>(game);
-    if (Read<const void*>(scene, 0) != image + kSceneVtable ||
-        std::memcmp(image + kAcquireLock, kAcquireLockBytes, sizeof(kAcquireLockBytes)) != 0 ||
+    if (std::memcmp(image + kAcquireLock, kAcquireLockBytes, sizeof(kAcquireLockBytes)) != 0 ||
         std::memcmp(image + kReleaseLock, kReleaseLockBytes, sizeof(kReleaseLockBytes)) != 0 ||
         std::memcmp(image + kLookup, kLookupBytes, sizeof(kLookupBytes)) != 0 ||
         std::memcmp(image + kReleaseLookup, kReleaseLookupBytes, sizeof(kReleaseLookupBytes)) != 0 ||
         std::memcmp(image + kFindScope, kFindScopeBytes, sizeof(kFindScopeBytes)) != 0 ||
         std::memcmp(image + kRegisterSlot, kRegisterSlotBytes, sizeof(kRegisterSlotBytes)) != 0) {
-        return false;
+        return {SlotStatus::Instructions};
     }
 
-    const void* package{};
+    // The renderer identified this battle scene from its submitted package.
+    // Native publication clears scene+0x18610 before the next view build.
     Owners left{};
     {
         const SceneSlotLock lock(image, scene);
-        package = BattlePackage(scene);
         left = ReadOwners(scene, 0);
         const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
         const auto right = ReadOwners(scene, kRightSlot);
-        if (!package || !(registered & 1u) || !left.Ready()) {
-            return false;
+        if (!(registered & 1u) || !left.Ready()) {
+            return {SlotStatus::LeftOwners};
         }
         if (registered & kRightBit) {
-            return right.Ready();
+            return {right.Ready() ? SlotStatus::Ready : SlotStatus::ExistingOwners};
         }
         if (right != Owners{}) {
-            return false;
+            return {SlotStatus::ExistingOwners};
         }
     }
 
-    if (!HasResourceScopes(image, manager)) {
-        return false;
+    const auto domain = Read<std::uint32_t>(manager, 0x2f0);
+    if (!HasResourceScopes(image, manager, domain)) {
+        return {SlotStatus::ResourceScopes, domain};
     }
     // 0x1909F20 is the native right-camera lookup at 0x1E4DEF0. The two
     // lookup references keep resources live while the scene lock is reacquired.
@@ -199,27 +270,44 @@ bool EnsureKatanaRightSlot(HMODULE game, void* scene, void* resourceThread, void
     const ResourceLookup camera(image, manager, resourceThread, kRightCamera);
     const Owners right{viewParam.Wrapper(image + kViewParamProvider),
                        camera.Wrapper(image + kPerspectiveProvider)};
-    if (!right.Ready() || right.viewParam == left.viewParam || right.camera == left.camera) {
-        return false;
+    if (!right.Ready()) {
+        return {SlotStatus::ResourceLookup, domain, viewParam.Status(right.viewParam), camera.Status(right.camera)};
+    }
+    if (right.viewParam == left.viewParam || right.camera == left.camera) {
+        return {SlotStatus::SharedOwners};
     }
 
     const SceneSlotLock lock(image, scene);
-    if (BattlePackage(scene) != package || ReadOwners(scene, 0) != left) {
-        return false;
+    if (ReadOwners(scene, 0) != left || !left.Ready()) {
+        return {SlotStatus::LeftOwnersChanged};
     }
     const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
     const auto existing = ReadOwners(scene, kRightSlot);
     if (registered & kRightBit) {
-        return (registered & 1u) && existing.Ready();
+        return {(registered & 1u) && existing.Ready() ? SlotStatus::Ready : SlotStatus::ExistingOwners};
     }
-    if (!(registered & 1u) || existing != Owners{} ||
-        Read<void*>(right.viewParam, 0x20) == Read<void*>(left.viewParam, 0x20) ||
+    if (!(registered & 1u) || existing != Owners{}) {
+        return {SlotStatus::ExistingOwners};
+    }
+    if (Read<void*>(right.viewParam, 0x20) == Read<void*>(left.viewParam, 0x20) ||
         Read<void*>(right.camera, 0x20) == Read<void*>(left.camera, 0x20)) {
-        return false;
+        return {SlotStatus::SharedOwners};
     }
     // The native insert retains both wrappers. View teardown at 0x1D03EDB
     // releases all 32 slot pairs. The temporary lookups release independently.
-    return At<RegisterSlot>(image, kRegisterSlot)(scene, kRightSlot, right.viewParam, right.camera);
+    return {At<RegisterSlot>(image, kRegisterSlot)(scene, kRightSlot, right.viewParam, right.camera)
+                ? SlotStatus::Registered : SlotStatus::RegistrationRejected};
+}
+
+}  // namespace
+
+bool EnsureKatanaRightSlot(HMODULE game, void* scene, void* resourceThread, void* manager) noexcept {
+    if (!game || !scene || !manager) {
+        return false;
+    }
+    const auto check = CheckRightSlot(reinterpret_cast<const std::byte*>(game), scene, resourceThread, manager);
+    ReportSlotCheck(check);
+    return check.status == SlotStatus::Ready || check.status == SlotStatus::Registered;
 }
 
 }  // namespace dwvr
