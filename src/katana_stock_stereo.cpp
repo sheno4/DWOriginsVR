@@ -27,6 +27,8 @@ constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
 constexpr std::uint32_t kRightView = 4;
+constexpr std::uint32_t kAuthoredRightView = 6;
+constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kTargetEntrySize = 0x268;
 constexpr std::size_t kSlotArray = 0x158;
 constexpr std::size_t kViewport = 0x1e9c;
@@ -61,6 +63,7 @@ std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
 std::atomic<std::uint32_t> reportedStages{};
+std::uintptr_t authoredRightEntry{};
 
 enum class Stage : std::uint32_t {
     Graph = 1u << 0,
@@ -149,6 +152,20 @@ void SelectGraph(SafetyHookContext& ctx) noexcept {
             Log("Native stereo development requested Katana's authored dual-view render graph.");
         }
     }
+}
+
+void RouteRightChild(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.colorEyes != 1 || ctx.rsp != work.stack ||
+        ctx.r14 != authoredRightEntry || static_cast<std::uint32_t>(ctx.rsi) != kAuthoredRightView ||
+        reinterpret_cast<const void*>(ctx.r13) != work.context ||
+        reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
+        View(work.scene.package, kRightView) != work.pair->views[1]) {
+        return;
+    }
+    // Preserve the wrapper's second graph instance and redirect only its
+    // local view-slot index, before the game checks for the submitted view.
+    ctx.rsi = kRightView;
 }
 
 void EnterChild(SafetyHookContext& ctx) noexcept {
@@ -336,11 +353,13 @@ struct Site {
 constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
+constexpr std::uint8_t kRouteRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
+    Site{0x1ca0ed3, kRouteRight, &RouteRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
@@ -365,6 +384,11 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
 #endif
     const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
     auto* image = reinterpret_cast<std::byte*>(game);
+    constexpr std::array<std::uint32_t, 2> authoredViews{0, kAuthoredRightView};
+    if (std::memcmp(image + kAuthoredViewTable, authoredViews.data(), sizeof(authoredViews)) != 0) {
+        Log("Native dual-view graph capture skipped due to a different view-slot table.");
+        return false;
+    }
     for (const auto& site : sites) {
         if (std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) != 0) {
             Log("Native dual-view graph capture skipped due to different game instructions.");
@@ -379,6 +403,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
                 return false;
             }
         }
+        authoredRightEntry = reinterpret_cast<std::uintptr_t>(image + kAuthoredViewTable + sizeof(std::uint32_t));
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
