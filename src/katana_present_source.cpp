@@ -96,6 +96,7 @@ enum class Report : std::uint32_t {
     InvalidQueue = 1u << 4,
     Accepted = 1u << 5,
     NativeStreamlineQueue = 1u << 6,
+    StreamlineRetentionFailed = 1u << 7,
 };
 
 std::atomic<bool> ready{false};
@@ -103,6 +104,7 @@ std::atomic<std::uint32_t> reported{0};
 std::atomic<std::uint64_t> gamePresents{0};
 std::uintptr_t submitReturn = 0;
 thread_local PresentScope capture;
+std::atomic<bool> streamlineRetained{false};
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 struct SubmittedList {
     ID3D12CommandQueue* queue{};
@@ -220,6 +222,18 @@ ComPtr<ID3D12CommandQueue> ResolveDirectQueue(ID3D12CommandQueue* submitted) noe
     ComPtr<ID3D12CommandQueue> nativeQueue;
     if (SUCCEEDED(queue->QueryInterface(kStreamlineNative, reinterpret_cast<void**>(underlying.GetAddressOf()))) &&
         underlying && SUCCEEDED(underlying.As(&nativeQueue))) {
+        if (!streamlineRetained.load(std::memory_order_acquire)) {
+            // Katana's submit worker can still call the queue proxy while the
+            // engine is unloading Streamline. The proxy's vtable lives in the
+            // interposer, so keep the already-loaded module mapped until exit.
+            HMODULE interposer{};
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.interposer.dll", &interposer)) {
+                streamlineRetained.store(true, std::memory_order_release);
+            } else {
+                ReportOnce(Report::StreamlineRetentionFailed,
+                           "Could not retain the Streamline command-queue proxy module.");
+            }
+        }
         queue = std::move(nativeQueue);
         ReportOnce(Report::NativeStreamlineQueue, "Resolved the submitted Streamline queue to its native D3D12 queue.");
     }
