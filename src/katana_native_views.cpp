@@ -22,6 +22,7 @@ constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
 constexpr std::size_t kViewRect = 0x1e9c;
+constexpr std::size_t kCameraShadowGroup = 0xdcc;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
 
@@ -36,6 +37,12 @@ constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 
 constexpr std::uint8_t kEnvironmentMaskBytes[]{0x89, 0x5c, 0x24, 0x50, 0x8b, 0xc3, 0x89, 0x5c, 0x24, 0x60};
 // 0x1C7DBB0's native viewport accessor reads x, y, width and height as floats.
 constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00, 0x00};
+// The stock camera stores ShadowLightGroupID in its cached frame parameters.
+// Its getter copies the cache from owner+0x2e40, so +0x3c0c becomes +0xdcc.
+constexpr std::uint8_t kStoreShadowGroupBytes[]{0x89, 0x87, 0x0c, 0x3c, 0x00, 0x00};
+constexpr std::uint8_t kCopyCameraParamsBytes[]{0x48, 0x8d, 0x93, 0x40, 0x2e, 0x00, 0x00};
+constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
+                                                  0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
 
 struct Request {
     StereoFrame frame;
@@ -51,6 +58,7 @@ struct Job {
     std::uintptr_t package{};
     std::optional<KatanaEyeCameras> cameras;
     std::array<const std::byte*, 2> views{};
+    std::uint32_t shadowGroup{};
     std::uint32_t cameraMask{};
     std::uint32_t cullMask{};
     bool rightOwnerReady{};
@@ -158,6 +166,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
     if (job.cameras && job.package == ctx.rsi && job.cameras->Write(slot == 0 ? 0 : 1, storage)) {
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
+            job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
             // The original job has already removed the current view bit.
             // Its remaining loop reads this local after constructing slot 0.
             // The scene registration and configured task masks stay intact.
@@ -165,6 +174,10 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             const auto address = ctx.rbp - remainingViewMaskOffset;
             const auto remaining = Read<std::uint32_t>(address) | (1u << kRightSlot);
             std::memcpy(reinterpret_cast<void*>(address), &remaining, sizeof(remaining));
+        } else {
+            // The right camera has its own lens pose but uses the primary
+            // camera's shadow selection for this frame.
+            std::memcpy(camera + kCameraShadowGroup, &job.shadowGroup, sizeof(job.shadowGroup));
         }
     }
 }
@@ -181,7 +194,8 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     const auto* view = reinterpret_cast<const std::byte*>(ctx.r8);
     // Check the constructor output before the native renderer can add TAA
     // jitter. The rest of the job must publish these same view instances.
-    if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
+    if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
+        Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup) {
         job.views[eye] = view;
     }
 }
@@ -326,6 +340,12 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
     auto* image = reinterpret_cast<std::byte*>(game);
     if (std::memcmp(image + 0x1c7dbd0, kViewRectBytes, sizeof(kViewRectBytes)) != 0) {
         Log("Native stereo view producer skipped due to a different viewport layout.");
+        return false;
+    }
+    if (std::memcmp(image + 0x1abb40e, kStoreShadowGroupBytes, sizeof(kStoreShadowGroupBytes)) != 0 ||
+        std::memcmp(image + 0x1a89d93, kCopyCameraParamsBytes, sizeof(kCopyCameraParamsBytes)) != 0 ||
+        std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0) {
+        Log("Native stereo view producer skipped due to different camera visual parameters.");
         return false;
     }
     for (const auto& site : kSites) {
