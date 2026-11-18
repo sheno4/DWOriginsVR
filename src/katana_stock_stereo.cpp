@@ -28,6 +28,7 @@ constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
 constexpr std::uint32_t kRightView = 4;
 constexpr std::uint32_t kAuthoredRightView = 6;
+constexpr std::uint32_t kSharedEffectsView = 1;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kTargetEntrySize = 0x268;
 constexpr std::size_t kSlotArray = 0x158;
@@ -72,6 +73,7 @@ enum class Stage : std::uint32_t {
     Draw = 1u << 3,
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
+    SharedEffects = 1u << 6,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -256,6 +258,25 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RouteSharedEffectsView(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kRightView || !ctx.r14 ||
+        reinterpret_cast<const void*>(ctx.r10) != work.context ||
+        reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
+        static_cast<std::uint32_t>(ctx.rcx) != kRightView + kSharedEffectsView ||
+        (ReadAt<std::uint8_t>(ctx.r14 + 0x137) & 0x7fu) != kSharedEffectsView ||
+        View(work.scene.package, kRightView + kSharedEffectsView) ||
+        !View(work.scene.package, kSharedEffectsView)) {
+        return;
+    }
+    // The scene supplies one auxiliary effects view. Both eyes use that
+    // view for these authored effects while the world view remains per-eye.
+    ctx.rcx = kSharedEffectsView;
+    if (FirstReport(Stage::SharedEffects)) {
+        Log("Katana resolved the shared auxiliary effects view for the right eye.");
+    }
+}
+
 void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.base.surface || !ctx.rdx || reinterpret_cast<const void*>(ctx.r13) != work.context ||
@@ -355,6 +376,7 @@ constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
 constexpr std::uint8_t kRouteRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
+constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
@@ -362,6 +384,7 @@ constexpr std::array kSites{
     Site{0x1ca0ed3, kRouteRight, &RouteRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
+    Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},

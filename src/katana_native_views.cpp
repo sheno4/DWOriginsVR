@@ -33,6 +33,7 @@ constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
+constexpr std::uint8_t kEnvironmentMaskBytes[]{0x89, 0x5c, 0x24, 0x50, 0x8b, 0xc3, 0x89, 0x5c, 0x24, 0x60};
 // 0x1C7DBB0's native viewport accessor reads x, y, width and height as floats.
 constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00, 0x00};
 
@@ -75,6 +76,7 @@ enum class Stage : std::uint32_t {
     ScenePackageMissing,
     EyePairMissing,
     EyePairReady,
+    RightEnvironment,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -273,6 +275,32 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     job = {};
 }
 
+void IncludeRightEnvironment(SafetyHookContext& ctx) noexcept {
+    if (!(ctx.rbx & 1u) || !ctx.rdi || !ctx.r15 || ctx.rsi != ctx.rdi + kViewSlots ||
+        selectedScene.load(std::memory_order_acquire) != ctx.r15 ||
+        Read<std::uintptr_t>(ctx.r15 + kActivePackage) != ctx.rdi ||
+        (Read<std::uint32_t>(ctx.r15 + kBuiltSlots) & kEyeMask) != kEyeMask) {
+        return;
+    }
+    AcquireSRWLockShared(&handoff);
+    const bool matched = completed &&
+        completed->frameSerial == currentSerial.load(std::memory_order_relaxed) &&
+        completed->scene == reinterpret_cast<const void*>(ctx.r15) &&
+        completed->package == reinterpret_cast<const void*>(ctx.rdi) &&
+        completed->views[0] == Read<const std::byte*>(ctx.rsi) &&
+        completed->views[1] == Read<const std::byte*>(ctx.rsi + sizeof(void*) * kRightSlot);
+    ReleaseSRWLockShared(&handoff);
+    if (matched) {
+        // This is a separate native task after view production. Its normal
+        // mask includes the left environment. Add the proven right view
+        // only to the task's current iteration mask.
+        ctx.rbx |= 1u << kRightSlot;
+        if (FirstReport(Stage::RightEnvironment)) {
+            Log("Katana scheduled the native sky and environment for the right eye.");
+        }
+    }
+}
+
 struct Site {
     std::size_t rva;
     std::span<const std::uint8_t> bytes;
@@ -286,6 +314,7 @@ constexpr std::array kSites{
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
+    Site{0x1d0148a, kEnvironmentMaskBytes, &IncludeRightEnvironment},
 };
 
 }  // namespace
