@@ -29,8 +29,9 @@ static_assert(kUnitsPerMeter > 0.0f);
 // runs inside the job's synchronous view-build call, before any culling.
 constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0xb6};
 constexpr std::uint8_t kCameraBytes[]{0xe8, 0xe5, 0x34, 0x01, 0x00, 0x44, 0x8b, 0x6d, 0x88};
+constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
-constexpr std::uint8_t kCulledBytes[]{0x48, 0x8b, 0x5b, 0x30, 0x48, 0x85, 0xdb, 0x75, 0xe5};
+constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
 // 0x1C7DBB0's native viewport accessor reads x, y, width and height as floats.
 constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00, 0x00};
@@ -166,6 +167,23 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
+    if (!job.cameras || ctx.rcx != job.package || ctx.r14 != job.scene || !ctx.r8) {
+        return;
+    }
+    const auto slot = static_cast<std::uint32_t>(ctx.rdx);
+    if ((slot != 0 && slot != kRightSlot) || !(job.cameraMask & (1u << slot))) {
+        return;
+    }
+    const auto eye = slot == 0 ? 0u : 1u;
+    const auto* view = reinterpret_cast<const std::byte*>(ctx.r8);
+    // Check the constructor output before the native renderer can add TAA
+    // jitter. The rest of the job must publish these same view instances.
+    if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
+        job.views[eye] = view;
+    }
+}
+
 void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
     if (!job.request || ctx.rsp != job.stack || ctx.rsi != job.request->scene ||
         ctx.r14 != job.package || job.cameraMask != kEyeMask || !(ctx.rbp & 1u) ||
@@ -173,12 +191,8 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
         return;
     }
     auto* rightView = Read<std::byte*>(job.package + kViewSlots + sizeof(void*) * kRightSlot);
-    job.views = {Read<const std::byte*>(job.package + kViewSlots), rightView};
-    constexpr auto viewBytes = KatanaCameraBasis{}.size();
     if (!job.views[0] || !job.views[1] || job.views[0] == job.views[1] ||
-        !job.cameras->MatchesView(0, {job.views[0], viewBytes}) ||
-        !job.cameras->MatchesView(1, {job.views[1], viewBytes})) {
-        job.views = {};
+        Read<const std::byte*>(job.package + kViewSlots) != job.views[0] || rightView != job.views[1]) {
         return;
     }
     constexpr std::array fullView{0.0f, 0.0f, 1.0f, 1.0f};
@@ -202,6 +216,8 @@ void ObserveCulledView(SafetyHookContext& ctx) noexcept {
     const auto slot = static_cast<std::uint32_t>(ctx.r12);
     if ((slot == 0 || slot == kRightSlot) &&
         reinterpret_cast<const std::byte*>(ctx.rsi) == job.views[slot == 0 ? 0 : 1]) {
+        // Both the empty-list branch and the completed per-entry cull join
+        // here. The game has finished this view before clearing its mask bit.
         job.cullMask |= 1u << slot;
     }
 }
@@ -245,8 +261,9 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     } else if (currentRequest && !publishedPair && FirstReport(Stage::EyePairMissing)) {
         char message[144]{};
         std::snprintf(message, sizeof(message),
-                      "Katana view job did not produce both eyes (cameraMask=%#x, cullMask=%#x, samePackage=%u).",
-                      job.cameraMask, job.cullMask, static_cast<unsigned>(package == job.package));
+                      "Katana view job missed the stereo handoff (cameras=%#x, verified=%u, culled=%#x, package=%u).",
+                      job.cameraMask, static_cast<unsigned>(!!job.views[0]) | (static_cast<unsigned>(!!job.views[1]) << 1),
+                      job.cullMask, static_cast<unsigned>(package == job.package));
         Log(message);
     }
     job = {};
@@ -261,8 +278,9 @@ struct Site {
 constexpr std::array kSites{
     Site{0x1ad8530, kBeginBytes, &BeginJob},
     Site{0x1cfff06, kCameraBytes, &PrepareView},
+    Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
-    Site{0x1ad8652, kCulledBytes, &ObserveCulledView},
+    Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
 };
 
