@@ -21,6 +21,7 @@ constexpr std::size_t kRegisteredSlots = 0x19860;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
+constexpr std::size_t kPrimaryViewMask = 0x60b8;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
@@ -43,6 +44,39 @@ constexpr std::uint8_t kStoreShadowGroupBytes[]{0x89, 0x87, 0x0c, 0x3c, 0x00, 0x
 constexpr std::uint8_t kCopyCameraParamsBytes[]{0x48, 0x8d, 0x93, 0x40, 0x2e, 0x00, 0x00};
 constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
                                                   0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
+
+struct ViewResource {
+    std::size_t stockCall;
+    std::size_t allocator;
+    std::size_t argument;
+};
+
+// The auxiliary camera path leaves these constructor arguments empty. Keep
+// the stock order, including the two allocations from the same resource pool.
+constexpr std::array kPrimaryViewResources{
+    ViewResource{0x1cff92d, 0x1ebd610, 0x58},
+    ViewResource{0x1cff93f, 0x1ebd6e0, 0x60},
+    ViewResource{0x1cff954, 0x1ebd7b0, 0x68},
+    ViewResource{0x1cff969, 0x1ebd880, 0x70},
+    ViewResource{0x1cff97e, 0x1ebd950, 0x78},
+    ViewResource{0x1cff990, 0x1ebd9f0, 0x80},
+    ViewResource{0x1cff9a2, 0x1ebda40, 0x88},
+    ViewResource{0x1cff9b4, 0x1ebdae0, 0x90},
+    ViewResource{0x1cff9c6, 0x1ebdb80, 0x98},
+    ViewResource{0x1cff9d8, 0x1ebdc20, 0xa0},
+    ViewResource{0x1cff9ea, 0x1ebdcc0, 0xa8},
+    ViewResource{0x1cff9fc, 0x1ebdd60, 0xb0},
+    ViewResource{0x1cffa0e, 0x1ebde00, 0xb8},
+    ViewResource{0x1cffa20, 0x1ebde00, 0xf8},
+    ViewResource{0x1cffa32, 0x1ebdea0, 0xc0},
+    ViewResource{0x1cffa44, 0x1ebdf40, 0xc8},
+    ViewResource{0x1cffa56, 0x1ebdfe0, 0xd0},
+    ViewResource{0x1cffa68, 0x1ebe080, 0xd8},
+    ViewResource{0x1cffa7a, 0x1ebe120, 0xe0},
+    ViewResource{0x1cffa8c, 0x1ebe1c0, 0xe8},
+    ViewResource{0x1cffa9e, 0x1ebe2d0, 0xf0},
+    ViewResource{0x1cffab0, 0x1ebe370, 0x100},
+};
 
 struct Request {
     StereoFrame frame;
@@ -97,6 +131,27 @@ T Read(std::uintptr_t address) noexcept {
     T result{};
     std::memcpy(&result, reinterpret_cast<const void*>(address), sizeof(result));
     return result;
+}
+
+void PrepareRightViewResources(SafetyHookContext& ctx) noexcept {
+    if (ctx.r8 != job.manager || ctx.r9 != job.package ||
+        (Read<std::uint32_t>(job.package + kPrimaryViewMask) & (1u << kRightSlot))) {
+        return;
+    }
+    using Allocate = void* (*)(void*, void*, std::uint32_t);
+    const auto image = reinterpret_cast<std::uintptr_t>(imageModule);
+    auto* package = reinterpret_cast<void*>(ctx.r9);
+    auto* manager = reinterpret_cast<void*>(ctx.r8);
+    // The package owns these resources. Each native allocator gets the real
+    // right slot and uses the same lifetime as its primary-camera caller.
+    for (const auto& binding : kPrimaryViewResources) {
+        const auto argument = ctx.rsp + binding.argument;
+        if (!Read<void*>(argument)) {
+            const auto allocate = reinterpret_cast<Allocate>(image + binding.allocator);
+            const auto value = allocate(package, manager, kRightSlot);
+            std::memcpy(reinterpret_cast<void*>(argument), &value, sizeof(value));
+        }
+    }
 }
 
 bool HasOwners(std::uintptr_t scene, std::uint32_t slot) noexcept {
@@ -178,6 +233,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             // The right camera has its own lens pose but uses the primary
             // camera's shadow selection for this frame.
             std::memcpy(camera + kCameraShadowGroup, &job.shadowGroup, sizeof(job.shadowGroup));
+            PrepareRightViewResources(ctx);
         }
     }
 }
@@ -338,6 +394,15 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         return false;
     }
     auto* image = reinterpret_cast<std::byte*>(game);
+    for (const auto& binding : kPrimaryViewResources) {
+        const auto expectedDisplacement = static_cast<std::int32_t>(binding.allocator) -
+                                          static_cast<std::int32_t>(binding.stockCall + 5);
+        const auto call = reinterpret_cast<std::uintptr_t>(image + binding.stockCall);
+        if (Read<std::uint8_t>(call) != 0xe8 || Read<std::int32_t>(call + 1) != expectedDisplacement) {
+            Log("Native stereo view producer skipped due to different view resource allocators.");
+            return false;
+        }
+    }
     if (std::memcmp(image + 0x1c7dbd0, kViewRectBytes, sizeof(kViewRectBytes)) != 0) {
         Log("Native stereo view producer skipped due to a different viewport layout.");
         return false;

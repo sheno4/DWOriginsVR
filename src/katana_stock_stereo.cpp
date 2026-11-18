@@ -33,6 +33,7 @@ constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kTargetEntrySize = 0x268;
 constexpr std::size_t kSlotArray = 0x158;
 constexpr std::size_t kViewport = 0x1e9c;
+constexpr std::size_t kViewParticipationMask = 0x3a7c;
 constexpr std::size_t kWriter = 0x20;
 constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
@@ -48,6 +49,7 @@ struct Recording {
     KatanaScenePackage scene;
     std::optional<KatanaNativeViewPair> pair;
     std::uintptr_t stack{};
+    std::uintptr_t applyFrame{};
     const void* context{};
     const void* graph{};
     void* writer{};
@@ -56,6 +58,7 @@ struct Recording {
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
+    std::optional<bool> leftFullApply;
     bool worldPackage{};
 };
 
@@ -144,6 +147,14 @@ bool IsDefaultSdrColor(const void* context, const void* writer, const void* surf
            Read<const void*>(context, 0xb8) == nullptr &&
            Read<std::uint32_t>(surface, 0x48) == Read<std::uint32_t>(context, 0x778) &&
            Read<std::uint32_t>(surface, 0x4c) == Read<std::uint32_t>(context, 0x77c);
+}
+
+bool IsPairedView(const Recording& work, std::uintptr_t context, std::uintptr_t package,
+                  std::uint32_t slot) noexcept {
+    return work.pair && context == reinterpret_cast<std::uintptr_t>(work.context) &&
+           package == reinterpret_cast<std::uintptr_t>(work.scene.package) && slot == work.slot &&
+           work.colorEyes == (slot == 0 ? 0u : 1u) &&
+           Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
 }
 
 void SelectGraph(SafetyHookContext& ctx) noexcept {
@@ -241,6 +252,26 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void EnableRightExposure(SafetyHookContext& ctx) noexcept {
+    if (static_cast<std::uint32_t>(ctx.rbx) == kRightView &&
+        IsPairedView(recording, ctx.r12, ctx.r13, kRightView)) {
+        // Enter the native exposure block with the real slot index. The
+        // next instruction still checks the graph's authored enable flag.
+        ctx.rax = 1;
+    }
+}
+
+void SelectRightLightingInputs(SafetyHookContext& ctx) noexcept {
+    if (static_cast<std::uint32_t>(ctx.r12) == kRightView &&
+        IsPairedView(recording, ReadAt<std::uintptr_t>(ctx.rbp - 0x28),
+                     ReadAt<std::uintptr_t>(ctx.rbp - 0x38), kRightView)) {
+        // This selector otherwise defaults to zero for auxiliary views. Use
+        // the primary eye's selection and let the native code resolve it
+        // against the right eye's own render context and inputs.
+        ctx.rax = Read<std::uint32_t>(recording.pair->views[0], kViewParticipationMask) != 1u;
+    }
+}
+
 void ObserveWorldView(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.base.surface || reinterpret_cast<const void*>(ctx.r12) != work.context ||
@@ -292,6 +323,24 @@ void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (reinterpret_cast<const void*>(ctx.rdx) == expected) {
         work.applyEyes |= 1u << eye;
+        work.applyFrame = ctx.rbp;
+    }
+}
+
+void MatchWorldApplyMode(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (ctx.rbp != work.applyFrame ||
+        !IsPairedView(work, ctx.r13, ReadAt<std::uintptr_t>(ctx.rbp - 0x30), work.slot)) {
+        return;
+    }
+
+    // The native AND combines the selected route with input availability.
+    // Match the left eye's route without overriding that availability.
+    const bool hasInput = (ctx.rax & 1u) != 0;
+    if (work.slot == 0) {
+        work.leftFullApply = hasInput && (ctx.rdi & 1u) != 0;
+    } else if (work.leftFullApply) {
+        ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xff}) | static_cast<std::uintptr_t>(*work.leftFullApply);
     }
 }
 
@@ -315,6 +364,7 @@ void AfterWorldApply(SafetyHookContext& ctx) noexcept {
     }
     // Copy before the native child can draw its screen layout for slot 2.
     ++work.colorEyes;
+    work.applyFrame = 0;
     if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
         ResetKatanaEyeCapture(work.pair->frameSerial);
         work.pair.reset();
@@ -375,17 +425,23 @@ constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
 constexpr std::uint8_t kRouteRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kRightExposure[]{0x84, 0xc0, 0x0f, 0x84, 0xad, 0x04, 0x00, 0x00};
+constexpr std::uint8_t kLightingSelection[]{0x4c, 0x8b, 0x6d, 0xd8, 0x48, 0x8d, 0x4d, 0xaf};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
+constexpr std::uint8_t kApplyMode[]{0x40, 0x22, 0xf8, 0x44, 0x0f, 0x29, 0xb4, 0x24, 0x60, 0x46, 0x00, 0x00};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
     Site{0x1ca0ed3, kRouteRight, &RouteRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
+    Site{0x1ca31f9, kRightExposure, &EnableRightExposure},
+    Site{0x1f93b5b, kLightingSelection, &SelectRightLightingInputs},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
+    Site{0x1fcf947, kApplyMode, &MatchWorldApplyMode},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x18e76cf, kSelectA, &SelectGraph},
