@@ -15,19 +15,19 @@
 namespace dwvr {
 namespace {
 
-constexpr std::uint32_t kRightSlot = 4;
-constexpr std::uint32_t kEyeMask = 1u | (1u << kRightSlot);
+constexpr std::uint32_t kEyeMask = 1u | (1u << kKatanaStereoRightSlot);
 constexpr std::size_t kRegisteredSlots = 0x19860;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
-constexpr std::size_t kPrimaryViewMask = 0x60b8;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
+constexpr std::size_t kShadowmapType = 0xe10;
+constexpr std::uint32_t kWorldDrawShadowmapType = 11;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
 
-// Five sites in the same native view-production job. The constructor site
+// These sites are in the same native view-production job. The constructor
 // runs inside the job's synchronous view-build call, before any culling.
 constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0xb6};
 constexpr std::uint8_t kCameraBytes[]{0xe8, 0xe5, 0x34, 0x01, 0x00, 0x44, 0x8b, 0x6d, 0x88};
@@ -35,7 +35,9 @@ constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
-constexpr std::uint8_t kEnvironmentMaskBytes[]{0x89, 0x5c, 0x24, 0x50, 0x8b, 0xc3, 0x89, 0x5c, 0x24, 0x60};
+// The primary camera setup and the separate environment task include both slots.
+constexpr std::uint8_t kPrimarySlotsBytes[]{0x45, 0x85, 0xd2, 0x74, 0x3a, 0x41, 0x83, 0xfa, kKatanaStereoRightSlot, 0x74, 0x34};
+constexpr std::uint8_t kPrimaryEnvironmentMaskBytes[]{0x83, 0xe3, kEyeMask};
 // 0x1C7DBB0's native viewport accessor reads x, y, width and height as floats.
 constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00, 0x00};
 // The stock camera stores ShadowLightGroupID in its cached frame parameters.
@@ -44,38 +46,14 @@ constexpr std::uint8_t kStoreShadowGroupBytes[]{0x89, 0x87, 0x0c, 0x3c, 0x00, 0x
 constexpr std::uint8_t kCopyCameraParamsBytes[]{0x48, 0x8d, 0x93, 0x40, 0x2e, 0x00, 0x00};
 constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
                                                   0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
-
-struct ViewResource {
-    std::size_t stockCall;
-    std::size_t allocator;
-    std::size_t argument;
+constexpr std::uint8_t kWorldDrawShadowProfileBytes[]{
+    0xc7, 0x83, 0x10, 0x0e, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+    0xc7, 0x83, 0x5c, 0x0e, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0xc7, 0x83, 0x60, 0x0e, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    0xc7, 0x83, 0x64, 0x0e, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
 };
-
-// The auxiliary camera path leaves these constructor arguments empty. Keep
-// the stock order, including the two allocations from the same resource pool.
-constexpr std::array kPrimaryViewResources{
-    ViewResource{0x1cff92d, 0x1ebd610, 0x58},
-    ViewResource{0x1cff93f, 0x1ebd6e0, 0x60},
-    ViewResource{0x1cff954, 0x1ebd7b0, 0x68},
-    ViewResource{0x1cff969, 0x1ebd880, 0x70},
-    ViewResource{0x1cff97e, 0x1ebd950, 0x78},
-    ViewResource{0x1cff990, 0x1ebd9f0, 0x80},
-    ViewResource{0x1cff9a2, 0x1ebda40, 0x88},
-    ViewResource{0x1cff9b4, 0x1ebdae0, 0x90},
-    ViewResource{0x1cff9c6, 0x1ebdb80, 0x98},
-    ViewResource{0x1cff9d8, 0x1ebdc20, 0xa0},
-    ViewResource{0x1cff9ea, 0x1ebdcc0, 0xa8},
-    ViewResource{0x1cff9fc, 0x1ebdd60, 0xb0},
-    ViewResource{0x1cffa0e, 0x1ebde00, 0xb8},
-    ViewResource{0x1cffa20, 0x1ebde00, 0xf8},
-    ViewResource{0x1cffa32, 0x1ebdea0, 0xc0},
-    ViewResource{0x1cffa44, 0x1ebdf40, 0xc8},
-    ViewResource{0x1cffa56, 0x1ebdfe0, 0xd0},
-    ViewResource{0x1cffa68, 0x1ebe080, 0xd8},
-    ViewResource{0x1cffa7a, 0x1ebe120, 0xe0},
-    ViewResource{0x1cffa8c, 0x1ebe1c0, 0xe8},
-    ViewResource{0x1cffa9e, 0x1ebe2d0, 0xf0},
-    ViewResource{0x1cffab0, 0x1ebe370, 0x100},
+constexpr std::uint8_t kCopyShadowmapTypeBytes[]{
+    0x8b, 0x83, 0x10, 0x0e, 0x00, 0x00, 0x89, 0x86, 0x10, 0x0e, 0x00, 0x00,
 };
 
 struct Request {
@@ -118,7 +96,6 @@ enum class Stage : std::uint32_t {
     ScenePackageMissing,
     EyePairMissing,
     EyePairReady,
-    RightEnvironment,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -131,27 +108,6 @@ T Read(std::uintptr_t address) noexcept {
     T result{};
     std::memcpy(&result, reinterpret_cast<const void*>(address), sizeof(result));
     return result;
-}
-
-void PrepareRightViewResources(SafetyHookContext& ctx) noexcept {
-    if (ctx.r8 != job.manager || ctx.r9 != job.package ||
-        (Read<std::uint32_t>(job.package + kPrimaryViewMask) & (1u << kRightSlot))) {
-        return;
-    }
-    using Allocate = void* (*)(void*, void*, std::uint32_t);
-    const auto image = reinterpret_cast<std::uintptr_t>(imageModule);
-    auto* package = reinterpret_cast<void*>(ctx.r9);
-    auto* manager = reinterpret_cast<void*>(ctx.r8);
-    // The package owns these resources. Each native allocator gets the real
-    // right slot and uses the same lifetime as its primary-camera caller.
-    for (const auto& binding : kPrimaryViewResources) {
-        const auto argument = ctx.rsp + binding.argument;
-        if (!Read<void*>(argument)) {
-            const auto allocate = reinterpret_cast<Allocate>(image + binding.allocator);
-            const auto value = allocate(package, manager, kRightSlot);
-            std::memcpy(reinterpret_cast<void*>(argument), &value, sizeof(value));
-        }
-    }
 }
 
 bool HasOwners(std::uintptr_t scene, std::uint32_t slot) noexcept {
@@ -183,7 +139,7 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
         return;
     }
     if ((Read<std::uint32_t>(ctx.rcx + kRegisteredSlots) & kEyeMask) != kEyeMask ||
-        !HasOwners(ctx.rcx, kRightSlot)) {
+        !HasOwners(ctx.rcx, kKatanaStereoRightSlot)) {
         if (FirstReport(Stage::RightOwnerLost)) {
             Log("Katana view job lost a registered camera owner before the native build.");
         }
@@ -206,7 +162,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
     }
     const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
     auto* camera = Read<std::byte*>(ctx.rsp + 0x28);
-    if ((slot != 0 && slot != kRightSlot) || camera != reinterpret_cast<std::byte*>(ctx.rbp + 0xd0)) {
+    if ((slot != 0 && slot != kKatanaStereoRightSlot) || camera != reinterpret_cast<std::byte*>(ctx.rbp + 0xd0)) {
         return;
     }
     const std::span storage{camera, KatanaCameraBasis{}.size()};
@@ -227,13 +183,18 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             // The scene registration and configured task masks stay intact.
             constexpr std::size_t remainingViewMaskOffset = 0x74;
             const auto address = ctx.rbp - remainingViewMaskOffset;
-            const auto remaining = Read<std::uint32_t>(address) | (1u << kRightSlot);
+            const auto remaining = Read<std::uint32_t>(address) | (1u << kKatanaStereoRightSlot);
             std::memcpy(reinterpret_cast<void*>(address), &remaining, sizeof(remaining));
         } else {
             // The right camera has its own lens pose but uses the primary
             // camera's shadow selection for this frame.
             std::memcpy(camera + kCameraShadowGroup, &job.shadowGroup, sizeof(job.shadowGroup));
-            PrepareRightViewResources(ctx);
+            // The right Perspective asset requests type 6. The auxiliary
+            // path had normalized it to type 11. Retain that native shadow
+            // profile in the primary slot so World View gets its bounds layout.
+            constexpr std::array<std::uint32_t, 3> profile{1, 0x80, 0x200};
+            std::memcpy(camera + kShadowmapType, &kWorldDrawShadowmapType, sizeof(kWorldDrawShadowmapType));
+            std::memcpy(camera + 0xe5c, profile.data(), sizeof(profile));
         }
     }
 }
@@ -243,7 +204,7 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto slot = static_cast<std::uint32_t>(ctx.rdx);
-    if ((slot != 0 && slot != kRightSlot) || !(job.cameraMask & (1u << slot))) {
+    if ((slot != 0 && slot != kKatanaStereoRightSlot) || !(job.cameraMask & (1u << slot))) {
         return;
     }
     const auto eye = slot == 0 ? 0u : 1u;
@@ -251,7 +212,8 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     // Check the constructor output before the native renderer can add TAA
     // jitter. The rest of the job must publish these same view instances.
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
-        Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup) {
+        Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
+        (eye == 0 || Read<std::uint32_t>(ctx.r8 + kShadowmapType) == kWorldDrawShadowmapType)) {
         job.views[eye] = view;
     }
 }
@@ -262,7 +224,7 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
         (Read<std::uint32_t>(ctx.rsi + kBuiltSlots) & kEyeMask) != kEyeMask) {
         return;
     }
-    auto* rightView = Read<std::byte*>(job.package + kViewSlots + sizeof(void*) * kRightSlot);
+    auto* rightView = Read<std::byte*>(job.package + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot);
     if (!job.views[0] || !job.views[1] || job.views[0] == job.views[1] ||
         Read<const std::byte*>(job.package + kViewSlots) != job.views[0] || rightView != job.views[1]) {
         return;
@@ -273,12 +235,11 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
         job.views = {};
         return;
     }
-    // Slot 4 can be authored for a split viewport. Use the full normalized
-    // viewport on this frame's new right-eye view before it goes to culling.
+    // Use the full normalized viewport for each eye before native culling.
     std::memcpy(rightView + kViewRect, leftRect.data(), sizeof(leftRect));
     // Extend the original cull loop after it filters against the persistent
     // task mask. It still calls the engine once for each view and scene entry.
-    ctx.rbp |= 1u << kRightSlot;
+    ctx.rbp |= 1u << kKatanaStereoRightSlot;
 }
 
 void ObserveCulledView(SafetyHookContext& ctx) noexcept {
@@ -286,7 +247,7 @@ void ObserveCulledView(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto slot = static_cast<std::uint32_t>(ctx.r12);
-    if ((slot == 0 || slot == kRightSlot) &&
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) &&
         reinterpret_cast<const std::byte*>(ctx.rsi) == job.views[slot == 0 ? 0 : 1]) {
         // Both the empty-list branch and the completed per-entry cull join
         // here. The game has finished this view before clearing its mask bit.
@@ -345,32 +306,6 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     job = {};
 }
 
-void IncludeRightEnvironment(SafetyHookContext& ctx) noexcept {
-    if (!(ctx.rbx & 1u) || !ctx.rdi || !ctx.r15 || ctx.rsi != ctx.rdi + kViewSlots ||
-        selectedScene.load(std::memory_order_acquire) != ctx.r15 ||
-        Read<std::uintptr_t>(ctx.r15 + kActivePackage) != ctx.rdi ||
-        (Read<std::uint32_t>(ctx.r15 + kBuiltSlots) & kEyeMask) != kEyeMask) {
-        return;
-    }
-    AcquireSRWLockShared(&handoff);
-    const bool matched = completed &&
-        completed->frameSerial == currentSerial.load(std::memory_order_relaxed) &&
-        completed->scene == reinterpret_cast<const void*>(ctx.r15) &&
-        completed->package == reinterpret_cast<const void*>(ctx.rdi) &&
-        completed->views[0] == Read<const std::byte*>(ctx.rsi) &&
-        completed->views[1] == Read<const std::byte*>(ctx.rsi + sizeof(void*) * kRightSlot);
-    ReleaseSRWLockShared(&handoff);
-    if (matched) {
-        // This is a separate native task after view production. Its normal
-        // mask includes the left environment. Add the proven right view
-        // only to the task's current iteration mask.
-        ctx.rbx |= 1u << kRightSlot;
-        if (FirstReport(Stage::RightEnvironment)) {
-            Log("Katana scheduled the native sky and environment for the right eye.");
-        }
-    }
-}
-
 struct Site {
     std::size_t rva;
     std::span<const std::uint8_t> bytes;
@@ -384,7 +319,6 @@ constexpr std::array kSites{
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
-    Site{0x1d0148a, kEnvironmentMaskBytes, &IncludeRightEnvironment},
 };
 
 }  // namespace
@@ -394,22 +328,20 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         return false;
     }
     auto* image = reinterpret_cast<std::byte*>(game);
-    for (const auto& binding : kPrimaryViewResources) {
-        const auto expectedDisplacement = static_cast<std::int32_t>(binding.allocator) -
-                                          static_cast<std::int32_t>(binding.stockCall + 5);
-        const auto call = reinterpret_cast<std::uintptr_t>(image + binding.stockCall);
-        if (Read<std::uint8_t>(call) != 0xe8 || Read<std::int32_t>(call + 1) != expectedDisplacement) {
-            Log("Native stereo view producer skipped due to different view resource allocators.");
-            return false;
-        }
-    }
     if (std::memcmp(image + 0x1c7dbd0, kViewRectBytes, sizeof(kViewRectBytes)) != 0) {
         Log("Native stereo view producer skipped due to a different viewport layout.");
         return false;
     }
+    if (std::memcmp(image + 0x1cfde94, kPrimarySlotsBytes, sizeof(kPrimarySlotsBytes)) != 0 ||
+        std::memcmp(image + 0x1d01481, kPrimaryEnvironmentMaskBytes, sizeof(kPrimaryEnvironmentMaskBytes)) != 0) {
+        Log("Native stereo view producer skipped due to different primary-view and environment slots.");
+        return false;
+    }
     if (std::memcmp(image + 0x1abb40e, kStoreShadowGroupBytes, sizeof(kStoreShadowGroupBytes)) != 0 ||
         std::memcmp(image + 0x1a89d93, kCopyCameraParamsBytes, sizeof(kCopyCameraParamsBytes)) != 0 ||
-        std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0) {
+        std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0 ||
+        std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
+        std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {
         Log("Native stereo view producer skipped due to different camera visual parameters.");
         return false;
     }

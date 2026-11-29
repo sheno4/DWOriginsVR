@@ -26,14 +26,12 @@ constexpr std::uint32_t kDualViewNode = 0x65055a15;
 constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
-constexpr std::uint32_t kRightView = 4;
-constexpr std::uint32_t kAuthoredRightView = 6;
 constexpr std::uint32_t kSharedEffectsView = 1;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
+constexpr std::size_t kWorldShadowRendererVtable = 0x33ef168;
 constexpr std::size_t kTargetEntrySize = 0x268;
 constexpr std::size_t kSlotArray = 0x158;
 constexpr std::size_t kViewport = 0x1e9c;
-constexpr std::size_t kViewParticipationMask = 0x3a7c;
 constexpr std::size_t kWriter = 0x20;
 constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
@@ -49,7 +47,6 @@ struct Recording {
     KatanaScenePackage scene;
     std::optional<KatanaNativeViewPair> pair;
     std::uintptr_t stack{};
-    std::uintptr_t applyFrame{};
     const void* context{};
     const void* graph{};
     void* writer{};
@@ -58,7 +55,6 @@ struct Recording {
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
-    std::optional<bool> leftFullApply;
     bool worldPackage{};
 };
 
@@ -67,7 +63,7 @@ std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
 std::atomic<std::uint32_t> reportedStages{};
-std::uintptr_t authoredRightEntry{};
+const std::byte* gameImage{};
 
 enum class Stage : std::uint32_t {
     Graph = 1u << 0,
@@ -77,6 +73,8 @@ enum class Stage : std::uint32_t {
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
     SharedEffects = 1u << 6,
+    StereoEnvironment = 1u << 7,
+    ShadowBounds = 1u << 8,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -149,14 +147,6 @@ bool IsDefaultSdrColor(const void* context, const void* writer, const void* surf
            Read<std::uint32_t>(surface, 0x4c) == Read<std::uint32_t>(context, 0x77c);
 }
 
-bool IsPairedView(const Recording& work, std::uintptr_t context, std::uintptr_t package,
-                  std::uint32_t slot) noexcept {
-    return work.pair && context == reinterpret_cast<std::uintptr_t>(work.context) &&
-           package == reinterpret_cast<std::uintptr_t>(work.scene.package) && slot == work.slot &&
-           work.colorEyes == (slot == 0 ? 0u : 1u) &&
-           Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
-}
-
 void SelectGraph(SafetyHookContext& ctx) noexcept {
     if (ready.load(std::memory_order_acquire) && static_cast<std::uint32_t>(ctx.rdx) == kBattleTask &&
         static_cast<std::uint32_t>(ctx.r8) == kBattleGraph) {
@@ -167,18 +157,36 @@ void SelectGraph(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void RouteRightChild(SafetyHookContext& ctx) noexcept {
-    const auto& work = recording;
-    if (!work.pair || work.colorEyes != 1 || ctx.rsp != work.stack ||
-        ctx.r14 != authoredRightEntry || static_cast<std::uint32_t>(ctx.rsi) != kAuthoredRightView ||
-        reinterpret_cast<const void*>(ctx.r13) != work.context ||
-        reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
-        View(work.scene.package, kRightView) != work.pair->views[1]) {
+void GuardRightChild(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) ||
+        ctx.r14 != reinterpret_cast<std::uintptr_t>(gameImage + kAuthoredViewTable + sizeof(std::uint32_t)) ||
+        static_cast<std::uint32_t>(ctx.rsi) != kKatanaStereoRightSlot) {
         return;
     }
-    // Preserve the wrapper's second graph instance and redirect only its
-    // local view-slot index, before the game checks for the submitted view.
-    ctx.rsi = kRightView;
+    const auto& work = recording;
+    if (ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context ||
+        reinterpret_cast<const void*>(ctx.r12) != work.scene.package) {
+        return;
+    }
+    if (work.pair && work.colorEyes == 1 &&
+        View(work.scene.package, kKatanaStereoRightSlot) == work.pair->views[1]) {
+        // Follow the same ownership chain as the native World View accessor.
+        // A null renderer takes the original no-shadow path. An existing
+        // renderer must own the bounds expected by the world draw.
+        const auto* wrapper = Read<const void*>(work.pair->views[1], 0x3d38);
+        const auto* holder = wrapper ? Read<const void*>(wrapper, 0x20) : nullptr;
+        const auto* renderer = holder ? Read<const std::byte*>(holder, 0) : nullptr;
+        if (!renderer ||
+            (Read<const void*>(renderer, 0) == gameImage + kWorldShadowRendererVtable &&
+             Read<const void*>(renderer, 0xca0) == renderer + 0x250)) {
+            return;
+        }
+        if (FirstReport(Stage::ShadowBounds)) {
+            Log("Katana skipped a stereo eye pair with incompatible right shadow bounds.");
+        }
+    }
+    // The native wrapper skips out-of-range entries before dereferencing a view.
+    ctx.rsi = 32;
 }
 
 void EnterChild(SafetyHookContext& ctx) noexcept {
@@ -237,38 +245,19 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         }
         recording.base = *activeColor;
         auto pair = ClaimKatanaStereoViews(recording.scene);
-        if (pair && pair->views[0] == View(package, 0) && pair->views[1] == View(package, kRightView) &&
+        if (pair && pair->views[0] == View(package, 0) &&
+            pair->views[1] == View(package, kKatanaStereoRightSlot) &&
             IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
             recording.pair = pair;
         }
         return;
     }
 
-    if (slot == (kNestedView | kRightView) && ctx.rsp == recording.stack &&
+    if (slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
         renderContext == recording.context && package == recording.scene.package &&
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
-        recording.slot = kRightView;
-    }
-}
-
-void EnableRightExposure(SafetyHookContext& ctx) noexcept {
-    if (static_cast<std::uint32_t>(ctx.rbx) == kRightView &&
-        IsPairedView(recording, ctx.r12, ctx.r13, kRightView)) {
-        // Enter the native exposure block with the real slot index. The
-        // next instruction still checks the graph's authored enable flag.
-        ctx.rax = 1;
-    }
-}
-
-void SelectRightLightingInputs(SafetyHookContext& ctx) noexcept {
-    if (static_cast<std::uint32_t>(ctx.r12) == kRightView &&
-        IsPairedView(recording, ReadAt<std::uintptr_t>(ctx.rbp - 0x28),
-                     ReadAt<std::uintptr_t>(ctx.rbp - 0x38), kRightView)) {
-        // This selector otherwise defaults to zero for auxiliary views. Use
-        // the primary eye's selection and let the native code resolve it
-        // against the right eye's own render context and inputs.
-        ctx.rax = Read<std::uint32_t>(recording.pair->views[0], kViewParticipationMask) != 1u;
+        recording.slot = kKatanaStereoRightSlot;
     }
 }
 
@@ -281,7 +270,7 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
         return;
     }
     // The native View has accepted this view after checking its render data.
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* view = reinterpret_cast<const void*>(ctx.rdx);
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (view && view == expected) {
@@ -291,12 +280,13 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
 
 void RouteSharedEffectsView(SafetyHookContext& ctx) noexcept {
     const auto& work = recording;
-    if (!work.pair || work.slot != kRightView || !ctx.r14 ||
+    constexpr auto relativeSlot = kKatanaStereoRightSlot + kSharedEffectsView;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || work.colorEyes != 1 || !ctx.r14 ||
         reinterpret_cast<const void*>(ctx.r10) != work.context ||
         reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
-        static_cast<std::uint32_t>(ctx.rcx) != kRightView + kSharedEffectsView ||
+        static_cast<std::uint32_t>(ctx.rcx) != relativeSlot ||
         (ReadAt<std::uint8_t>(ctx.r14 + 0x137) & 0x7fu) != kSharedEffectsView ||
-        View(work.scene.package, kRightView + kSharedEffectsView) ||
+        View(work.scene.package, relativeSlot) ||
         !View(work.scene.package, kSharedEffectsView)) {
         return;
     }
@@ -319,28 +309,10 @@ void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     }
     // Native Apply is about to copy this exact submitted view into its
     // local postprocess input. Its material subpasses may be offscreen.
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (reinterpret_cast<const void*>(ctx.rdx) == expected) {
         work.applyEyes |= 1u << eye;
-        work.applyFrame = ctx.rbp;
-    }
-}
-
-void MatchWorldApplyMode(SafetyHookContext& ctx) noexcept {
-    auto& work = recording;
-    if (ctx.rbp != work.applyFrame ||
-        !IsPairedView(work, ctx.r13, ReadAt<std::uintptr_t>(ctx.rbp - 0x30), work.slot)) {
-        return;
-    }
-
-    // The native AND combines the selected route with input availability.
-    // Match the left eye's route without overriding that availability.
-    const bool hasInput = (ctx.rax & 1u) != 0;
-    if (work.slot == 0) {
-        work.leftFullApply = hasInput && (ctx.rdi & 1u) != 0;
-    } else if (work.leftFullApply) {
-        ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xff}) | static_cast<std::uintptr_t>(*work.leftFullApply);
     }
 }
 
@@ -357,14 +329,13 @@ void AfterWorldApply(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto color = GetColorBinding(work.writer);
-    const auto eye = work.slot == kRightView ? 1u : 0u;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (!color || color->depth != work.base.depth || color->surface != work.base.surface ||
         work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
         return;
     }
     // Copy before the native child can draw its screen layout for slot 2.
     ++work.colorEyes;
-    work.applyFrame = 0;
     if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
         ResetKatanaEyeCapture(work.pair->frameSerial);
         work.pair.reset();
@@ -384,11 +355,20 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             char message[146]{};
             std::snprintf(message, sizeof(message),
                           "Katana paired draw incomplete: right=%u viewMask=%u applyMask=%u colorEyes=%u restored=%u.",
-                          static_cast<unsigned>(work.slot == kRightView), work.viewEyes, work.applyEyes,
+                          static_cast<unsigned>(work.slot == kKatanaStereoRightSlot), work.viewEyes, work.applyEyes,
                           work.colorEyes, static_cast<unsigned>(stateRestored));
             Log(message);
         }
         ResetKatanaEyeCapture(work.pair->frameSerial);
+    } else if (work.pair && FirstReport(Stage::StereoEnvironment)) {
+        // The separate environment task publishes this native per-view binding.
+        constexpr std::size_t environmentOffset = 0x3cf0;
+        const auto left = Read<const void*>(work.pair->views[0], environmentOffset);
+        const auto right = Read<const void*>(work.pair->views[1], environmentOffset);
+        char message[128]{};
+        std::snprintf(message, sizeof(message), "Katana primary stereo environment ready: left=%u right=%u.",
+                      static_cast<unsigned>(left != nullptr), static_cast<unsigned>(right != nullptr));
+        Log(message);
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;
     if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {
@@ -424,24 +404,26 @@ struct Site {
 constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
-constexpr std::uint8_t kRouteRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
-constexpr std::uint8_t kRightExposure[]{0x84, 0xc0, 0x0f, 0x84, 0xad, 0x04, 0x00, 0x00};
-constexpr std::uint8_t kLightingSelection[]{0x4c, 0x8b, 0x6d, 0xd8, 0x48, 0x8d, 0x4d, 0xaf};
+constexpr std::uint8_t kGuardRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kShadowAccessor[]{0x48, 0x8b, 0x81, 0x38, 0x3d, 0x00, 0x00, 0x48, 0x85, 0xc0,
+                                        0x74, 0x09, 0x48, 0x8b, 0x40, 0x20, 0x48, 0x85, 0xc0, 0x75, 0x03,
+                                        0x33, 0xc0, 0xc3, 0x48, 0x8b, 0x00, 0xc3};
+constexpr std::uint8_t kShadowVtableStore[]{0x48, 0x8d, 0x05, 0x59, 0x82, 0x73, 0x02, 0x48, 0x89, 0x07};
+constexpr std::uint8_t kShadowBoundsStore[]{0x48, 0x8d, 0x86, 0x50, 0x02, 0x00, 0x00,
+                                           0xc7, 0x86, 0x90, 0x0c, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+                                           0x8b, 0x8e, 0x90, 0x0c, 0x00, 0x00,
+                                           0x48, 0x89, 0x86, 0xa0, 0x0c, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
-constexpr std::uint8_t kApplyMode[]{0x40, 0x22, 0xf8, 0x44, 0x0f, 0x29, 0xb4, 0x24, 0x60, 0x46, 0x00, 0x00};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
-    Site{0x1ca0ed3, kRouteRight, &RouteRightChild},
+    Site{0x1ca0ed3, kGuardRight, &GuardRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
-    Site{0x1ca31f9, kRightExposure, &EnableRightExposure},
-    Site{0x1f93b5b, kLightingSelection, &SelectRightLightingInputs},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
-    Site{0x1fcf947, kApplyMode, &MatchWorldApplyMode},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x18e76cf, kSelectA, &SelectGraph},
@@ -463,9 +445,15 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
 #endif
     const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
     auto* image = reinterpret_cast<std::byte*>(game);
-    constexpr std::array<std::uint32_t, 2> authoredViews{0, kAuthoredRightView};
+    constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
     if (std::memcmp(image + kAuthoredViewTable, authoredViews.data(), sizeof(authoredViews)) != 0) {
         Log("Native dual-view graph capture skipped due to a different view-slot table.");
+        return false;
+    }
+    if (std::memcmp(image + 0x1cf9250, kShadowAccessor, sizeof(kShadowAccessor)) != 0 ||
+        std::memcmp(image + 0xcb6f08, kShadowVtableStore, sizeof(kShadowVtableStore)) != 0 ||
+        std::memcmp(image + 0x23584bc, kShadowBoundsStore, sizeof(kShadowBoundsStore)) != 0) {
+        Log("Native dual-view graph capture skipped due to different shadow renderer layout.");
         return false;
     }
     for (const auto& site : sites) {
@@ -482,7 +470,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
                 return false;
             }
         }
-        authoredRightEntry = reinterpret_cast<std::uintptr_t>(image + kAuthoredViewTable + sizeof(std::uint32_t));
+        gameImage = image;
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
