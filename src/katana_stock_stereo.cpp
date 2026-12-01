@@ -42,7 +42,8 @@ constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
 constexpr std::size_t kWriterTargetIndex = 0x299c;
 constexpr std::size_t kChildStack = 0xd0;
-constexpr std::size_t kWaterClockOffset = 0x6e0;
+constexpr std::size_t kFileNodeEntrySize = 0x10;
+constexpr std::uint64_t kFileNodeMagic = 0x303030304b474e49;
 
 // The file provider preserves the _RGK header and the original node bytes.
 // Match the wrapper asset and its RenderGraph record before changing a
@@ -64,36 +65,23 @@ struct ColorBinding {
     const void* surface{};
 };
 
-struct WaterClock {
-    float lastTime{};
-    std::array<float, 4> deltas{};
-    std::uint32_t nextDelta{};
-};
-static_assert(sizeof(WaterClock) == 0x18);
-
 struct Recording {
     KatanaScenePackage scene;
     std::optional<KatanaNativeViewPair> pair;
     std::uintptr_t stack{};
     const void* context{};
     const void* package{};
-    const void* manager{};
     const void* graph{};
     void* writer{};
     ColorBinding base;
-    void* water{};
-    WaterClock waterClock;
-    std::uintptr_t waterFrame{};
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
     bool worldPackage{};
-    bool activeBattleChild{};
 };
 
 thread_local Recording recording;
-alignas(8) thread_local std::array<std::byte, kWaterClockOffset + sizeof(WaterClock)> rightWaterClock;
 std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
@@ -112,7 +100,6 @@ enum class Stage : std::uint32_t {
     ShadowBounds = 1u << 8,
     BattleChildren = 1u << 9,
     MissingBattleChild = 1u << 10,
-    MeshletWorkspace = 1u << 11,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -157,16 +144,24 @@ bool IsOriginalBattleChild(const void* graph) noexcept {
     if (!IsNode(root, nullptr, kGraphRoot, 0)) {
         return false;
     }
-    const auto* viewSetting = Read<const void*>(root, 0x38);
-    const auto* settingsInstance = viewSetting ? Read<const void*>(viewSetting, 0x30) : nullptr;
-    if (!settingsInstance || !IsNode(viewSetting, settingsInstance, kBattleViewSetting, kViewSettingClass)) {
+    const auto* fileNodes = Read<const std::byte*>(root, 0x20);
+    if (!fileNodes || Read<std::uint32_t>(fileNodes, 8) != 0) {
         return false;
     }
-    // The full graph starts with its water pass. The reduced child goes
-    // directly from ViewSetting to SignedDistanceField.
-    const auto* water = Read<const void*>(viewSetting, 0x38);
-    const auto* waterInstance = water ? Read<const void*>(water, 0x30) : nullptr;
-    return waterInstance && IsNode(water, waterInstance, kBattleWaterPass, kWaterPassClass);
+    // The provider keeps one descriptor for every serialized node, even
+    // when it filters that node out of the executable chain. In particular
+    // it skips the water record (0xe45567d8) that distinguishes the full asset.
+    const auto* settings = fileNodes + kFileNodeEntrySize;
+    const auto* water = settings + kFileNodeEntrySize;
+    const auto* settingsHeader = Read<const void*>(settings);
+    const auto* waterHeader = Read<const void*>(water);
+    return Read<std::uint32_t>(settings, 8) == 1 && Read<std::uint32_t>(water, 8) == 2 &&
+           settingsHeader && Read<std::uint64_t>(settingsHeader) == kFileNodeMagic &&
+           Read<std::uint32_t>(settingsHeader, 0x0c) == kBattleViewSetting &&
+           Read<std::uint32_t>(settingsHeader, 0x10) == kViewSettingClass &&
+           waterHeader && Read<std::uint64_t>(waterHeader) == kFileNodeMagic &&
+           Read<std::uint32_t>(waterHeader, 0x0c) == kBattleWaterPass &&
+           Read<std::uint32_t>(waterHeader, 0x10) == kWaterPassClass;
 }
 
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept {
@@ -193,13 +188,6 @@ const void* View(const void* package, std::uint32_t slot) noexcept {
 bool IsFullView(const void* view) noexcept {
     constexpr std::array full{0.0f, 0.0f, 1.0f, 1.0f};
     return view && Read<std::array<float, 4>>(view, kViewport) == full;
-}
-
-bool HasDistinctMeshletWorkspace(const KatanaNativeViewPair& pair) noexcept {
-    constexpr std::size_t workspaceOffset = 0x3e50;
-    const auto* left = Read<const void*>(pair.views[0], workspaceOffset);
-    const auto* right = Read<const void*>(pair.views[1], workspaceOffset);
-    return !left || (right && right != left);
 }
 
 bool IsDefaultSdrColor(const void* context, const void* writer, const void* surface) noexcept {
@@ -305,10 +293,8 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         recording.stack = ctx.rsp;
         recording.context = renderContext;
         recording.package = package;
-        recording.manager = manager;
         recording.graph = graph;
         recording.writer = writer;
-        recording.activeBattleChild = originalBattle;
         if (!originalBattle) {
             if (FirstReport(Stage::MissingBattleChild)) {
                 Log("Katana could not identify the original battle graph in the stereo wrapper.");
@@ -347,14 +333,9 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         recording.base = *activeColor;
         auto pair = ClaimKatanaStereoViews(recording.scene);
         if (pair && pair->views[0] == View(package, 0) &&
-            pair->views[1] == View(package, kKatanaStereoRightSlot) && IsFullView(pair->views[1])) {
-            if (!HasDistinctMeshletWorkspace(*pair)) {
-                if (FirstReport(Stage::MeshletWorkspace)) {
-                    Log("Katana skipped an eye pair without independent meshlet workspace.");
-                }
-            } else if (BeginKatanaEyeCapture(*pair)) {
-                recording.pair = pair;
-            }
+            pair->views[1] == View(package, kKatanaStereoRightSlot) &&
+            IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
+            recording.pair = pair;
         }
         return;
     }
@@ -364,68 +345,6 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
         recording.slot = kKatanaStereoRightSlot;
-        recording.activeBattleChild = true;
-    }
-}
-
-bool IsActiveBattleChild(std::uintptr_t context, std::uintptr_t package, std::uintptr_t manager,
-                         std::uint32_t nestedSlot) noexcept {
-    const auto& work = recording;
-    return work.activeBattleChild && context == reinterpret_cast<std::uintptr_t>(work.context) &&
-           package == reinterpret_cast<std::uintptr_t>(work.package) &&
-           manager == reinterpret_cast<std::uintptr_t>(work.manager) &&
-           nestedSlot == (kNestedView | work.slot) && Read<std::uint32_t>(work.context, 0x788) == nestedSlot;
-}
-
-void ResolveBattleMeshletSlot(SafetyHookContext& ctx) noexcept {
-    if (IsActiveBattleChild(ctx.rdi, ctx.rbx, ctx.rbp, static_cast<std::uint32_t>(ctx.r15))) {
-        ctx.r15 &= ~kNestedView;
-    }
-}
-
-void GenerateBattleHiZSlot(SafetyHookContext& ctx) noexcept {
-    if (IsActiveBattleChild(ctx.rdi, ctx.rbx, ctx.rsi, static_cast<std::uint32_t>(ctx.rax))) {
-        ctx.rax &= ~kNestedView;
-    }
-}
-
-void EnterWaterClock(SafetyHookContext& ctx) noexcept {
-    auto& work = recording;
-    const auto context = ReadAt<std::uintptr_t>(ctx.rbp + 0x88);
-    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x60);
-    if (!ctx.rsi || slot != work.slot ||
-        !IsActiveBattleChild(context, ctx.r13, ReadAt<std::uintptr_t>(ctx.rbp - 0x28), kNestedView | slot) ||
-        ReadAt<const void*>(ctx.rbp + 0x4748) != gameImage + 0x1fe6758) {
-        return;
-    }
-    auto* water = reinterpret_cast<void*>(ctx.rsi);
-    if (slot == 0) {
-        // Keep the pre-advance samples so the next eye uses the same time
-        // delta. Only the left pass commits the shared clock.
-        work.water = water;
-        work.waterClock = Read<WaterClock>(water, kWaterClockOffset);
-    } else if (water == work.water && work.waterClock.nextDelta < work.waterClock.deltas.size()) {
-        // In this block the engine only accesses the clock and averages its
-        // four deltas. Give that calculation private storage for this eye.
-        std::memcpy(rightWaterClock.data() + kWaterClockOffset, &work.waterClock, sizeof(work.waterClock));
-        work.waterFrame = ctx.rbp;
-        ctx.rsi = reinterpret_cast<std::uintptr_t>(rightWaterClock.data());
-    }
-}
-
-void LeaveWaterClock(SafetyHookContext& ctx) noexcept {
-    auto& work = recording;
-    if (ctx.rbp == work.waterFrame && ctx.rsi == reinterpret_cast<std::uintptr_t>(rightWaterClock.data())) {
-        ctx.rsi = reinterpret_cast<std::uintptr_t>(work.water);
-        work.waterFrame = 0;
-    }
-}
-
-void LeaveChild(SafetyHookContext& ctx) noexcept {
-    auto& work = recording;
-    if (ctx.rsp == work.stack && reinterpret_cast<const void*>(ctx.r13) == work.context &&
-        reinterpret_cast<const void*>(ctx.r12) == work.package) {
-        work.activeBattleChild = false;
     }
 }
 
@@ -583,11 +502,6 @@ constexpr std::uint8_t kNodeFactoryFrame[]{
 constexpr std::uint8_t kGraphProviderNodeCall[]{0xe8, 0x50, 0xa3, 0x00, 0x01, 0x48, 0x8b, 0x08};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
 constexpr std::uint8_t kGuardRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
-constexpr std::uint8_t kResolveMeshletSlot[]{0x41, 0x83, 0xff, 0x20, 0x0f, 0x83, 0x0f, 0x03, 0x00, 0x00};
-constexpr std::uint8_t kGenerateHiZSlot[]{0x89, 0x44, 0x24, 0x60, 0x83, 0xf8, 0x20, 0x0f, 0x83, 0x96, 0x03, 0x00, 0x00};
-constexpr std::uint8_t kChildReturn[]{0x8b, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xff, 0xc0};
-constexpr std::uint8_t kWaterClockBegin[]{0xf3, 0x41, 0x0f, 0x10, 0x95, 0xa4, 0x02, 0x00, 0x00};
-constexpr std::uint8_t kWaterClockEnd[]{0x48, 0x8d, 0x95, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x4d, 0x90};
 constexpr std::uint8_t kShadowAccessor[]{0x48, 0x8b, 0x81, 0x38, 0x3d, 0x00, 0x00, 0x48, 0x85, 0xc0,
                                         0x74, 0x09, 0x48, 0x8b, 0x40, 0x20, 0x48, 0x85, 0xc0, 0x75, 0x03,
                                         0x33, 0xc0, 0xc3, 0x48, 0x8b, 0x00, 0xc3};
@@ -604,11 +518,6 @@ constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 
 constexpr std::array kSites{
     Site{0x1ca0ed3, kGuardRight, &GuardRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
-    Site{0x1ca0fce, kChildReturn, &LeaveChild},
-    Site{0x1cac166, kResolveMeshletSlot, &ResolveBattleMeshletSlot},
-    Site{0x1cac6c1, kGenerateHiZSlot, &GenerateBattleHiZSlot},
-    Site{0x1f6656f, kWaterClockBegin, &EnterWaterClock},
-    Site{0x1f66610, kWaterClockEnd, &LeaveWaterClock},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
