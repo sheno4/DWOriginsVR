@@ -68,6 +68,10 @@
 
 ## 战斗几何的第二眼目标
 
+原版战斗任务图 `0xBD13A52E` 在建立相机和初步裁剪之后，单独登记不透明、透明和阴影几何。场景物体登记节点 19（`0xE6352A4A`）的三组掩码都包含槽位 0 和 6，但节点 20（`0x14EDDAFC`）和 25（`0x925404E0`）分别使用 `0xFFFF0001` 和 `0xFFFF0021`，漏掉了槽位 6。两组名单由运行时填充。
+
+开发版在 `0x1AD996A` 核对战场提交包及当前眼对，只扩展这两种登记参数的右眼位。原生串行和并行分发仍各自按眼裁剪并登记物体。浮动原点的更新和撤销仍由原任务处理。双眼绘制后的单次数值日志记录 World 几何列表计数和三个 StaticTerrain 绑定，供区分几何准备和最终合成故障。
+
 `tools/audit_native_graph_schema.py` 从注册桩和类 ID 确认描述表，经有限范围的指令模拟读取其属性描述。识别 15 份图的 1,587 个节点、1,597 条有效边和 24,555 个有名称的属性实例，保留 683 个未知属性实例。工厂内的虚表写入候选和已确认的描述表分开记录。结果位于 `build/unpacked/render-assets-21711288/native-graph-schema.json`。Capstone 5.0.7 和 Unicorn 2.1.4 是独立分析依赖，仅供读取本地资源与模拟属性枚举，不构成游戏模块依赖。 [Capstone](https://github.com/capstone-engine/capstone) · [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/releases/tag/2.1.4)
 
 `tools/prepare_geometry_eye.py` 按主图 `0x8698A511` 的节点 35–53 生成第二眼目标记录及字段编辑。这个范围包括两段深度目标写入和 GBuffer 的七个颜色附件。七个显式目标都来自 `0x93FB3280.kidsobjdb`，实际类型为五个 `Plane` 与两个 `Array`。计划按源图和对象库 SHA-256 验证，对原始字段位置逐项核对后生成 17 处重绑定，包括附件写入与随后读取深度和速度的节点。两个 Array 的 surface 索引保持原样。

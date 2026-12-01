@@ -7,6 +7,7 @@
 
 #include <safetyhook.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -96,7 +97,7 @@ enum class Stage : std::uint32_t {
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
     SharedEffects = 1u << 6,
-    StereoEnvironment = 1u << 7,
+    StereoWorldBindings = 1u << 7,
     ShadowBounds = 1u << 8,
     BattleChildren = 1u << 9,
     MissingBattleChild = 1u << 10,
@@ -447,14 +448,27 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             Log(message);
         }
         ResetKatanaEyeCapture(work.pair->frameSerial);
-    } else if (work.pair && FirstReport(Stage::StereoEnvironment)) {
-        // The separate environment task publishes this native per-view binding.
-        constexpr std::size_t environmentOffset = 0x3cf0;
-        const auto left = Read<const void*>(work.pair->views[0], environmentOffset);
-        const auto right = Read<const void*>(work.pair->views[1], environmentOffset);
-        char message[128]{};
-        std::snprintf(message, sizeof(message), "Katana primary stereo environment ready: left=%u right=%u.",
-                      static_cast<unsigned>(left != nullptr), static_cast<unsigned>(right != nullptr));
+    } else if (work.pair && FirstReport(Stage::StereoWorldBindings)) {
+        // The native World model draw gets this count from view+0x3a90.
+        // Use its overflow convention and report only after both eye draws.
+        const auto worldEntries = [](const std::byte* view) {
+            const auto count = Read<std::int32_t>(view, 0x3a9c);
+            return count >= 0 ? static_cast<std::uint32_t>(count) :
+                                std::min(static_cast<std::uint32_t>(~count), Read<std::uint32_t>(view, 0x3a98));
+        };
+        const auto terrain = [](const std::byte* view) {
+            return static_cast<unsigned>(Read<const void*>(view, 0x3ce0) != nullptr) |
+                   (static_cast<unsigned>(Read<const void*>(view, 0x3d18) != nullptr) << 1) |
+                   (static_cast<unsigned>(Read<const void*>(view, 0x3d20) != nullptr) << 2);
+        };
+        const auto* left = work.pair->views[0];
+        const auto* right = work.pair->views[1];
+        char message[176]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana stereo world bindings (left/right): entries=%u/%u terrain=%#x/%#x environment=%u/%u.",
+                      worldEntries(left), worldEntries(right), terrain(left), terrain(right),
+                      static_cast<unsigned>(Read<const void*>(left, 0x3cf0) != nullptr),
+                      static_cast<unsigned>(Read<const void*>(right, 0x3cf0) != nullptr));
         Log(message);
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;

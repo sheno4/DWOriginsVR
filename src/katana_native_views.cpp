@@ -15,7 +15,8 @@
 namespace dwvr {
 namespace {
 
-constexpr std::uint32_t kEyeMask = 1u | (1u << kKatanaStereoRightSlot);
+constexpr std::uint32_t kRightEyeBit = 1u << kKatanaStereoRightSlot;
+constexpr std::uint32_t kEyeMask = 1u | kRightEyeBit;
 constexpr std::size_t kRegisteredSlots = 0x19860;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
@@ -35,6 +36,9 @@ constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
+// RegisterScenePlaceableByListContainer has copied all three masks into its
+// per-execution arguments here, before choosing a serial or parallel worker.
+constexpr std::uint8_t kPlaceableMasksBytes[]{0xb0, 0x01, 0x48, 0x83, 0xc4, 0x20, 0x41, 0x5f, 0x41, 0x5e, 0x5f, 0xc3};
 // The primary camera setup and the separate environment task include both slots.
 constexpr std::uint8_t kPrimarySlotsBytes[]{0x45, 0x85, 0xd2, 0x74, 0x3a, 0x41, 0x83, 0xfa, kKatanaStereoRightSlot, 0x74, 0x34};
 constexpr std::uint8_t kPrimaryEnvironmentMaskBytes[]{0x83, 0xe3, kEyeMask};
@@ -96,6 +100,8 @@ enum class Stage : std::uint32_t {
     ScenePackageMissing,
     EyePairMissing,
     EyePairReady,
+    PrimaryPlaceables,
+    FloatingOriginPlaceables,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -183,7 +189,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             // The scene registration and configured task masks stay intact.
             constexpr std::size_t remainingViewMaskOffset = 0x74;
             const auto address = ctx.rbp - remainingViewMaskOffset;
-            const auto remaining = Read<std::uint32_t>(address) | (1u << kKatanaStereoRightSlot);
+            const auto remaining = Read<std::uint32_t>(address) | kRightEyeBit;
             std::memcpy(reinterpret_cast<void*>(address), &remaining, sizeof(remaining));
         } else {
             // The right camera has its own lens pose but uses the primary
@@ -239,7 +245,7 @@ void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
     std::memcpy(rightView + kViewRect, leftRect.data(), sizeof(leftRect));
     // Extend the original cull loop after it filters against the persistent
     // task mask. It still calls the engine once for each view and scene entry.
-    ctx.rbp |= 1u << kKatanaStereoRightSlot;
+    ctx.rbp |= kRightEyeBit;
 }
 
 void ObserveCulledView(SafetyHookContext& ctx) noexcept {
@@ -306,6 +312,47 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     job = {};
 }
 
+bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
+    if (!scene || selectedScene.load(std::memory_order_acquire) != scene ||
+        (Read<std::uint32_t>(scene + kBuiltSlots) & kEyeMask) != kEyeMask) {
+        return false;
+    }
+    const auto package = Read<std::uintptr_t>(scene + kActivePackage);
+    AcquireSRWLockShared(&handoff);
+    const bool matches = package && completed && completed->scene == reinterpret_cast<const void*>(scene) &&
+        completed->package == reinterpret_cast<const void*>(package) &&
+        Read<const std::byte*>(package + kViewSlots) == completed->views[0] &&
+        Read<const std::byte*>(package + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot) == completed->views[1];
+    ReleaseSRWLockShared(&handoff);
+    return matches;
+}
+
+void RegisterRightPlaceables(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rdi) {
+        return;
+    }
+    constexpr std::uint32_t primaryMask = 0xffff0001u;
+    constexpr std::uint32_t floatingOriginMask = 0xffff0021u;
+    constexpr std::size_t masksOffset = 0x20;
+    using Masks = std::array<std::uint32_t, 3>;
+    auto masks = Read<Masks>(ctx.rdi + masksOffset);
+    const auto mask = masks[0];
+    if ((mask != primaryMask && mask != floatingOriginMask) ||
+        masks[1] != mask || masks[2] != mask ||
+        !Read<std::uint32_t>(ctx.rdi + 0x10) ||
+        !HasPreparedStereoViews(Read<std::uintptr_t>(ctx.rdi))) {
+        return;
+    }
+    // The native providers still cull and build draw data independently for
+    // each selected view. Preserve all other authored slot bits and list data.
+    masks.fill(mask | kRightEyeBit);
+    std::memcpy(reinterpret_cast<void*>(ctx.rdi + masksOffset), masks.data(), sizeof(masks));
+    if (FirstReport(mask == primaryMask ? Stage::PrimaryPlaceables : Stage::FloatingOriginPlaceables)) {
+        Log(mask == primaryMask ? "Katana included the native right view in primary battle placeable registration." :
+                                  "Katana included the native right view in floating-origin battle placeable registration.");
+    }
+}
+
 struct Site {
     std::size_t rva;
     std::span<const std::uint8_t> bytes;
@@ -319,6 +366,7 @@ constexpr std::array kSites{
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
+    Site{0x1ad996a, kPlaceableMasksBytes, &RegisterRightPlaceables},
 };
 
 }  // namespace
