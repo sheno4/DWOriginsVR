@@ -10,7 +10,7 @@
 - 已定位战场主视图的构造、剔除视锥和后处理读取位置。桌面诊断自动记录渲染视图及 DXGI 呈现时间线。
 - 实验版在原生视图构造前合成每眼相机，让游戏在相邻帧轮流绘制左右眼。已通过编译和离线矩阵验证，也已在实机确认 OpenXR 接受两眼投影层。用户反馈闪烁和双眼错位，同一游戏时刻的双眼绘制尚未实现。
 - 同帧开发模块从同一提交包匹配两个原生视图，在各眼场景颜色写入之后记录独立的 D3D12 拷贝。只有两次拷贝都提交到 OpenXR 使用的队列，才会发布这一帧的眼对。
-- 游戏自带的双视图渲染图已接入这条开发链路。它使用与原版战斗不同的渲染配置，目前用于验证双眼链路。保留原版战斗渲染的右眼离屏图仍在开发。两条路径的游戏内画面均待验证。相关入口见 [原生渲染入口](docs/native-render-entry.md)。
+- 同帧开发版利用原生双视图节点调度两个原版战场图实例。左右眼使用主视图槽位 0 和 6，分别捕获战场合成后的颜色。游戏内画面及共享时序资源仍待验证。相关入口见 [原生渲染入口](docs/native-render-entry.md)。
 
 相机结构、地址和单次日志采集范围见 [游戏相机静态分析](docs/katana-camera.md)。
 
@@ -27,7 +27,7 @@ cmake --build build --config Release --target DWOriginsVR
 
 ## 实验双眼版本
 
-构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。该模块在游戏原有的双视图渲染图运行时接入，并校验两只眼各自覆盖完整画面。加上 `-DDWORIGINSVR_SELECT_STOCK_STEREO=ON` 可在正常 Steam 启动时自动选择该图。也可在开发进程加载渲染图前设置 `DWORIGINSVR_STOCK_STEREO=1`。该路径用于 SDR、原生渲染比例的战斗画面验证。
+构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。模块在原生双视图节点创建子图时选择原版战场图。加上 `-DDWORIGINSVR_SELECT_STOCK_STEREO=ON` 可让战场任务自动进入该双视图节点。也可在开发进程加载渲染图前设置 `DWORIGINSVR_STOCK_STEREO=1`。该路径用于 SDR、原生渲染比例的战斗画面验证。
 
 构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 

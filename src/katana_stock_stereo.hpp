@@ -4,8 +4,8 @@
 
 namespace dwvr {
 
-// Capture the game's authored two-view graph when it is active. A development
-// launch can select that graph using DWORIGINSVR_STOCK_STEREO=1.
+// Run the original battle graph in both children of the native stereo wrapper.
+// A development launch can select the wrapper with DWORIGINSVR_STOCK_STEREO=1.
 bool InstallKatanaStockStereoGraph(HMODULE game) noexcept;
 
 }

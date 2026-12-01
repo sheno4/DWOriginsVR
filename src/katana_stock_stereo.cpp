@@ -20,9 +20,14 @@ namespace {
 constexpr std::uint32_t kBattleTask = 0xbd13a52e;
 constexpr std::uint32_t kBattleGraph = 0x8698a511;
 constexpr std::uint32_t kDualViewGraph = 0x4c54a89c;
+constexpr std::uint32_t kReducedBattleGraph = 0x024496ee;
 constexpr std::uint32_t kGraphRoot = 0x102e0433;
 constexpr std::uint32_t kRenderGraphClass = 0xc10c91f9;
 constexpr std::uint32_t kDualViewNode = 0x65055a15;
+constexpr std::uint32_t kBattleViewSetting = 0xaade9a8c;
+constexpr std::uint32_t kViewSettingClass = 0x5f0a8446;
+constexpr std::uint32_t kBattleWaterPass = 0xe45567d8;
+constexpr std::uint32_t kWaterPassClass = 0x1872e683;
 constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
@@ -37,28 +42,58 @@ constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
 constexpr std::size_t kWriterTargetIndex = 0x299c;
 constexpr std::size_t kChildStack = 0xd0;
+constexpr std::size_t kWaterClockOffset = 0x6e0;
+
+// The file provider preserves the _RGK header and the original node bytes.
+// Match the wrapper asset and its RenderGraph record before changing a
+// factory-local property. Both resource instances are still owned by Katana.
+constexpr std::uint8_t kWrapperHeader[]{
+    0x5f, 0x52, 0x47, 0x4b, 0x30, 0x30, 0x30, 0x30, 0x20, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x00, 0x00, 0xb1, 0x31, 0x0c, 0xde, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x05, 0x00, 0x00,
+};
+constexpr std::uint8_t kWrapperChildRecord[]{
+    0x49, 0x4e, 0x47, 0x4b, 0x30, 0x30, 0x30, 0x30, 0x44, 0x00, 0x00, 0x00, 0x15, 0x5a, 0x05, 0x65,
+    0xf9, 0x91, 0x0c, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x90, 0x50, 0xa9, 0x20,
+    0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xed, 0x26, 0x09, 0x17, 0xee, 0x96, 0x44, 0x02,
+    0xff, 0xff, 0xff, 0xff,
+};
 
 struct ColorBinding {
     std::int32_t depth{};
     const void* surface{};
 };
 
+struct WaterClock {
+    float lastTime{};
+    std::array<float, 4> deltas{};
+    std::uint32_t nextDelta{};
+};
+static_assert(sizeof(WaterClock) == 0x18);
+
 struct Recording {
     KatanaScenePackage scene;
     std::optional<KatanaNativeViewPair> pair;
     std::uintptr_t stack{};
     const void* context{};
+    const void* package{};
+    const void* manager{};
     const void* graph{};
     void* writer{};
     ColorBinding base;
+    void* water{};
+    WaterClock waterClock;
+    std::uintptr_t waterFrame{};
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
     bool worldPackage{};
+    bool activeBattleChild{};
 };
 
 thread_local Recording recording;
+alignas(8) thread_local std::array<std::byte, kWaterClockOffset + sizeof(WaterClock)> rightWaterClock;
 std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
@@ -75,6 +110,9 @@ enum class Stage : std::uint32_t {
     SharedEffects = 1u << 6,
     StereoEnvironment = 1u << 7,
     ShadowBounds = 1u << 8,
+    BattleChildren = 1u << 9,
+    MissingBattleChild = 1u << 10,
+    MeshletWorkspace = 1u << 11,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -114,6 +152,23 @@ bool IsDualViewRoot(const void* manager, const void* instance) noexcept {
     return IsNode(firstNode, instance, kDualViewNode, kRenderGraphClass);
 }
 
+bool IsOriginalBattleChild(const void* graph) noexcept {
+    const auto* root = Read<const void*>(graph);
+    if (!IsNode(root, nullptr, kGraphRoot, 0)) {
+        return false;
+    }
+    const auto* viewSetting = Read<const void*>(root, 0x38);
+    const auto* settingsInstance = viewSetting ? Read<const void*>(viewSetting, 0x30) : nullptr;
+    if (!settingsInstance || !IsNode(viewSetting, settingsInstance, kBattleViewSetting, kViewSettingClass)) {
+        return false;
+    }
+    // The full graph starts with its water pass. The reduced child goes
+    // directly from ViewSetting to SignedDistanceField.
+    const auto* water = Read<const void*>(viewSetting, 0x38);
+    const auto* waterInstance = water ? Read<const void*>(water, 0x30) : nullptr;
+    return waterInstance && IsNode(water, waterInstance, kBattleWaterPass, kWaterPassClass);
+}
+
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept {
     if (!writer) {
         return std::nullopt;
@@ -140,6 +195,13 @@ bool IsFullView(const void* view) noexcept {
     return view && Read<std::array<float, 4>>(view, kViewport) == full;
 }
 
+bool HasDistinctMeshletWorkspace(const KatanaNativeViewPair& pair) noexcept {
+    constexpr std::size_t workspaceOffset = 0x3e50;
+    const auto* left = Read<const void*>(pair.views[0], workspaceOffset);
+    const auto* right = Read<const void*>(pair.views[1], workspaceOffset);
+    return !left || (right && right != left);
+}
+
 bool IsDefaultSdrColor(const void* context, const void* writer, const void* surface) noexcept {
     return Read<std::uint8_t>(writer, 0x4378) == 0 && Read<const void*>(writer, 0x47a8) == nullptr &&
            Read<const void*>(context, 0xb8) == nullptr &&
@@ -152,7 +214,36 @@ void SelectGraph(SafetyHookContext& ctx) noexcept {
         static_cast<std::uint32_t>(ctx.r8) == kBattleGraph) {
         ctx.r8 = kDualViewGraph;
         if (!reportedSelection.exchange(true)) {
-            Log("Native stereo development requested Katana's authored dual-view render graph.");
+            Log("Native stereo requested Katana's two-view wrapper for the original battle graph.");
+        }
+    }
+}
+
+void LoadBattleChildren(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || static_cast<std::uint32_t>(ctx.rax) != 2 ||
+        ReadAt<std::uint32_t>(ctx.rbp - 0x2d) != kReducedBattleGraph ||
+        ReadAt<std::uint32_t>(ctx.rbp - 0x31) != UINT32_MAX ||
+        ReadAt<const void*>(ctx.rbp + 0x57) != gameImage + 0x1922fc0) {
+        return;
+    }
+    const auto nodeFrame = ReadAt<std::uintptr_t>(ctx.rbp + 0x4f);
+    if (!nodeFrame || ReadAt<const void*>(nodeFrame + 0x68) != gameImage + 0x918a90) {
+        return;
+    }
+    const auto* file = ReadAt<const void*>(nodeFrame + 0x40);
+    if (!file || std::memcmp(file, kWrapperHeader, sizeof(kWrapperHeader)) != 0) {
+        return;
+    }
+    const auto* table = Read<const std::byte*>(file, 0x20);
+    const auto* record = ReadAt<const void*>(nodeFrame + 0x90);
+    if (!table || record != table + 0x10 || Read<std::uint32_t>(record, 8) != 1) {
+        return;
+    }
+    const auto* node = Read<const void*>(record);
+    if (node && std::memcmp(node, kWrapperChildRecord, sizeof(kWrapperChildRecord)) == 0) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x2d), &kBattleGraph, sizeof(kBattleGraph));
+        if (FirstReport(Stage::BattleChildren)) {
+            Log("Katana will load the original battle graph in both native child instances.");
         }
     }
 }
@@ -165,7 +256,7 @@ void GuardRightChild(SafetyHookContext& ctx) noexcept {
     }
     const auto& work = recording;
     if (ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context ||
-        reinterpret_cast<const void*>(ctx.r12) != work.scene.package) {
+        reinterpret_cast<const void*>(ctx.r12) != work.package) {
         return;
     }
     if (work.pair && work.colorEyes == 1 &&
@@ -205,6 +296,7 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
     }
     auto* writer = Read<void*>(renderContext, kWriter);
     const auto activeColor = GetColorBinding(writer);
+    const bool originalBattle = IsOriginalBattleChild(graph);
     if (slot == kNestedView) {
         if (FirstReport(Stage::Graph)) {
             Log("Katana is executing the authored dual-view render graph.");
@@ -212,8 +304,17 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         recording = {};
         recording.stack = ctx.rsp;
         recording.context = renderContext;
+        recording.package = package;
+        recording.manager = manager;
         recording.graph = graph;
         recording.writer = writer;
+        recording.activeBattleChild = originalBattle;
+        if (!originalBattle) {
+            if (FirstReport(Stage::MissingBattleChild)) {
+                Log("Katana could not identify the original battle graph in the stereo wrapper.");
+            }
+            return;
+        }
         if (const auto frame = TakeKatanaScenePackage(manager, package)) {
             recording.scene = *frame;
         }
@@ -246,18 +347,85 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         recording.base = *activeColor;
         auto pair = ClaimKatanaStereoViews(recording.scene);
         if (pair && pair->views[0] == View(package, 0) &&
-            pair->views[1] == View(package, kKatanaStereoRightSlot) &&
-            IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
-            recording.pair = pair;
+            pair->views[1] == View(package, kKatanaStereoRightSlot) && IsFullView(pair->views[1])) {
+            if (!HasDistinctMeshletWorkspace(*pair)) {
+                if (FirstReport(Stage::MeshletWorkspace)) {
+                    Log("Katana skipped an eye pair without independent meshlet workspace.");
+                }
+            } else if (BeginKatanaEyeCapture(*pair)) {
+                recording.pair = pair;
+            }
         }
         return;
     }
 
-    if (slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
+    if (originalBattle && slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
         renderContext == recording.context && package == recording.scene.package &&
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
         recording.slot = kKatanaStereoRightSlot;
+        recording.activeBattleChild = true;
+    }
+}
+
+bool IsActiveBattleChild(std::uintptr_t context, std::uintptr_t package, std::uintptr_t manager,
+                         std::uint32_t nestedSlot) noexcept {
+    const auto& work = recording;
+    return work.activeBattleChild && context == reinterpret_cast<std::uintptr_t>(work.context) &&
+           package == reinterpret_cast<std::uintptr_t>(work.package) &&
+           manager == reinterpret_cast<std::uintptr_t>(work.manager) &&
+           nestedSlot == (kNestedView | work.slot) && Read<std::uint32_t>(work.context, 0x788) == nestedSlot;
+}
+
+void ResolveBattleMeshletSlot(SafetyHookContext& ctx) noexcept {
+    if (IsActiveBattleChild(ctx.rdi, ctx.rbx, ctx.rbp, static_cast<std::uint32_t>(ctx.r15))) {
+        ctx.r15 &= ~kNestedView;
+    }
+}
+
+void GenerateBattleHiZSlot(SafetyHookContext& ctx) noexcept {
+    if (IsActiveBattleChild(ctx.rdi, ctx.rbx, ctx.rsi, static_cast<std::uint32_t>(ctx.rax))) {
+        ctx.rax &= ~kNestedView;
+    }
+}
+
+void EnterWaterClock(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto context = ReadAt<std::uintptr_t>(ctx.rbp + 0x88);
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x60);
+    if (!ctx.rsi || slot != work.slot ||
+        !IsActiveBattleChild(context, ctx.r13, ReadAt<std::uintptr_t>(ctx.rbp - 0x28), kNestedView | slot) ||
+        ReadAt<const void*>(ctx.rbp + 0x4748) != gameImage + 0x1fe6758) {
+        return;
+    }
+    auto* water = reinterpret_cast<void*>(ctx.rsi);
+    if (slot == 0) {
+        // Keep the pre-advance samples so the next eye uses the same time
+        // delta. Only the left pass commits the shared clock.
+        work.water = water;
+        work.waterClock = Read<WaterClock>(water, kWaterClockOffset);
+    } else if (water == work.water && work.waterClock.nextDelta < work.waterClock.deltas.size()) {
+        // In this block the engine only accesses the clock and averages its
+        // four deltas. Give that calculation private storage for this eye.
+        std::memcpy(rightWaterClock.data() + kWaterClockOffset, &work.waterClock, sizeof(work.waterClock));
+        work.waterFrame = ctx.rbp;
+        ctx.rsi = reinterpret_cast<std::uintptr_t>(rightWaterClock.data());
+    }
+}
+
+void LeaveWaterClock(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (ctx.rbp == work.waterFrame && ctx.rsi == reinterpret_cast<std::uintptr_t>(rightWaterClock.data())) {
+        ctx.rsi = reinterpret_cast<std::uintptr_t>(work.water);
+        work.waterFrame = 0;
+    }
+}
+
+void LeaveChild(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (ctx.rsp == work.stack && reinterpret_cast<const void*>(ctx.r13) == work.context &&
+        reinterpret_cast<const void*>(ctx.r12) == work.package) {
+        work.activeBattleChild = false;
     }
 }
 
@@ -403,8 +571,23 @@ struct Site {
 
 constexpr std::uint8_t kSelectA[]{0xe8, 0x4c, 0xf0, 0x01, 0x00, 0xeb, 0x0f};
 constexpr std::uint8_t kSelectB[]{0xe8, 0x12, 0x6e, 0xb7, 0x00, 0x48, 0x8b, 0x9c, 0x24};
+constexpr std::uint8_t kLoadChildren[]{0x33, 0xc0, 0x48, 0x89, 0x45, 0xf7, 0x44, 0x8b, 0x45, 0xd3};
+constexpr std::uint8_t kGraphFactoryFrame[]{
+    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x50, 0x10, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    0x48, 0x8d, 0x68, 0xa9, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00,
+};
+constexpr std::uint8_t kNodeFactoryFrame[]{
+    0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x70,
+    0x48, 0x8d, 0x6c, 0x24, 0x30,
+};
+constexpr std::uint8_t kGraphProviderNodeCall[]{0xe8, 0x50, 0xa3, 0x00, 0x01, 0x48, 0x8b, 0x08};
 constexpr std::uint8_t kEnter[]{0x4d, 0x8b, 0xcc, 0x48, 0x8b, 0x43, 0x20, 0x48, 0x8b, 0xd5};
 constexpr std::uint8_t kGuardRight[]{0x83, 0xfe, 0x20, 0x0f, 0x83, 0x1c, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kResolveMeshletSlot[]{0x41, 0x83, 0xff, 0x20, 0x0f, 0x83, 0x0f, 0x03, 0x00, 0x00};
+constexpr std::uint8_t kGenerateHiZSlot[]{0x89, 0x44, 0x24, 0x60, 0x83, 0xf8, 0x20, 0x0f, 0x83, 0x96, 0x03, 0x00, 0x00};
+constexpr std::uint8_t kChildReturn[]{0x8b, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xff, 0xc0};
+constexpr std::uint8_t kWaterClockBegin[]{0xf3, 0x41, 0x0f, 0x10, 0x95, 0xa4, 0x02, 0x00, 0x00};
+constexpr std::uint8_t kWaterClockEnd[]{0x48, 0x8d, 0x95, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x4d, 0x90};
 constexpr std::uint8_t kShadowAccessor[]{0x48, 0x8b, 0x81, 0x38, 0x3d, 0x00, 0x00, 0x48, 0x85, 0xc0,
                                         0x74, 0x09, 0x48, 0x8b, 0x40, 0x20, 0x48, 0x85, 0xc0, 0x75, 0x03,
                                         0x33, 0xc0, 0xc3, 0x48, 0x8b, 0x00, 0xc3};
@@ -421,11 +604,19 @@ constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 
 constexpr std::array kSites{
     Site{0x1ca0ed3, kGuardRight, &GuardRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
+    Site{0x1ca0fce, kChildReturn, &LeaveChild},
+    Site{0x1cac166, kResolveMeshletSlot, &ResolveBattleMeshletSlot},
+    Site{0x1cac6c1, kGenerateHiZSlot, &GenerateBattleHiZSlot},
+    Site{0x1f6656f, kWaterClockBegin, &EnterWaterClock},
+    Site{0x1f66610, kWaterClockEnd, &LeaveWaterClock},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
+    Site{0x7add8c, kLoadChildren, &LoadBattleChildren},
+};
+constexpr std::array kSelectSites{
     Site{0x18e76cf, kSelectA, &SelectGraph},
     Site{0xd8f909, kSelectB, &SelectGraph},
 };
@@ -443,11 +634,18 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     const bool chooseStock = GetEnvironmentVariableW(L"DWORIGINSVR_STOCK_STEREO", select, 2) == 1 &&
                              select[0] == L'1';
 #endif
-    const auto sites = std::span{kSites}.first(chooseStock ? kSites.size() : kSites.size() - 2);
+    const auto selectors = std::span{kSelectSites}.first(chooseStock ? kSelectSites.size() : 0);
+    const std::array<std::span<const Site>, 2> siteGroups{std::span{kSites}, selectors};
     auto* image = reinterpret_cast<std::byte*>(game);
     constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
     if (std::memcmp(image + kAuthoredViewTable, authoredViews.data(), sizeof(authoredViews)) != 0) {
         Log("Native dual-view graph capture skipped due to a different view-slot table.");
+        return false;
+    }
+    if (std::memcmp(image + 0x7add10, kGraphFactoryFrame, sizeof(kGraphFactoryFrame)) != 0 ||
+        std::memcmp(image + 0x1922de0, kNodeFactoryFrame, sizeof(kNodeFactoryFrame)) != 0 ||
+        std::memcmp(image + 0x918a8b, kGraphProviderNodeCall, sizeof(kGraphProviderNodeCall)) != 0) {
+        Log("Native battle graph capture skipped due to different factory frames.");
         return false;
     }
     if (std::memcmp(image + 0x1cf9250, kShadowAccessor, sizeof(kShadowAccessor)) != 0 ||
@@ -456,18 +654,24 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         Log("Native dual-view graph capture skipped due to different shadow renderer layout.");
         return false;
     }
-    for (const auto& site : sites) {
-        if (std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) != 0) {
-            Log("Native dual-view graph capture skipped due to different game instructions.");
-            return false;
+    for (const auto group : siteGroups) {
+        for (const auto& site : group) {
+            if (std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) != 0) {
+                Log("Native dual-view graph capture skipped due to different game instructions.");
+                return false;
+            }
         }
     }
     try {
-        auto hooks = std::make_unique<std::array<SafetyHookMid, kSites.size()>>();
-        for (std::size_t i = 0; i < sites.size(); ++i) {
-            (*hooks)[i] = safetyhook::create_mid(image + sites[i].rva, sites[i].callback);
-            if (!(*hooks)[i]) {
-                return false;
+        auto hooks = std::make_unique<std::array<SafetyHookMid, kSites.size() + kSelectSites.size()>>();
+        std::size_t index{};
+        for (const auto group : siteGroups) {
+            for (const auto& site : group) {
+                auto& hook = (*hooks)[index++];
+                hook = safetyhook::create_mid(image + site.rva, site.callback);
+                if (!hook) {
+                    return false;
+                }
             }
         }
         gameImage = image;
