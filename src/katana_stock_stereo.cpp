@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -76,6 +77,9 @@ struct Recording {
     const void* graph{};
     void* writer{};
     ColorBinding base;
+    std::optional<float> primaryLuminance;
+    std::optional<float> primaryExposureScale;
+    std::optional<float> primaryApplyExposure;
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
@@ -105,6 +109,8 @@ enum class Stage : std::uint32_t {
     StereoWorldBindingsReady = 1u << 11,
     SharedSkyLight = 1u << 12,
     SceneLighting = 1u << 13,
+    StereoExposure = 1u << 14,
+    RightReflectionHistory = 1u << 15,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -200,6 +206,14 @@ bool IsDefaultSdrColor(const void* context, const void* writer, const void* surf
            Read<const void*>(context, 0xb8) == nullptr &&
            Read<std::uint32_t>(surface, 0x48) == Read<std::uint32_t>(context, 0x778) &&
            Read<std::uint32_t>(surface, 0x4c) == Read<std::uint32_t>(context, 0x77c);
+}
+
+bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t slot) noexcept {
+    const auto& work = recording;
+    return work.pair && reinterpret_cast<const void*>(context) == work.context &&
+           reinterpret_cast<const void*>(package) == work.scene.package && slot == work.slot &&
+           work.colorEyes == (slot == 0 ? 0u : 1u) &&
+           Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
 }
 
 void SelectGraph(SafetyHookContext& ctx) noexcept {
@@ -442,6 +456,80 @@ void ResolveRightLightingInput(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void MatchSceneLuminance(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rsp + 0x78);
+    if (!IsStereoPass(ctx.r12, ctx.r13, slot)) {
+        return;
+    }
+    // ViewSetting writes this scene luminance to a singleton. Preserve the
+    // primary eye's value before the native compare and dirty-flag update.
+    auto& luminance = ctx.xmm7.f32[0];
+    if (slot == 0 && std::isfinite(luminance)) {
+        work.primaryLuminance = luminance;
+    } else if (slot == kKatanaStereoRightSlot && work.primaryLuminance) {
+        luminance = *work.primaryLuminance;
+    }
+}
+
+void MatchExposureScale(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rsp + 0x78);
+    if (!IsStereoPass(ctx.r12, ctx.r13, slot)) {
+        return;
+    }
+    auto& scale = ctx.xmm7.f32[0];
+    if (slot == 0 && std::isfinite(scale)) {
+        work.primaryExposureScale = scale;
+    } else if (slot == kKatanaStereoRightSlot && work.primaryExposureScale) {
+        const auto original = scale;
+        // Both eyes upload the primary camera's exposure scale into their
+        // own native exposure textures using separate node caches.
+        scale = *work.primaryExposureScale;
+        if (FirstReport(Stage::StereoExposure)) {
+            char message[128]{};
+            std::snprintf(message, sizeof(message), "Katana matched the right exposure scale (native=%g primary=%g).",
+                          static_cast<double>(original), static_cast<double>(scale));
+            Log(message);
+        }
+    }
+}
+
+void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
+    if (ctx.rbx == kKatanaStereoRightSlot && IsStereoPass(ctx.rdi, ctx.r15, kKatanaStereoRightSlot)) {
+        // The in-place reflection output and its previous frame can be
+        // swapped by the left pass. Decline the right pass before it touches
+        // either surface and retain its ordinary reflection probe shading.
+        ctx.rbx = 32;
+        if (FirstReport(Stage::RightReflectionHistory)) {
+            Log("Katana reserved temporal local reflection targets for the native primary eye.");
+        }
+    }
+}
+
+void SkipRightTemporalReflectionMerge(SafetyHookContext& ctx) noexcept {
+    if (ctx.r15 == kKatanaStereoRightSlot && ctx.rdi && IsStereoPass(ctx.r14, ctx.rbx, kKatanaStereoRightSlot) &&
+        (ReadAt<std::uint32_t>(ctx.rdi + 0xc4) & 0x300) == 0) {
+        // The other merge modes do not consume the temporal reflection pair.
+        ctx.r15 = 32;
+    }
+}
+
+void MatchApplyExposure(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x78);
+    const auto eyeBit = slot == 0 ? 1u : 2u;
+    if (!IsStereoPass(ctx.r13, ctx.rsi, slot) || (work.applyEyes & eyeBit) == 0) {
+        return;
+    }
+    auto& multiplier = ctx.xmm2.f32[0];
+    if (slot == 0 && std::isfinite(multiplier) && multiplier > 0.0f) {
+        work.primaryApplyExposure = multiplier;
+    } else if (slot == kKatanaStereoRightSlot && work.primaryApplyExposure) {
+        multiplier = *work.primaryApplyExposure;
+    }
+}
+
 void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.base.surface || !ctx.rdx || reinterpret_cast<const void*>(ctx.r13) != work.context ||
@@ -521,12 +609,14 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         const auto* right = work.pair->views[1];
         if (FirstReport(Stage::SceneLighting)) {
             constexpr std::size_t hdriMask = 0x3a7c;
-            char message[136]{};
+            char message[168]{};
             std::snprintf(message, sizeof(message),
-                          "Katana stereo lighting (left/right): sky light=%u/%u camera HDRI mask=%#x/%#x.",
+                          "Katana stereo lighting (left/right): sky light=%u/%u camera HDRI mask=%#x/%#x atmosphere=%u/%u.",
                           static_cast<unsigned>(HasSkyLight(Read<const void*>(left, kSkyLight))),
                           static_cast<unsigned>(HasSkyLight(Read<const void*>(right, kSkyLight))),
-                          Read<std::uint32_t>(left, hdriMask), Read<std::uint32_t>(right, hdriMask));
+                          Read<std::uint32_t>(left, hdriMask), Read<std::uint32_t>(right, hdriMask),
+                          static_cast<unsigned>(Read<const void*>(left, kKatanaSkyResourceOffset) != nullptr),
+                          static_cast<unsigned>(Read<const void*>(right, kKatanaSkyResourceOffset) != nullptr));
             Log(message);
         }
         const auto leftTerrain = terrain(left);
@@ -601,7 +691,12 @@ constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x
 constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
+constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
+constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kTemporalReflection[]{0x83, 0xfb, 0x20, 0x0f, 0x83, 0x69, 0x27, 0x00, 0x00};
+constexpr std::uint8_t kTemporalReflectionMerge[]{0x41, 0x83, 0xff, 0x20, 0x0f, 0x83, 0x1f, 0x1b, 0x00, 0x00};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
+constexpr std::uint8_t kApplyExposure[]{0xe8, 0x2c, 0xc9, 0xf7, 0xff, 0xf3, 0x44, 0x0f, 0x10, 0x1d};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
 constexpr std::array kSites{
@@ -613,7 +708,12 @@ constexpr std::array kSites{
     Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
+    Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
+    Site{0x1ca33ec, kExposureScale, &MatchExposureScale},
+    Site{0x1fb7314, kTemporalReflection, &ProtectPrimaryReflectionHistory},
+    Site{0x1fbbf3a, kTemporalReflectionMerge, &SkipRightTemporalReflectionMerge},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
+    Site{0x1fcf75f, kApplyExposure, &MatchApplyExposure},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x7add8c, kLoadChildren, &LoadBattleChildren},

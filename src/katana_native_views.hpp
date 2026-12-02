@@ -12,6 +12,7 @@ namespace dwvr {
 
 // The stock dual-view graph and the primary-view preparation both use 0 and 6.
 inline constexpr std::uint32_t kKatanaStereoRightSlot = 6;
+inline constexpr std::size_t kKatanaSkyResourceOffset = 0x2400;
 
 struct KatanaNativeViewPair {
     std::uint64_t frameSerial{};

@@ -60,6 +60,10 @@ constexpr std::uint8_t kViewRectBytes[]{0xf3, 0x0f, 0x10, 0x8a, 0x9c, 0x1e, 0x00
 // Its getter copies the cache from owner+0x2e40, so +0x3c0c becomes +0xdcc.
 constexpr std::uint8_t kStoreShadowGroupBytes[]{0x89, 0x87, 0x0c, 0x3c, 0x00, 0x00};
 constexpr std::uint8_t kCopyCameraParamsBytes[]{0x48, 0x8d, 0x93, 0x40, 0x2e, 0x00, 0x00};
+constexpr std::uint8_t kCopySkyResourceBytes[]{0x48, 0x8b, 0x83, 0x00, 0x24, 0x00, 0x00,
+                                              0x48, 0x89, 0x87, 0x00, 0x24, 0x00, 0x00};
+constexpr std::uint8_t kRetainSkyResourceBytes[]{0x48, 0x8b, 0x95, 0xd0, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2,
+                                                0x74, 0x08, 0x48, 0x8b, 0xce, 0xe8, 0xe4, 0x12, 0x1c, 0x00};
 constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
                                                   0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
 constexpr std::uint8_t kWorldDrawShadowProfileBytes[]{
@@ -118,6 +122,7 @@ enum class Stage : std::uint32_t {
     StaticTerrainRegistration,
     SceneLightRegistration,
     SharedHdri,
+    SharedSkyResource,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -198,6 +203,22 @@ void PrepareCameraHdri(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void PrepareRightSkyResource(std::byte* camera, const std::byte* leftView) noexcept {
+    auto* binding = camera + kKatanaSkyResourceOffset;
+    if (!leftView || Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(binding))) {
+        return;
+    }
+    const auto resource = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(leftView) + kKatanaSkyResourceOffset);
+    if (resource && Read<std::uintptr_t>(resource + 0x20)) {
+        // This resource selects the scene atmosphere. The constructor copies
+        // the binding and the native job retains it in the frame package.
+        std::memcpy(binding, &resource, sizeof(resource));
+        if (FirstReport(Stage::SharedSkyResource)) {
+            Log("Katana supplied the primary camera's atmosphere source to the native right view.");
+        }
+    }
+}
+
 void PrepareView(SafetyHookContext& ctx) noexcept {
     if (!job.request || job.request->frame.serial != currentSerial.load(std::memory_order_acquire) ||
         ctx.r14 != job.request->scene || ctx.rsi == 0 ||
@@ -239,6 +260,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             constexpr std::array<std::uint32_t, 3> profile{1, 0x80, 0x200};
             std::memcpy(camera + kShadowmapType, &kWorldDrawShadowmapType, sizeof(kWorldDrawShadowmapType));
             std::memcpy(camera + 0xe5c, profile.data(), sizeof(profile));
+            PrepareRightSkyResource(camera, job.views[0]);
         }
     }
 }
@@ -471,6 +493,8 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
     }
     if (std::memcmp(image + 0x1abb40e, kStoreShadowGroupBytes, sizeof(kStoreShadowGroupBytes)) != 0 ||
         std::memcmp(image + 0x1a89d93, kCopyCameraParamsBytes, sizeof(kCopyCameraParamsBytes)) != 0 ||
+        std::memcmp(image + 0x9d6a9c, kCopySkyResourceBytes, sizeof(kCopySkyResourceBytes)) != 0 ||
+        std::memcmp(image + 0x1d00048, kRetainSkyResourceBytes, sizeof(kRetainSkyResourceBytes)) != 0 ||
         std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0 ||
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
         std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {
