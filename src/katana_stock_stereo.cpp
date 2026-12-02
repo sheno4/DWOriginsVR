@@ -2,6 +2,7 @@
 
 #include "katana_eye_capture.hpp"
 #include "katana_native_views.hpp"
+#include "katana_reflections.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
@@ -74,11 +75,13 @@ struct Recording {
     const void* context{};
     const void* package{};
     const void* graph{};
+    const void* rightGraphOwner{};
     void* writer{};
     ColorBinding base;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
     std::optional<float> primaryApplyExposure;
+    std::optional<bool> rightReflectionBindings;
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
@@ -225,32 +228,43 @@ void SelectGraph(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void LoadBattleChildren(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || static_cast<std::uint32_t>(ctx.rax) != 2 ||
-        ReadAt<std::uint32_t>(ctx.rbp - 0x2d) != kReducedBattleGraph ||
-        ReadAt<std::uint32_t>(ctx.rbp - 0x31) != UINT32_MAX ||
-        ReadAt<const void*>(ctx.rbp + 0x57) != gameImage + 0x1922fc0) {
-        return;
+bool IsBattleWrapperFactory(const SafetyHookContext& ctx) noexcept {
+    if (ReadAt<const void*>(ctx.rbp + 0x57) != gameImage + 0x1922fc0) {
+        return false;
     }
     const auto nodeFrame = ReadAt<std::uintptr_t>(ctx.rbp + 0x4f);
     if (!nodeFrame || ReadAt<const void*>(nodeFrame + 0x68) != gameImage + 0x918a90) {
-        return;
+        return false;
     }
     const auto* file = ReadAt<const void*>(nodeFrame + 0x40);
     if (!file || std::memcmp(file, kWrapperHeader, sizeof(kWrapperHeader)) != 0) {
-        return;
+        return false;
     }
     const auto* table = Read<const std::byte*>(file, 0x20);
     const auto* record = ReadAt<const void*>(nodeFrame + 0x90);
     if (!table || record != table + 0x10 || Read<std::uint32_t>(record, 8) != 1) {
-        return;
+        return false;
     }
     const auto* node = Read<const void*>(record);
-    if (node && std::memcmp(node, kWrapperChildRecord, sizeof(kWrapperChildRecord)) == 0) {
+    return node && std::memcmp(node, kWrapperChildRecord, sizeof(kWrapperChildRecord)) == 0;
+}
+
+void LoadBattleChildren(SafetyHookContext& ctx) noexcept {
+    if (ready.load(std::memory_order_acquire) && static_cast<std::uint32_t>(ctx.rax) == 2 &&
+        ReadAt<std::uint32_t>(ctx.rbp - 0x2d) == kReducedBattleGraph &&
+        ReadAt<std::uint32_t>(ctx.rbp - 0x31) == UINT32_MAX && IsBattleWrapperFactory(ctx)) {
         std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x2d), &kBattleGraph, sizeof(kBattleGraph));
         if (FirstReport(Stage::BattleChildren)) {
             Log("Katana will load the original battle graph in both native child instances.");
         }
+    }
+}
+
+void TrackRightBattleChild(SafetyHookContext& ctx) noexcept {
+    if (ready.load(std::memory_order_acquire) && ctx.rax && ctx.r12 == ctx.rbp - 9 && ctx.r14 == 1 &&
+        ctx.r15 == reinterpret_cast<std::uintptr_t>(gameImage + kAuthoredViewTable + sizeof(std::uint32_t)) &&
+        ReadAt<std::uint32_t>(ctx.rbp - 0x2d) == kBattleGraph && IsBattleWrapperFactory(ctx)) {
+        TrackKatanaReflectionGraph(reinterpret_cast<const void*>(ctx.rax));
     }
 }
 
@@ -363,6 +377,7 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
         recording.slot = kKatanaStereoRightSlot;
+        recording.rightGraphOwner = reinterpret_cast<const void*>(ctx.rbx);
     }
 }
 
@@ -504,9 +519,13 @@ void MatchExposureScale(SafetyHookContext& ctx) noexcept {
 
 void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
     if (ctx.rbx == kKatanaStereoRightSlot && IsStereoPass(ctx.rdi, ctx.r15, kKatanaStereoRightSlot)) {
-        // The in-place reflection output and its previous frame can be
-        // swapped by the left pass. Decline the right pass before it touches
-        // either surface and retain its ordinary reflection probe shading.
+        recording.rightReflectionBindings = CanRenderKatanaRightReflections(
+            recording.rightGraphOwner, reinterpret_cast<void*>(ctx.r13), recording.scene.package);
+        if (*recording.rightReflectionBindings) {
+            return;
+        }
+        // The stock in-place output swaps resources with its previous frame.
+        // Run both native histories only once the right targets are private.
         ctx.rbx = 32;
         if (FirstReport(Stage::RightReflectionHistory)) {
             Log("Katana reserved temporal local reflection targets for the native primary eye.");
@@ -517,8 +536,13 @@ void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
 void SkipRightTemporalReflectionMerge(SafetyHookContext& ctx) noexcept {
     if (ctx.r15 == kKatanaStereoRightSlot && ctx.rdi && IsStereoPass(ctx.r14, ctx.rbx, kKatanaStereoRightSlot) &&
         (ReadAt<std::uint32_t>(ctx.rdi + 0xc4) & 0x300) == 0) {
-        // The other merge modes do not consume the temporal reflection pair.
-        ctx.r15 = 32;
+        if (!recording.rightReflectionBindings) {
+            recording.rightReflectionBindings = CanRenderKatanaRightReflections(
+                recording.rightGraphOwner, ReadAt<void*>(ctx.rbp - 0x58), recording.scene.package);
+        }
+        if (!*recording.rightReflectionBindings) {
+            ctx.r15 = 32;
+        }
     }
 }
 
@@ -702,6 +726,7 @@ constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x2
 constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kTemporalReflection[]{0x83, 0xfb, 0x20, 0x0f, 0x83, 0x69, 0x27, 0x00, 0x00};
 constexpr std::uint8_t kTemporalReflectionMerge[]{0x41, 0x83, 0xff, 0x20, 0x0f, 0x83, 0x1f, 0x1b, 0x00, 0x00};
+constexpr std::uint8_t kRightBattleChild[]{0x49, 0x89, 0x04, 0x24, 0x48, 0x85, 0xc0};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kApplyExposure[]{0xe8, 0x2c, 0xc9, 0xf7, 0xff, 0xf3, 0x44, 0x0f, 0x10, 0x1d};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
@@ -724,6 +749,7 @@ constexpr std::array kSites{
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x7add8c, kLoadChildren, &LoadBattleChildren},
+    Site{0x7ade2e, kRightBattleChild, &TrackRightBattleChild},
 };
 constexpr std::array kSelectSites{
     Site{0x18e76cf, kSelectA, &SelectGraph},
@@ -784,6 +810,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
             }
         }
         gameImage = image;
+        if (chooseStock && !InstallKatanaReflectionBindings(game)) {
+            Log("Katana did not install right-eye reflection resource bindings.");
+        }
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
