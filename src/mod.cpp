@@ -262,7 +262,7 @@ private:
             if (!outputReady && Clock::now() < nativeFrameDeadline_) {
                 return;
             }
-            CancelKatanaNativeViews();
+            FinishKatanaNativeFrame(false);
             ResetKatanaEyeCapture(nativeFrame_->serial);
             std::array<EyeRenderSource, 2> sources{};
             if (outputReady) {
@@ -302,7 +302,7 @@ private:
     }
 
     void CancelNativeCapture() noexcept {
-        CancelKatanaNativeViews();
+        FinishKatanaNativeFrame(true);
         ResetKatanaEyeCapture(nativeFrame_ ? nativeFrame_->serial : 0);
         claimedViews_.reset();
         nativeEyes_ = {};

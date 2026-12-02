@@ -33,7 +33,6 @@ constexpr std::uint32_t kWaterPassClass = 0x1872e683;
 constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kNestedView = 0x80000000;
-constexpr std::uint32_t kSharedEffectsView = 1;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kWorldShadowRendererVtable = 0x33ef168;
 constexpr std::size_t kTargetEntrySize = 0x268;
@@ -101,7 +100,6 @@ enum class Stage : std::uint32_t {
     Draw = 1u << 3,
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
-    SharedEffects = 1u << 6,
     StereoWorldBindingsMissing = 1u << 7,
     ShadowBounds = 1u << 8,
     BattleChildren = 1u << 9,
@@ -111,6 +109,7 @@ enum class Stage : std::uint32_t {
     SceneLighting = 1u << 13,
     StereoExposure = 1u << 14,
     RightReflectionHistory = 1u << 15,
+    SkyProjection = 1u << 16,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -384,26 +383,6 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void RouteSharedEffectsView(SafetyHookContext& ctx) noexcept {
-    const auto& work = recording;
-    constexpr auto relativeSlot = kKatanaStereoRightSlot + kSharedEffectsView;
-    if (!work.pair || work.slot != kKatanaStereoRightSlot || work.colorEyes != 1 || !ctx.r14 ||
-        reinterpret_cast<const void*>(ctx.r10) != work.context ||
-        reinterpret_cast<const void*>(ctx.r12) != work.scene.package ||
-        static_cast<std::uint32_t>(ctx.rcx) != relativeSlot ||
-        (ReadAt<std::uint8_t>(ctx.r14 + 0x137) & 0x7fu) != kSharedEffectsView ||
-        View(work.scene.package, relativeSlot) ||
-        !View(work.scene.package, kSharedEffectsView)) {
-        return;
-    }
-    // The scene supplies one auxiliary effects view. Both eyes use that
-    // view for these authored effects while the world view remains per-eye.
-    ctx.rcx = kSharedEffectsView;
-    if (FirstReport(Stage::SharedEffects)) {
-        Log("Katana resolved the shared auxiliary effects view for the right eye.");
-    }
-}
-
 bool HasSkyLight(const void* record) noexcept {
     return record && Read<const void*>(record, 8);
 }
@@ -441,6 +420,34 @@ void ResolveRightSkyDraw(SafetyHookContext& ctx) noexcept {
 void ResolveRightSkyAmbient(SafetyHookContext& ctx) noexcept {
     if (recording.pair && reinterpret_cast<const void*>(ctx.rax) == recording.pair->views[1]) {
         SupplyRightSkyLight(ctx.rdi, ctx.r14);
+    }
+}
+
+void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x7c);
+    if (!work.scene.package || slot != work.slot ||
+        reinterpret_cast<const void*>(ctx.r12) != work.context ||
+        ReadAt<const void*>(ctx.rbp - 0x70) != work.scene.package ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | slot) ||
+        ctx.rcx != ctx.rbp + 0x1d40 || (ctx.rdx & 0xff) != 1 || (ctx.r8 & 0xff) != 1) {
+        return;
+    }
+    const auto* view = slot == 0 ? work.scene.trackedPrimaryView
+                                : (work.pair ? work.pair->views[1] : nullptr);
+    constexpr std::size_t projection = 0xc0;
+    constexpr std::size_t projectionSize = 16 * sizeof(float);
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rcx);
+    if (!view || view != View(work.scene.package, slot) ||
+        std::memcmp(localCamera + projection, view + projection, projectionSize) != 0) {
+        return;
+    }
+    // NatureSky adjusted the copied eye height. Rebuild its view and
+    // view-projection with the eye's asymmetric lens still in place.
+    localCamera[0x161] = std::byte{0};
+    ctx.r8 &= ~std::uintptr_t{0xff};
+    if (FirstReport(Stage::SkyProjection)) {
+        Log("Katana NatureSky preserved the tracked eye projection during its camera update.");
     }
 }
 
@@ -686,10 +693,10 @@ constexpr std::uint8_t kShadowBoundsStore[]{0x48, 0x8d, 0x86, 0x50, 0x02, 0x00, 
                                            0x8b, 0x8e, 0x90, 0x0c, 0x00, 0x00,
                                            0x48, 0x89, 0x86, 0xa0, 0x0c, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
-constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
 constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x00, 0x00};
 constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
+constexpr std::uint8_t kSkyProjection[]{0xe8, 0x77, 0xd0, 0x4d, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
 constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
@@ -703,10 +710,10 @@ constexpr std::array kSites{
     Site{0x1ca0ed3, kGuardRight, &GuardRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
-    Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
     Site{0x1ee00bb, kSkyUpdate, &ResolveRightSkyUpdate},
     Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
+    Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},

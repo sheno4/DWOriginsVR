@@ -72,24 +72,25 @@ const char* SlotStatusName(SlotStatus status) noexcept {
     return "unknown";
 }
 
-void ReportSlotCheck(const SlotCheck& check) noexcept {
-    static std::atomic<std::uint32_t> reported{};
+void ReportSlotCheck(const SlotCheck& check, std::uint32_t slot) noexcept {
+    static std::atomic<std::uint32_t> reportedMain{};
+    static std::atomic<std::uint32_t> reportedEffects{};
+    auto& reported = slot == kKatanaStereoRightSlot ? reportedMain : reportedEffects;
     const auto bit = 1u << static_cast<std::uint32_t>(check.status);
     if (reported.fetch_or(bit, std::memory_order_relaxed) & bit) {
         return;
     }
     char message[224]{};
     if (check.status == SlotStatus::ResourceScopes || check.status == SlotStatus::ResourceLookup) {
-        std::snprintf(message, sizeof(message), "Katana right slot: %s (domain=%u, viewParam=%s, camera=%s).",
-                      SlotStatusName(check.status), check.domain, LookupStatusName(check.viewParam),
+        std::snprintf(message, sizeof(message), "Katana right slot %u: %s (domain=%u, viewParam=%s, camera=%s).",
+                      slot, SlotStatusName(check.status), check.domain, LookupStatusName(check.viewParam),
                       LookupStatusName(check.camera));
     } else {
-        std::snprintf(message, sizeof(message), "Katana right slot: %s.", SlotStatusName(check.status));
+        std::snprintf(message, sizeof(message), "Katana right slot %u: %s.", slot, SlotStatusName(check.status));
     }
     Log(message);
 }
 
-constexpr std::uint32_t kRightBit = 1u << kKatanaStereoRightSlot;
 constexpr std::uint32_t kSceneLockBit = 0x8000;
 constexpr std::size_t kSceneVtable = 0x3525920;
 constexpr std::size_t kSceneLock = 0x1985c;
@@ -99,6 +100,10 @@ constexpr std::size_t kRegisteredSlots = 0x19860;
 // stock record in system/0x908ab6e2.kidsobjdb.
 constexpr std::uint32_t kRightViewParam = 0x83ccfe4f;
 constexpr std::uint32_t kRightCamera = 0x937eea62;
+// Stock View E1B6A687's auxiliary pair uses the same settings for slots 1
+// and 7 and separate Perspective owners with identical authored properties.
+constexpr std::uint32_t kEffectsViewParam = 0xba42dabb;
+constexpr std::uint32_t kRightEffectsCamera = 0xf03c937f;
 constexpr std::size_t kViewParamProvider = 0x3360fe8;
 constexpr std::size_t kPerspectiveProvider = 0x33639c8;
 
@@ -228,7 +233,9 @@ bool HasResourceScopes(const std::byte* image, const void* manager, std::uint32_
     return scope && Read<const void*>(scope, 0);
 }
 
-SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThread, void* manager) noexcept {
+SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThread, void* manager,
+                        std::uint32_t leftSlot, std::uint32_t rightSlot,
+                        std::uint32_t paramKey, std::uint32_t cameraKey) noexcept {
     if (Read<const void*>(scene, 0) != image + kSceneVtable) {
         return {SlotStatus::SceneType};
     }
@@ -243,17 +250,24 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
 
     // The renderer identified this battle scene from its submitted package.
     // Native publication clears scene+0x18610 before the next view build.
+    const auto leftBit = 1u << leftSlot;
+    const auto rightBit = 1u << rightSlot;
+    const auto compatibleOwners = [leftSlot](const Owners& left, const Owners& right) noexcept {
+        const bool sameSettings = Read<void*>(left.viewParam, 0x20) == Read<void*>(right.viewParam, 0x20);
+        return sameSettings == (leftSlot == kKatanaEffectsLeftSlot) &&
+               Read<void*>(left.camera, 0x20) != Read<void*>(right.camera, 0x20);
+    };
     Owners left{};
     {
         const SceneSlotLock lock(image, scene);
-        left = ReadOwners(scene, 0);
+        left = ReadOwners(scene, leftSlot);
         const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
-        const auto right = ReadOwners(scene, kKatanaStereoRightSlot);
-        if (!(registered & 1u) || !left.Ready()) {
+        const auto right = ReadOwners(scene, rightSlot);
+        if (!(registered & leftBit) || !left.Ready()) {
             return {SlotStatus::LeftOwners};
         }
-        if (registered & kRightBit) {
-            return {right.Ready() ? SlotStatus::Ready : SlotStatus::ExistingOwners};
+        if (registered & rightBit) {
+            return {right.Ready() && compatibleOwners(left, right) ? SlotStatus::Ready : SlotStatus::ExistingOwners};
         }
         if (right != Owners{}) {
             return {SlotStatus::ExistingOwners};
@@ -266,36 +280,32 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
     }
     // 0x1909F20 is the native right-camera lookup at 0x1E4DEF0. The two
     // lookup references keep resources live while the scene lock is reacquired.
-    const ResourceLookup viewParam(image, manager, resourceThread, kRightViewParam);
-    const ResourceLookup camera(image, manager, resourceThread, kRightCamera);
+    const ResourceLookup viewParam(image, manager, resourceThread, paramKey);
+    const ResourceLookup camera(image, manager, resourceThread, cameraKey);
     const Owners right{viewParam.Wrapper(image + kViewParamProvider),
                        camera.Wrapper(image + kPerspectiveProvider)};
     if (!right.Ready()) {
         return {SlotStatus::ResourceLookup, domain, viewParam.Status(right.viewParam), camera.Status(right.camera)};
     }
-    if (right.viewParam == left.viewParam || right.camera == left.camera) {
-        return {SlotStatus::SharedOwners};
-    }
-
     const SceneSlotLock lock(image, scene);
-    if (ReadOwners(scene, 0) != left || !left.Ready()) {
+    if (ReadOwners(scene, leftSlot) != left || !left.Ready()) {
         return {SlotStatus::LeftOwnersChanged};
     }
     const auto registered = Read<std::uint32_t>(scene, kRegisteredSlots);
-    const auto existing = ReadOwners(scene, kKatanaStereoRightSlot);
-    if (registered & kRightBit) {
-        return {(registered & 1u) && existing.Ready() ? SlotStatus::Ready : SlotStatus::ExistingOwners};
+    const auto existing = ReadOwners(scene, rightSlot);
+    if (registered & rightBit) {
+        return {(registered & leftBit) && existing.Ready() && compatibleOwners(left, existing)
+                    ? SlotStatus::Ready : SlotStatus::ExistingOwners};
     }
-    if (!(registered & 1u) || existing != Owners{}) {
+    if (!(registered & leftBit) || existing != Owners{}) {
         return {SlotStatus::ExistingOwners};
     }
-    if (Read<void*>(right.viewParam, 0x20) == Read<void*>(left.viewParam, 0x20) ||
-        Read<void*>(right.camera, 0x20) == Read<void*>(left.camera, 0x20)) {
+    if (!compatibleOwners(left, right)) {
         return {SlotStatus::SharedOwners};
     }
     // The native insert retains both wrappers. View teardown at 0x1D03EDB
     // releases all 32 slot pairs. The temporary lookups release independently.
-    return {At<RegisterSlot>(image, kRegisterSlot)(scene, kKatanaStereoRightSlot, right.viewParam, right.camera)
+    return {At<RegisterSlot>(image, kRegisterSlot)(scene, rightSlot, right.viewParam, right.camera)
                 ? SlotStatus::Registered : SlotStatus::RegistrationRejected};
 }
 
@@ -305,8 +315,20 @@ bool EnsureKatanaRightSlot(HMODULE game, void* scene, void* resourceThread, void
     if (!game || !scene || !manager) {
         return false;
     }
-    const auto check = CheckRightSlot(reinterpret_cast<const std::byte*>(game), scene, resourceThread, manager);
-    ReportSlotCheck(check);
+    const auto check = CheckRightSlot(reinterpret_cast<const std::byte*>(game), scene, resourceThread, manager,
+                                      0, kKatanaStereoRightSlot, kRightViewParam, kRightCamera);
+    ReportSlotCheck(check, kKatanaStereoRightSlot);
+    return check.status == SlotStatus::Ready || check.status == SlotStatus::Registered;
+}
+
+bool EnsureKatanaRightEffectsSlot(HMODULE game, void* scene, void* resourceThread, void* manager) noexcept {
+    if (!game || !scene || !manager) {
+        return false;
+    }
+    const auto check = CheckRightSlot(reinterpret_cast<const std::byte*>(game), scene, resourceThread, manager,
+                                      kKatanaEffectsLeftSlot, kKatanaEffectsRightSlot,
+                                      kEffectsViewParam, kRightEffectsCamera);
+    ReportSlotCheck(check, kKatanaEffectsRightSlot);
     return check.status == SlotStatus::Ready || check.status == SlotStatus::Registered;
 }
 

@@ -12,6 +12,8 @@ namespace dwvr {
 
 // The stock dual-view graph and the primary-view preparation both use 0 and 6.
 inline constexpr std::uint32_t kKatanaStereoRightSlot = 6;
+inline constexpr std::uint32_t kKatanaEffectsLeftSlot = 1;
+inline constexpr std::uint32_t kKatanaEffectsRightSlot = kKatanaStereoRightSlot + kKatanaEffectsLeftSlot;
 inline constexpr std::size_t kKatanaSkyResourceOffset = 0x2400;
 
 struct KatanaNativeViewPair {
@@ -30,6 +32,7 @@ struct KatanaScenePackage {
     std::uint64_t sceneEpoch{};
     bool rightOwnerReady{};
     bool stereoViewsReady{};
+    const std::byte* trackedPrimaryView{};
 };
 
 // The native recorder arms this only after identifying the scene and its
@@ -39,7 +42,8 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept;
 void PrepareKatanaNativeScene(const void* scene) noexcept;
 bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor,
                               const void* scene) noexcept;
-void CancelKatanaNativeViews() noexcept;
+// Keep the last optical pose across game frames between OpenXR captures.
+void FinishKatanaNativeFrame(bool clearTracking) noexcept;
 
 // Call while the main native graph is consuming this exact live package.
 // A returned identity is one completed native camera job, not a game tick.
