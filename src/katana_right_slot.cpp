@@ -120,6 +120,8 @@ constexpr std::uint8_t kReleaseLockBytes[]{
     0x45, 0x33, 0xc0, 0x33, 0xc0, 0xf0, 0x44, 0x0f, 0xb1, 0x01, 0x44, 0x8b, 0xc0, 0xf7, 0xd2, 0x90};
 constexpr std::uint8_t kLookupBytes[]{
     0x44, 0x89, 0x44, 0x24, 0x18, 0x55, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x48};
+constexpr std::size_t kLookupScratchStore = 0x1909f38;
+constexpr std::uint8_t kLookupScratchStoreBytes[]{0x89, 0x8c, 0x24, 0x90, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kReleaseLookupBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x41, 0x20, 0x49, 0x8b};
 constexpr std::uint8_t kFindScopeBytes[]{
@@ -129,7 +131,9 @@ constexpr std::uint8_t kRegisterSlotBytes[]{
     0x48, 0xc1, 0xe0, 0x04, 0x48, 0x03, 0xc1, 0x48, 0x83, 0x78, 0x08, 0x00};
 
 using LockOperation = void (*)(void*, std::uint32_t);
-using Lookup = void* (*)(void*, void*, std::uint32_t);
+// This internal entry uses the fifth argument slot as scratch after its
+// prologue. A three-argument call leaves that word in our own stack locals.
+using Lookup = void* (*)(void*, void*, std::uint32_t, std::uintptr_t, std::uintptr_t);
 using ReleaseLookup = void (*)(void*, void*, void*);
 using FindScope = const void* (*)(const void*, std::uint32_t);
 using RegisterSlot = bool (*)(void*, std::uint32_t, void*, void*);
@@ -182,7 +186,7 @@ class ResourceLookup {
 public:
     ResourceLookup(const std::byte* image, void* manager, void* thread, std::uint32_t key) noexcept
         : release_(At<ReleaseLookup>(image, kReleaseLookup)), manager_(manager), thread_(thread),
-          holder_(At<Lookup>(image, kLookup)(manager, thread, key)) {}
+          holder_(At<Lookup>(image, kLookup)(manager, thread, key, 0, 0)) {}
 
     ~ResourceLookup() {
         if (holder_) {
@@ -242,6 +246,7 @@ SlotCheck CheckRightSlot(const std::byte* image, void* scene, void* resourceThre
     if (std::memcmp(image + kAcquireLock, kAcquireLockBytes, sizeof(kAcquireLockBytes)) != 0 ||
         std::memcmp(image + kReleaseLock, kReleaseLockBytes, sizeof(kReleaseLockBytes)) != 0 ||
         std::memcmp(image + kLookup, kLookupBytes, sizeof(kLookupBytes)) != 0 ||
+        std::memcmp(image + kLookupScratchStore, kLookupScratchStoreBytes, sizeof(kLookupScratchStoreBytes)) != 0 ||
         std::memcmp(image + kReleaseLookup, kReleaseLookupBytes, sizeof(kReleaseLookupBytes)) != 0 ||
         std::memcmp(image + kFindScope, kFindScopeBytes, sizeof(kFindScopeBytes)) != 0 ||
         std::memcmp(image + kRegisterSlot, kRegisterSlotBytes, sizeof(kRegisterSlotBytes)) != 0) {
