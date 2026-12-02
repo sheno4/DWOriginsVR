@@ -26,6 +26,7 @@ constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
 constexpr std::size_t kShadowmapType = 0xe10;
 constexpr std::size_t kStaticTerrainVtable = 0x353ebb0;
+constexpr std::size_t kHdriProviderVtable = 0x3362d20;
 constexpr std::uint32_t kWorldDrawShadowmapType = 11;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
@@ -33,6 +34,7 @@ static_assert(kUnitsPerMeter > 0.0f);
 // These sites are in the same native view-production job. The constructor
 // runs inside the job's synchronous view-build call, before any culling.
 constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0xb6};
+constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x43, 0x20};
 constexpr std::uint8_t kCameraBytes[]{0xe8, 0xe5, 0x34, 0x01, 0x00, 0x44, 0x8b, 0x6d, 0x88};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
@@ -46,6 +48,9 @@ constexpr std::uint8_t kListAltRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b,
 constexpr std::uint8_t kDynamicRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0x07, 0xa5, 0x1b, 0x02};
 constexpr std::uint8_t kWorldRegistrationBytes[]{0x8b, 0x85, 0x88, 0x3b, 0x00, 0x00, 0x89, 0x85, 0x0c, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kStaticTerrainMaskBytes[]{0x45, 0x85, 0xe4, 0x0f, 0x84, 0x6f, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kSceneLightMaskBytes[]{0x4d, 0x8d, 0x4d, 0x18, 0x0f, 0x84, 0x8e, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kDirectionalMaskBytes[]{0x4d, 0x8d, 0x47, 0x18, 0x0f, 0x84, 0xdc, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kDirectionalAltMaskBytes[]{0x4c, 0x8b, 0xb0, 0x10, 0x86, 0x01, 0x00, 0x0f, 0x84, 0xc6, 0x00, 0x00, 0x00};
 // The primary camera setup and the separate environment task include both slots.
 constexpr std::uint8_t kPrimarySlotsBytes[]{0x45, 0x85, 0xd2, 0x74, 0x3a, 0x41, 0x83, 0xfa, kKatanaStereoRightSlot, 0x74, 0x34};
 constexpr std::uint8_t kPrimaryEnvironmentMaskBytes[]{0x83, 0xe3, kEyeMask};
@@ -81,6 +86,7 @@ struct Job {
     std::uintptr_t package{};
     std::optional<KatanaEyeCameras> cameras;
     std::array<const std::byte*, 2> views{};
+    std::uintptr_t primaryHdri{};
     std::uint32_t shadowGroup{};
     std::uint32_t cameraMask{};
     std::uint32_t cullMask{};
@@ -110,6 +116,8 @@ enum class Stage : std::uint32_t {
     PlaceableRegistration,
     WorldRegistration,
     StaticTerrainRegistration,
+    SceneLightRegistration,
+    SharedHdri,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -166,6 +174,28 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
         pending.reset();
     }
     ReleaseSRWLockExclusive(&handoff);
+}
+
+void PrepareCameraHdri(SafetyHookContext& ctx) noexcept {
+    if (!job.request || ctx.r14 != job.scene || !ctx.rsi ||
+        Read<std::uintptr_t>(job.scene + kActivePackage) != ctx.rsi) {
+        return;
+    }
+    const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
+    if (slot == 0) {
+        const auto provider = ctx.rax ? Read<std::uintptr_t>(ctx.rax + 0x18) : 0;
+        const auto hdri = reinterpret_cast<std::uintptr_t>(imageModule) + kHdriProviderVtable;
+        if (provider && Read<std::uintptr_t>(provider) == hdri && Read<std::uintptr_t>(ctx.rax + 0x20)) {
+            job.primaryHdri = ctx.rax;
+        }
+    } else if (slot == kKatanaStereoRightSlot && !ctx.rax && job.primaryHdri && job.package == ctx.rsi) {
+        // The camera owner keeps the world HDRI alive during this native job.
+        // Katana registers its inputs into the distinct view using slot 6.
+        ctx.rax = job.primaryHdri;
+        if (FirstReport(Stage::SharedHdri)) {
+            Log("Katana prepared the primary camera's scene HDRI for the native right view.");
+        }
+    }
 }
 
 void PrepareView(SafetyHookContext& ctx) noexcept {
@@ -389,6 +419,15 @@ void RegisterRightStaticTerrain(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RegisterRightLights(std::uintptr_t scene, std::uintptr_t& effectiveMask) noexcept {
+    if (NeedsRightGeometry(static_cast<std::uint32_t>(effectiveMask)) && HasPreparedStereoViews(scene)) {
+        effectiveMask |= kRightEyeBit;
+        if (FirstReport(Stage::SceneLightRegistration)) {
+            Log("Katana included the native right view in effective scene light registration.");
+        }
+    }
+}
+
 struct Site {
     std::size_t rva;
     std::span<const std::uint8_t> bytes;
@@ -397,6 +436,7 @@ struct Site {
 
 constexpr std::array kSites{
     Site{0x1ad8530, kBeginBytes, &BeginJob},
+    Site{0x1cfdda7, kCameraHdriBytes, &PrepareCameraHdri},
     Site{0x1cfff06, kCameraBytes, &PrepareView},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
@@ -408,6 +448,9 @@ constexpr std::array kSites{
     Site{0x1a012ef, kDynamicRegistrationBytes, &RegisterRightPlaceables},
     Site{0x19c7042, kWorldRegistrationBytes, &RegisterRightWorld},
     Site{0x1f554de, kStaticTerrainMaskBytes, &RegisterRightStaticTerrain},
+    Site{0x1d04b30, kSceneLightMaskBytes, [](SafetyHookContext& ctx) noexcept { RegisterRightLights(ctx.rcx, ctx.rdi); }},
+    Site{0x1dfe097, kDirectionalMaskBytes, [](SafetyHookContext& ctx) noexcept { RegisterRightLights(ctx.rbx, ctx.rdi); }},
+    Site{0x1dfe225, kDirectionalAltMaskBytes, [](SafetyHookContext& ctx) noexcept { RegisterRightLights(ctx.rax, ctx.rdi); }},
 };
 
 }  // namespace
@@ -432,6 +475,11 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
         std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {
         Log("Native stereo view producer skipped due to different camera visual parameters.");
+        return false;
+    }
+    if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(image) + kHdriProviderVtable + 0x20) !=
+        reinterpret_cast<std::uintptr_t>(image) + 0x725aa0) {
+        Log("Native stereo view producer skipped due to a different scene HDRI provider.");
         return false;
     }
     if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(image) + kStaticTerrainVtable + 0x30) !=

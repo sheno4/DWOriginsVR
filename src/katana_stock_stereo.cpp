@@ -38,6 +38,7 @@ constexpr std::size_t kWorldShadowRendererVtable = 0x33ef168;
 constexpr std::size_t kTargetEntrySize = 0x268;
 constexpr std::size_t kSlotArray = 0x158;
 constexpr std::size_t kViewport = 0x1e9c;
+constexpr std::size_t kSkyLight = 0x3c70;
 constexpr std::size_t kWriter = 0x20;
 constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
@@ -102,6 +103,8 @@ enum class Stage : std::uint32_t {
     BattleChildren = 1u << 9,
     MissingBattleChild = 1u << 10,
     StereoWorldBindingsReady = 1u << 11,
+    SharedSkyLight = 1u << 12,
+    SceneLighting = 1u << 13,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -387,6 +390,58 @@ void RouteSharedEffectsView(SafetyHookContext& ctx) noexcept {
     }
 }
 
+bool HasSkyLight(const void* record) noexcept {
+    return record && Read<const void*>(record, 8);
+}
+
+void SupplyRightSkyLight(std::uintptr_t package, std::uintptr_t& lightRegister) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || work.colorEyes != 1 ||
+        reinterpret_cast<const void*>(package) != work.scene.package ||
+        HasSkyLight(reinterpret_cast<const void*>(lightRegister))) {
+        return;
+    }
+    const auto* sun = Read<const void*>(work.pair->views[0], kSkyLight);
+    if (HasSkyLight(sun)) {
+        // These consumers read the world light's direction and radiance. The
+        // right view, render context and writable texture bindings stay intact.
+        lightRegister = reinterpret_cast<std::uintptr_t>(sun);
+        if (FirstReport(Stage::SharedSkyLight)) {
+            Log("Katana supplied the same-frame directional light to a right-eye sky or exposure pass.");
+        }
+    }
+}
+
+void ResolveRightSkyUpdate(SafetyHookContext& ctx) noexcept {
+    if (ctx.rsi == kKatanaStereoRightSlot && reinterpret_cast<const void*>(ctx.r15) == recording.context) {
+        SupplyRightSkyLight(ctx.r13, ctx.rax);
+    }
+}
+
+void ResolveRightSkyDraw(SafetyHookContext& ctx) noexcept {
+    if (ctx.rdi == kKatanaStereoRightSlot && reinterpret_cast<const void*>(ctx.r15) == recording.context) {
+        SupplyRightSkyLight(ctx.rsi, ctx.rcx);
+    }
+}
+
+void ResolveRightSkyAmbient(SafetyHookContext& ctx) noexcept {
+    if (recording.pair && reinterpret_cast<const void*>(ctx.rax) == recording.pair->views[1]) {
+        SupplyRightSkyLight(ctx.rdi, ctx.r14);
+    }
+}
+
+void ResolveRightLightingInput(SafetyHookContext& ctx) noexcept {
+    if (static_cast<std::uint32_t>(ctx.rdx) != kKatanaStereoRightSlot || !recording.pair) {
+        return;
+    }
+    // Get the input for the two ViewSetting exposure calls and NatureSky draw.
+    // Other routines using this accessor keep their native per-view result.
+    const auto* caller = ReadAt<const void*>(ctx.rsp);
+    if (caller == gameImage + 0x1ca3113 || caller == gameImage + 0x1ca3984 || caller == gameImage + 0x1ee1f16) {
+        SupplyRightSkyLight(ctx.rcx, ctx.rax);
+    }
+}
+
 void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.base.surface || !ctx.rdx || reinterpret_cast<const void*>(ctx.r13) != work.context ||
@@ -464,6 +519,16 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         };
         const auto* left = work.pair->views[0];
         const auto* right = work.pair->views[1];
+        if (FirstReport(Stage::SceneLighting)) {
+            constexpr std::size_t hdriMask = 0x3a7c;
+            char message[136]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana stereo lighting (left/right): sky light=%u/%u camera HDRI mask=%#x/%#x.",
+                          static_cast<unsigned>(HasSkyLight(Read<const void*>(left, kSkyLight))),
+                          static_cast<unsigned>(HasSkyLight(Read<const void*>(right, kSkyLight))),
+                          Read<std::uint32_t>(left, hdriMask), Read<std::uint32_t>(right, hdriMask));
+            Log(message);
+        }
         const auto leftTerrain = terrain(left);
         const auto rightTerrain = terrain(right);
         if (leftTerrain && FirstReport((leftTerrain & rightTerrain) == leftTerrain ?
@@ -532,6 +597,10 @@ constexpr std::uint8_t kShadowBoundsStore[]{0x48, 0x8d, 0x86, 0x50, 0x02, 0x00, 
                                            0x48, 0x89, 0x86, 0xa0, 0x0c, 0x00, 0x00};
 constexpr std::uint8_t kWorldView[]{0x48, 0x89, 0x9c, 0x24, 0xb0, 0x0b, 0x00, 0x00, 0x33, 0xc0};
 constexpr std::uint8_t kEffectsView[]{0x89, 0x4d, 0x98, 0x83, 0xf9, 0x20, 0x0f, 0x83, 0x02, 0x16, 0x00, 0x00};
+constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x00, 0x00};
+constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
+constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0xeb, 0x02};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
@@ -540,6 +609,10 @@ constexpr std::array kSites{
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1f9bc7a, kEffectsView, &RouteSharedEffectsView},
+    Site{0x1ee00bb, kSkyUpdate, &ResolveRightSkyUpdate},
+    Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
+    Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
+    Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1c54c07, kAfterApply, &AfterWorldApply},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
