@@ -6,6 +6,7 @@
 
 #include <safetyhook.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,7 @@ constexpr std::size_t kViewSlots = 0x158;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
 constexpr std::size_t kShadowmapType = 0xe10;
+constexpr std::size_t kStaticTerrainVtable = 0x353ebb0;
 constexpr std::uint32_t kWorldDrawShadowmapType = 11;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
@@ -36,9 +38,14 @@ constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
-// RegisterScenePlaceableByListContainer has copied all three masks into its
-// per-execution arguments here, before choosing a serial or parallel worker.
-constexpr std::uint8_t kPlaceableMasksBytes[]{0xb0, 0x01, 0x48, 0x83, 0xc4, 0x20, 0x41, 0x5f, 0x41, 0x5e, 0x5f, 0xc3};
+// These calls pass the effective opaque, alpha and shadow registration masks
+// to a native scene provider. The preceding filters have already run.
+constexpr std::uint8_t kWorkerRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0xf1, 0x3d, 0x0e, 0x02};
+constexpr std::uint8_t kListRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0xa1, 0x15, 0x0e, 0x02};
+constexpr std::uint8_t kListAltRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0x6d, 0x14, 0x0e, 0x02};
+constexpr std::uint8_t kDynamicRegistrationBytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0x07, 0xa5, 0x1b, 0x02};
+constexpr std::uint8_t kWorldRegistrationBytes[]{0x8b, 0x85, 0x88, 0x3b, 0x00, 0x00, 0x89, 0x85, 0x0c, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kStaticTerrainMaskBytes[]{0x45, 0x85, 0xe4, 0x0f, 0x84, 0x6f, 0x01, 0x00, 0x00};
 // The primary camera setup and the separate environment task include both slots.
 constexpr std::uint8_t kPrimarySlotsBytes[]{0x45, 0x85, 0xd2, 0x74, 0x3a, 0x41, 0x83, 0xfa, kKatanaStereoRightSlot, 0x74, 0x34};
 constexpr std::uint8_t kPrimaryEnvironmentMaskBytes[]{0x83, 0xe3, kEyeMask};
@@ -100,8 +107,9 @@ enum class Stage : std::uint32_t {
     ScenePackageMissing,
     EyePairMissing,
     EyePairReady,
-    PrimaryPlaceables,
-    FloatingOriginPlaceables,
+    PlaceableRegistration,
+    WorldRegistration,
+    StaticTerrainRegistration,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -275,21 +283,23 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
         const auto* scene = reinterpret_cast<const void*>(job.scene);
         const auto* manager = reinterpret_cast<const void*>(job.manager);
         const auto* framePackage = reinterpret_cast<const void*>(package);
+        const bool stereoViewsReady = job.cullMask == kEyeMask && package == job.package;
+        const KatanaScenePackage prepared{scene, manager, framePackage, epoch, job.rightOwnerReady, stereoViewsReady};
         bool reused = false;
         for (auto& entry : preparedScenes) {
             if (entry.package == framePackage && entry.manager == manager) {
-                entry = {scene, manager, framePackage, epoch, job.rightOwnerReady};
+                entry = prepared;
                 reused = true;
                 break;
             }
         }
         if (!reused) {
-            preparedScenes[nextPreparedScene] = {scene, manager, framePackage, epoch, job.rightOwnerReady};
+            preparedScenes[nextPreparedScene] = prepared;
             nextPreparedScene = (nextPreparedScene + 1) % preparedScenes.size();
         }
         const auto serial = currentSerial.load(std::memory_order_relaxed);
         currentRequest = job.request && serial == job.request->frame.serial;
-        if (currentRequest && job.cullMask == kEyeMask && package == job.package) {
+        if (currentRequest && stereoViewsReady) {
             completed = KatanaNativeViewPair{serial, epoch, scene, framePackage, job.views};
             publishedPair = true;
         } else if (currentRequest && !pending && !completed) {
@@ -313,43 +323,69 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
 }
 
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
-    if (!scene || selectedScene.load(std::memory_order_acquire) != scene ||
+    if (!ready.load(std::memory_order_acquire) || !scene || selectedScene.load(std::memory_order_acquire) != scene ||
         (Read<std::uint32_t>(scene + kBuiltSlots) & kEyeMask) != kEyeMask) {
         return false;
     }
-    const auto package = Read<std::uintptr_t>(scene + kActivePackage);
+    const auto* package = Read<const void*>(scene + kActivePackage);
     AcquireSRWLockShared(&handoff);
-    const bool matches = package && completed && completed->scene == reinterpret_cast<const void*>(scene) &&
-        completed->package == reinterpret_cast<const void*>(package) &&
-        Read<const std::byte*>(package + kViewSlots) == completed->views[0] &&
-        Read<const std::byte*>(package + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot) == completed->views[1];
+    // Geometry registration belongs to the native package. An OpenXR sample
+    // can time out independently before those workers finish registering it.
+    const bool matches = package && std::ranges::any_of(preparedScenes, [scene, package](const auto& entry) {
+        return entry.stereoViewsReady && entry.package == package && entry.scene == reinterpret_cast<const void*>(scene);
+    });
     ReleaseSRWLockShared(&handoff);
     return matches;
 }
 
+bool NeedsRightGeometry(std::uint32_t mask) noexcept {
+    return (mask & kEyeMask) == 1u;
+}
+
+bool RegisterRightGeometry(std::uintptr_t scene, std::uintptr_t firstMask) noexcept {
+    constexpr std::size_t argumentSize = 8;
+    const std::array addresses{firstMask, firstMask + argumentSize, firstMask + 2 * argumentSize};
+    const std::array masks{Read<std::uint32_t>(addresses[0]), Read<std::uint32_t>(addresses[1]),
+                           Read<std::uint32_t>(addresses[2])};
+    if (!std::ranges::any_of(masks, NeedsRightGeometry) || !HasPreparedStereoViews(scene)) {
+        return false;
+    }
+    // Native providers still calculate each view's visibility and build its
+    // geometry. Extend only the categories already targeting the primary view.
+    for (std::size_t i = 0; i < masks.size(); ++i) {
+        if (NeedsRightGeometry(masks[i])) {
+            const auto mask = masks[i] | kRightEyeBit;
+            std::memcpy(reinterpret_cast<void*>(addresses[i]), &mask, sizeof(mask));
+        }
+    }
+    return true;
+}
+
 void RegisterRightPlaceables(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || !ctx.rdi) {
-        return;
+    if (RegisterRightGeometry(ctx.r9, ctx.rsp + 0x28) && FirstReport(Stage::PlaceableRegistration)) {
+        Log("Katana included the native right view in effective scene provider registration.");
     }
-    constexpr std::uint32_t primaryMask = 0xffff0001u;
-    constexpr std::uint32_t floatingOriginMask = 0xffff0021u;
-    constexpr std::size_t masksOffset = 0x20;
-    using Masks = std::array<std::uint32_t, 3>;
-    auto masks = Read<Masks>(ctx.rdi + masksOffset);
-    const auto mask = masks[0];
-    if ((mask != primaryMask && mask != floatingOriginMask) ||
-        masks[1] != mask || masks[2] != mask ||
-        !Read<std::uint32_t>(ctx.rdi + 0x10) ||
-        !HasPreparedStereoViews(Read<std::uintptr_t>(ctx.rdi))) {
-        return;
+}
+
+void RegisterRightWorld(SafetyHookContext& ctx) noexcept {
+    // The world traversal reads these three incoming masks for its own cull
+    // loops and for nested providers, including the Static terrain provider.
+    if (RegisterRightGeometry(Read<std::uintptr_t>(ctx.rbp + 0x70), ctx.rbp + 0x3ba0) &&
+        FirstReport(Stage::WorldRegistration)) {
+        Log("Katana included the native right view in world geometry traversal.");
     }
-    // The native providers still cull and build draw data independently for
-    // each selected view. Preserve all other authored slot bits and list data.
-    masks.fill(mask | kRightEyeBit);
-    std::memcpy(reinterpret_cast<void*>(ctx.rdi + masksOffset), masks.data(), sizeof(masks));
-    if (FirstReport(mask == primaryMask ? Stage::PrimaryPlaceables : Stage::FloatingOriginPlaceables)) {
-        Log(mask == primaryMask ? "Katana included the native right view in primary battle placeable registration." :
-                                  "Katana included the native right view in floating-origin battle placeable registration.");
+}
+
+void RegisterRightStaticTerrain(SafetyHookContext& ctx) noexcept {
+    const auto mask = static_cast<std::uint32_t>(ctx.r12);
+    if (NeedsRightGeometry(mask) && HasPreparedStereoViews(ctx.r13) && ctx.rbx &&
+        Read<std::uintptr_t>(ctx.rbx) == reinterpret_cast<std::uintptr_t>(imageModule) + kStaticTerrainVtable) {
+        // Let the native Static provider allocate the right view's terrain
+        // list with its own slot and camera in the same call as the left.
+        ctx.r12 = mask | kRightEyeBit;
+        if (FirstReport(Stage::StaticTerrainRegistration)) {
+            Log("Katana included the native right view in Static terrain registration.");
+        }
     }
 }
 
@@ -366,7 +402,12 @@ constexpr std::array kSites{
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
-    Site{0x1ad996a, kPlaceableMasksBytes, &RegisterRightPlaceables},
+    Site{0x1ad7a05, kWorkerRegistrationBytes, &RegisterRightPlaceables},
+    Site{0x1ada255, kListRegistrationBytes, &RegisterRightPlaceables},
+    Site{0x1ada389, kListAltRegistrationBytes, &RegisterRightPlaceables},
+    Site{0x1a012ef, kDynamicRegistrationBytes, &RegisterRightPlaceables},
+    Site{0x19c7042, kWorldRegistrationBytes, &RegisterRightWorld},
+    Site{0x1f554de, kStaticTerrainMaskBytes, &RegisterRightStaticTerrain},
 };
 
 }  // namespace
@@ -391,6 +432,11 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
         std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {
         Log("Native stereo view producer skipped due to different camera visual parameters.");
+        return false;
+    }
+    if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(image) + kStaticTerrainVtable + 0x30) !=
+        reinterpret_cast<std::uintptr_t>(image) + 0x1f554b0) {
+        Log("Native stereo view producer skipped due to a different Static terrain provider.");
         return false;
     }
     for (const auto& site : kSites) {

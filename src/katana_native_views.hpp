@@ -28,6 +28,7 @@ struct KatanaScenePackage {
     const void* package{};
     std::uint64_t sceneEpoch{};
     bool rightOwnerReady{};
+    bool stereoViewsReady{};
 };
 
 // The native recorder arms this only after identifying the scene and its

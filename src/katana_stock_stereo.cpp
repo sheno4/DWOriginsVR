@@ -97,10 +97,11 @@ enum class Stage : std::uint32_t {
     RightOwner = 1u << 4,
     StereoColors = 1u << 5,
     SharedEffects = 1u << 6,
-    StereoWorldBindings = 1u << 7,
+    StereoWorldBindingsMissing = 1u << 7,
     ShadowBounds = 1u << 8,
     BattleChildren = 1u << 9,
     MissingBattleChild = 1u << 10,
+    StereoWorldBindingsReady = 1u << 11,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -448,7 +449,7 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             Log(message);
         }
         ResetKatanaEyeCapture(work.pair->frameSerial);
-    } else if (work.pair && FirstReport(Stage::StereoWorldBindings)) {
+    } else if (work.pair) {
         // The native World model draw gets this count from view+0x3a90.
         // Use its overflow convention and report only after both eye draws.
         const auto worldEntries = [](const std::byte* view) {
@@ -463,13 +464,18 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         };
         const auto* left = work.pair->views[0];
         const auto* right = work.pair->views[1];
-        char message[176]{};
-        std::snprintf(message, sizeof(message),
-                      "Katana stereo world bindings (left/right): entries=%u/%u terrain=%#x/%#x environment=%u/%u.",
-                      worldEntries(left), worldEntries(right), terrain(left), terrain(right),
-                      static_cast<unsigned>(Read<const void*>(left, 0x3cf0) != nullptr),
-                      static_cast<unsigned>(Read<const void*>(right, 0x3cf0) != nullptr));
-        Log(message);
+        const auto leftTerrain = terrain(left);
+        const auto rightTerrain = terrain(right);
+        if (leftTerrain && FirstReport((leftTerrain & rightTerrain) == leftTerrain ?
+                                     Stage::StereoWorldBindingsReady : Stage::StereoWorldBindingsMissing)) {
+            char message[176]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana stereo world bindings (left/right): entries=%u/%u terrain=%#x/%#x environment=%u/%u.",
+                          worldEntries(left), worldEntries(right), leftTerrain, rightTerrain,
+                          static_cast<unsigned>(Read<const void*>(left, 0x3cf0) != nullptr),
+                          static_cast<unsigned>(Read<const void*>(right, 0x3cf0) != nullptr));
+            Log(message);
+        }
     }
     const bool hasColor = work.colorEyes != 0 && stateRestored;
     if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {
