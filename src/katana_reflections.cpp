@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -63,7 +64,7 @@ constexpr std::array kMerge{
 struct GraphBinding {
     const void* graph{};
     void* manager{};
-    std::array<const void*, kPlanes.size()> planes{};
+    std::array<const void*, 2> history{};
     unsigned nodes{};
 };
 
@@ -76,6 +77,9 @@ std::atomic<bool> reportedArchive{};
 std::atomic<bool> reportedGraph{};
 std::atomic<bool> reportedNodes{};
 std::atomic<bool> reportedReflection{};
+std::atomic<bool> reportedHistoryMissing{};
+std::atomic<bool> reportedTargetsMissing{};
+std::atomic<bool> reportedIncompleteGraph{};
 
 template <typename T>
 T Read(const void* base, std::size_t offset = 0) noexcept {
@@ -183,8 +187,12 @@ void BindReflectionNode(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto* fileRecord = Stack<const void*>(ctx, 0x90);
-    const auto index = fileRecord ? Read<std::uint32_t>(fileRecord, 8) : 0;
-    if (index != 240 && index != 241) {
+    const auto* record = fileRecord ? Read<const std::byte*>(fileRecord) : nullptr;
+    if (!record || Read<std::uint64_t>(record) != 0x303030304b474e49) {
+        return;
+    }
+    const auto node = Read<std::uint32_t>(record, 0xc);
+    if (node != 0x00266da8 && node != 0x04a750ab) {
         return;
     }
     const auto* owner = Stack<const std::byte*>(ctx, 0xa0);
@@ -193,11 +201,8 @@ void BindReflectionNode(SafetyHookContext& ctx) noexcept {
         Stack<const void*>(ctx, 8) != owner + 0x48) {
         return;
     }
-    const bool producer = index == 240;
-    const auto* record = Read<const std::byte*>(fileRecord);
-    if (!record || Read<std::uint64_t>(record) != 0x303030304b474e49 ||
-        Read<std::uint32_t>(record, 8) != (producer ? 497u : 366u) ||
-        Read<std::uint32_t>(record, 0xc) != (producer ? 0x00266da8u : 0x04a750abu) ||
+    const bool producer = node == 0x00266da8;
+    if (Read<std::uint32_t>(record, 8) != (producer ? 497u : 366u) ||
         Read<std::uint32_t>(record, 0x10) != (producer ? 0xac078655u : 0xe1fe052eu)) {
         return;
     }
@@ -230,33 +235,39 @@ void BindReflectionNode(SafetyHookContext& ctx) noexcept {
     if (!manager) {
         return;
     }
-    std::array<const void*, kPlanes.size()> planes{};
-    std::array<const void*, kPlanes.size()> stockPlanes{};
-    for (std::size_t i = 0; i < kPlanes.size(); ++i) {
-        const auto& plane = kPlanes[i];
-        planes[i] = LookupPlane(manager, thread, owner + 0x48, plane.right);
-        stockPlanes[i] = LookupPlane(manager, thread, owner + 0x48, plane.stock);
-        if (!stockPlanes[i] || !planes[i] ||
-            std::find(planes.begin(), planes.begin() + i, planes[i]) != planes.begin() + i) {
-            return;
+    std::array<const void*, 2> history{};
+    if (producer) {
+        // The producer immediately resolves these histories. The output keys
+        // are resolved later by the native passes in the frame package scope.
+        for (std::size_t i = 0; i < history.size(); ++i) {
+            const auto& plane = kPlanes[i + 2];
+            history[i] = LookupPlane(manager, thread, owner + 0x48, plane.right);
+            const auto* stock = LookupPlane(manager, thread, owner + 0x48, plane.stock);
+            if (!history[i] || history[i] == stock || (i && history[0] == history[i])) {
+                if (!reportedHistoryMissing.exchange(true)) {
+                    char message[130]{};
+                    std::snprintf(message, sizeof(message),
+                                  "Katana right reflection history %#x unavailable in native graph domain %#x.",
+                                  plane.right, Read<std::uint32_t>(owner, 0x4c) & 0xf);
+                    Log(message);
+                }
+                return;
+            }
         }
-    }
-    if (std::ranges::any_of(planes, [&](const auto* plane) {
-            return std::ranges::find(stockPlanes, plane) != stockPlanes.end();
-        })) {
-        return;
     }
     bool ready = false;
     AcquireSRWLockExclusive(&graphsLock);
     const auto entry = rightGraphs.find(owner);
     if (entry != rightGraphs.end() && entry->second.graph == state.graph &&
-        (!entry->second.nodes || (entry->second.manager == manager && entry->second.planes == planes))) {
+        (!entry->second.nodes || entry->second.manager == manager)) {
         for (std::size_t i = 0; i < bindings.size(); ++i) {
             const auto* key = &kPlanes[bindings[i].plane].right;
             std::memcpy(descriptors[i] + 0x18, &key, sizeof(key));
         }
         entry->second.manager = manager;
-        entry->second.planes = planes;
+        if (producer) {
+            entry->second.history = history;
+        }
         entry->second.nodes |= producer ? 1u : 2u;
         ready = entry->second.nodes == 3;
     }
@@ -335,14 +346,33 @@ void TrackKatanaReflectionGraph(const void* owner) noexcept {
 bool CanRenderKatanaRightReflections(const void* owner, void* manager, const void* package) noexcept {
     const auto state = FindBinding(owner);
     if (state.nodes != 3 || state.manager != manager || !package) {
+        if (!reportedIncompleteGraph.exchange(true)) {
+            char message[120]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana right reflection construction: graph=%u nodeMask=%#x manager=%u.",
+                          static_cast<unsigned>(state.graph != nullptr), state.nodes,
+                          static_cast<unsigned>(state.manager == manager));
+            Log(message);
+        }
         return false;
     }
     alignas(void*) std::array<std::byte, 16> parameters{};
     std::memcpy(parameters.data(), static_cast<const std::byte*>(package) + 0x2c0, parameters.size());
+    std::array<const void*, kPlanes.size()> rightPlanes{};
+    std::array<const void*, kPlanes.size()> stockPlanes{};
     for (std::size_t i = 0; i < kPlanes.size(); ++i) {
-        if (LookupPlane(manager, nullptr, parameters.data(), kPlanes[i].right) != state.planes[i]) {
-            return false;
+        rightPlanes[i] = LookupPlane(manager, nullptr, parameters.data(), kPlanes[i].right);
+        stockPlanes[i] = LookupPlane(manager, nullptr, parameters.data(), kPlanes[i].stock);
+    }
+    const bool usesPrivatePlanes = std::ranges::all_of(rightPlanes, [&](const auto* plane) {
+        return plane && std::ranges::find(stockPlanes, plane) == stockPlanes.end() &&
+               std::ranges::count(rightPlanes, plane) == 1;
+    }) && rightPlanes[2] == state.history[0] && rightPlanes[3] == state.history[1];
+    if (!usesPrivatePlanes) {
+        if (!reportedTargetsMissing.exchange(true)) {
+            Log("Katana could not resolve all four private reflection planes in the native render package.");
         }
+        return false;
     }
     if (!reportedReflection.exchange(true)) {
         Log("Katana validated independent right-eye reflection bindings in the render package.");

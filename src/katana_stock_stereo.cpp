@@ -86,6 +86,9 @@ struct Recording {
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
+    std::uint32_t skyProjectionEyes{};
+    std::uint32_t skyCallEyes{};
+    std::array<std::uint32_t, 2> skyResults{};
     bool worldPackage{};
 };
 
@@ -112,7 +115,7 @@ enum class Stage : std::uint32_t {
     SceneLighting = 1u << 13,
     StereoExposure = 1u << 14,
     RightReflectionHistory = 1u << 15,
-    SkyProjection = 1u << 16,
+    SkyDrawPair = 1u << 16,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -457,12 +460,33 @@ void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
         std::memcmp(localCamera + projection, view + projection, projectionSize) != 0) {
         return;
     }
-    // NatureSky adjusted the copied eye height. Rebuild its view and
-    // view-projection with the eye's asymmetric lens still in place.
+    // NatureSky shifts Eye.y for the cloud height. The native look-at
+    // rebuild would also tilt the view unless its target moves with it.
+    constexpr std::size_t eyeHeight = 0x14;
+    constexpr std::size_t targetHeight = 0x24;
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x1eb0);
+    const auto shift = Read<float>(localCamera, eyeHeight) - Read<float>(sourceCamera, eyeHeight);
+    const auto target = Read<float>(localCamera, targetHeight) + shift;
+    if (!std::isfinite(target)) {
+        return;
+    }
+    std::memcpy(localCamera + targetHeight, &target, sizeof(target));
     localCamera[0x161] = std::byte{0};
     ctx.r8 &= ~std::uintptr_t{0xff};
-    if (FirstReport(Stage::SkyProjection)) {
-        Log("Katana NatureSky preserved the tracked eye projection during its camera update.");
+    recording.skyProjectionEyes |= slot == 0 ? 1u : 2u;
+}
+
+void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || reinterpret_cast<const void*>(ctx.rsi) != recording.scene.package) {
+        return;
+    }
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x78);
+    const auto arg = ReadAt<std::uintptr_t>(ctx.rbp - 0x60);
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) && arg &&
+        IsStereoPass(ReadAt<std::uintptr_t>(arg + 0xf0), ctx.rsi, slot)) {
+        const auto eye = slot == 0 ? 0u : 1u;
+        recording.skyCallEyes |= 1u << eye;
+        recording.skyResults[eye] = static_cast<std::uint32_t>(ctx.rax);
     }
 }
 
@@ -638,6 +662,23 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         };
         const auto* left = work.pair->views[0];
         const auto* right = work.pair->views[1];
+        if (FirstReport(Stage::SkyDrawPair)) {
+            const auto skyInputs = [](const void* view) {
+                const auto* environment = Read<const void*>(view, 0x3cf0);
+                if (!environment) {
+                    return 0u;
+                }
+                return static_cast<unsigned>(Read<const void*>(environment, 0x80) != nullptr) |
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x88) != nullptr) << 1) |
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x90) != nullptr) << 2);
+            };
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana NatureSky inputs=%#x/%#x called=%#x eyeOptics=%#x nativeResults=%u/%u.",
+                          skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
+                          work.skyResults[0], work.skyResults[1]);
+            Log(message);
+        }
         if (FirstReport(Stage::SceneLighting)) {
             constexpr std::size_t hdriMask = 0x3a7c;
             char message[168]{};
@@ -721,6 +762,7 @@ constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x
 constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
 constexpr std::uint8_t kSkyProjection[]{0xe8, 0x77, 0xd0, 0x4d, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00};
+constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c, 0x8b, 0x7d, 0xb0};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
 constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
@@ -739,6 +781,7 @@ constexpr std::array kSites{
     Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
     Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
+    Site{0x1fc95ba, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},

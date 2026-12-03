@@ -238,7 +238,8 @@ void PrepareCameraHdri(SafetyHookContext& ctx) noexcept {
 void SupplySkySource(std::byte* camera, const std::byte* leftView, std::size_t offset, Stage stage,
                      const char* message) noexcept {
     auto* binding = camera + offset;
-    if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(binding))) {
+    const auto current = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(binding));
+    if (current && Read<std::uintptr_t>(current + 0x18) && Read<std::uintptr_t>(current + 0x20)) {
         return;
     }
     const auto resource = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(leftView) + offset);
