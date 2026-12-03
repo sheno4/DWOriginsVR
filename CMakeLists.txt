@@ -89,7 +89,7 @@ if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
         src/katana_eye_graph.cpp
         src/katana_eye_output.cpp
         src/katana_eye_resources.cpp
-        src/katana_reflections.cpp
+        src/katana_eye_bindings.cpp
         src/katana_native_views.cpp
         src/katana_right_slot.cpp
         src/katana_stock_stereo.cpp

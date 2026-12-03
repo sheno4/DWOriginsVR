@@ -31,6 +31,7 @@ constexpr std::size_t kShadowmapType = 0xe10;
 constexpr std::size_t kStaticTerrainVtable = 0x353ebb0;
 constexpr std::size_t kHdriProviderVtable = 0x3362d20;
 constexpr std::size_t kSkyMaterialSource = 0x2408;
+constexpr std::size_t kCloudMaterial = 0x23e0;
 constexpr std::uint32_t kWorldDrawShadowmapType = 11;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 using TrackingClock = std::chrono::steady_clock;
@@ -77,6 +78,11 @@ constexpr std::uint8_t kRetainSkyResourceBytes[]{0x48, 0x8b, 0x95, 0xd0, 0x24, 0
 constexpr std::uint8_t kCloneSkyMaterialSourceBytes[]{0x4d, 0x8b, 0x91, 0x08, 0x24, 0x00, 0x00, 0x48, 0x89,
                                                        0x5c, 0x24, 0x50, 0x4d, 0x85, 0xd2, 0x74, 0x52};
 constexpr std::uint8_t kCloneSkyMaterialCallBytes[]{0xe8, 0x74, 0xf9, 0x02, 0x00};
+constexpr std::uint8_t kCopyCloudMaterialBytes[]{0x48, 0x8b, 0x83, 0xe0, 0x23, 0x00, 0x00,
+                                                0x48, 0x89, 0x87, 0xe0, 0x23, 0x00, 0x00};
+constexpr std::uint8_t kRetainCloudMaterialBytes[]{0x48, 0x8b, 0x95, 0xb0, 0x24, 0x00, 0x00, 0x48,
+                                                  0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b, 0xce, 0xe8,
+                                                  0x34, 0x13, 0x1c, 0x00};
 constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
                                                   0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
 constexpr std::uint8_t kWorldDrawShadowProfileBytes[]{
@@ -143,6 +149,7 @@ enum class Stage : std::uint32_t {
     SharedHdri,
     SharedSkyResource,
     SkyMaterialSource,
+    CloudMaterialSource,
     EffectsViewsReady,
 };
 
@@ -261,6 +268,22 @@ void PrepareRightSkyResources(std::byte* camera, const std::byte* leftView) noex
                     "Katana supplied the primary camera's atmosphere source to the native right view.");
     SupplySkySource(camera, leftView, kSkyMaterialSource, Stage::SkyMaterialSource,
                     "Katana supplied the authored sky material source for the native right-view clone.");
+    auto* cloud = camera + kCloudMaterial;
+    if (!Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(cloud))) {
+        // Validate the same authored material item consumed by 0x1F2FF00.
+        // The cloud renderer builds its writable state and surfaces separately.
+        const auto wrapper = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(leftView) + kCloudMaterial);
+        const auto instance = wrapper ? Read<std::uintptr_t>(wrapper + 0x20) : 0;
+        const auto item = instance ? Read<std::uintptr_t>(instance + 8) : 0;
+        const auto payload = item && (Read<std::uint32_t>(item + 4) & 0x3f) == 0x14
+            ? Read<std::uintptr_t>(item + 8) : 0;
+        if (payload && Read<std::uintptr_t>(payload)) {
+            std::memcpy(cloud, &wrapper, sizeof(wrapper));
+            if (FirstReport(Stage::CloudMaterialSource)) {
+                Log("Katana supplied the native right eye with the authored cloud material.");
+            }
+        }
+    }
 }
 
 void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
@@ -594,6 +617,8 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + 0x1d00048, kRetainSkyResourceBytes, sizeof(kRetainSkyResourceBytes)) != 0 ||
         std::memcmp(image + 0x1d317e4, kCloneSkyMaterialSourceBytes, sizeof(kCloneSkyMaterialSourceBytes)) != 0 ||
         std::memcmp(image + 0x1d01e47, kCloneSkyMaterialCallBytes, sizeof(kCloneSkyMaterialCallBytes)) != 0 ||
+        std::memcmp(image + 0x9d6a64, kCopyCloudMaterialBytes, sizeof(kCopyCloudMaterialBytes)) != 0 ||
+        std::memcmp(image + 0x1cffff8, kRetainCloudMaterialBytes, sizeof(kRetainCloudMaterialBytes)) != 0 ||
         std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0 ||
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
         std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {

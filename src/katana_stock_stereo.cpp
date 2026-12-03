@@ -1,8 +1,8 @@
 #include "katana_stock_stereo.hpp"
 
 #include "katana_eye_capture.hpp"
+#include "katana_eye_bindings.hpp"
 #include "katana_native_views.hpp"
-#include "katana_reflections.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
@@ -78,18 +78,20 @@ struct Recording {
     const void* rightGraphOwner{};
     void* writer{};
     ColorBinding base;
+    const void* primarySceneColor{};
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
     std::optional<float> primaryApplyExposure;
-    std::optional<bool> rightReflectionBindings;
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
     std::uint32_t skyProjectionEyes{};
     std::uint32_t skyCallEyes{};
+    std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
     bool worldPackage{};
+    bool rightReflectionBindings{};
 };
 
 thread_local Recording recording;
@@ -116,6 +118,7 @@ enum class Stage : std::uint32_t {
     StereoExposure = 1u << 14,
     RightReflectionHistory = 1u << 15,
     SkyDrawPair = 1u << 16,
+    RightSceneClear = 1u << 17,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -221,6 +224,29 @@ bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t 
            Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
 }
 
+void ClearReusedSceneColor(SafetyHookContext& ctx) noexcept {
+    const auto slot = static_cast<std::uint32_t>(ctx.rsi);
+    if ((slot != 0 && slot != kKatanaStereoRightSlot) || (ctx.r10 & 0x7f) != 3 ||
+        !IsStereoPass(ctx.r8, ctx.r11, slot)) {
+        return;
+    }
+    const auto color = GetColorBinding(recording.writer);
+    if (!color) {
+        return;
+    }
+    if (slot == 0) {
+        recording.primarySceneColor = color->surface;
+    } else if (color->surface == recording.primarySceneColor && (ctx.rax & kNestedView)) {
+        // This stock branch assumes Sky fills the previous contents of this
+        // scene surface. Reused between eyes, the contents are the left eye.
+        // Keep any outer skip bits and allow the existing color-only clear.
+        ctx.rax &= ~static_cast<std::uintptr_t>(kNestedView);
+        if (FirstReport(Stage::RightSceneClear)) {
+            Log("Katana ran the right-eye native scene-color clear on the surface reused from the left eye.");
+        }
+    }
+}
+
 void SelectGraph(SafetyHookContext& ctx) noexcept {
     if (ready.load(std::memory_order_acquire) && static_cast<std::uint32_t>(ctx.rdx) == kBattleTask &&
         static_cast<std::uint32_t>(ctx.r8) == kBattleGraph) {
@@ -267,7 +293,7 @@ void TrackRightBattleChild(SafetyHookContext& ctx) noexcept {
     if (ready.load(std::memory_order_acquire) && ctx.rax && ctx.r12 == ctx.rbp - 9 && ctx.r14 == 1 &&
         ctx.r15 == reinterpret_cast<std::uintptr_t>(gameImage + kAuthoredViewTable + sizeof(std::uint32_t)) &&
         ReadAt<std::uint32_t>(ctx.rbp - 0x2d) == kBattleGraph && IsBattleWrapperFactory(ctx)) {
-        TrackKatanaReflectionGraph(reinterpret_cast<const void*>(ctx.rax));
+        TrackKatanaRightGraph(reinterpret_cast<const void*>(ctx.rax));
     }
 }
 
@@ -490,6 +516,14 @@ void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ObserveSkyComposite(SafetyHookContext& ctx) noexcept {
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x7c);
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) &&
+        IsStereoPass(ReadAt<std::uintptr_t>(ctx.rbp + 0x1d30), ReadAt<std::uintptr_t>(ctx.rbp - 0x70), slot)) {
+        recording.skyCompositeEyes |= slot == 0 ? 1u : 2u;
+    }
+}
+
 void ResolveRightLightingInput(SafetyHookContext& ctx) noexcept {
     if (static_cast<std::uint32_t>(ctx.rdx) != kKatanaStereoRightSlot || !recording.pair) {
         return;
@@ -543,9 +577,9 @@ void MatchExposureScale(SafetyHookContext& ctx) noexcept {
 
 void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
     if (ctx.rbx == kKatanaStereoRightSlot && IsStereoPass(ctx.rdi, ctx.r15, kKatanaStereoRightSlot)) {
-        recording.rightReflectionBindings = CanRenderKatanaRightReflections(
-            recording.rightGraphOwner, reinterpret_cast<void*>(ctx.r13), recording.scene.package);
-        if (*recording.rightReflectionBindings) {
+        recording.rightReflectionBindings = HasKatanaRightReflectionBindings(
+            recording.rightGraphOwner, reinterpret_cast<const void*>(ctx.r12), true);
+        if (recording.rightReflectionBindings) {
             return;
         }
         // The stock in-place output swaps resources with its previous frame.
@@ -560,11 +594,8 @@ void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
 void SkipRightTemporalReflectionMerge(SafetyHookContext& ctx) noexcept {
     if (ctx.r15 == kKatanaStereoRightSlot && ctx.rdi && IsStereoPass(ctx.r14, ctx.rbx, kKatanaStereoRightSlot) &&
         (ReadAt<std::uint32_t>(ctx.rdi + 0xc4) & 0x300) == 0) {
-        if (!recording.rightReflectionBindings) {
-            recording.rightReflectionBindings = CanRenderKatanaRightReflections(
-                recording.rightGraphOwner, ReadAt<void*>(ctx.rbp - 0x58), recording.scene.package);
-        }
-        if (!*recording.rightReflectionBindings) {
+        if (!recording.rightReflectionBindings || !HasKatanaRightReflectionBindings(
+                recording.rightGraphOwner, reinterpret_cast<const void*>(ctx.rdi), false)) {
             ctx.r15 = 32;
         }
     }
@@ -670,13 +701,22 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
                 }
                 return static_cast<unsigned>(Read<const void*>(environment, 0x80) != nullptr) |
                        (static_cast<unsigned>(Read<const void*>(environment, 0x88) != nullptr) << 1) |
-                       (static_cast<unsigned>(Read<const void*>(environment, 0x90) != nullptr) << 2);
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x90) != nullptr) << 2) |
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x1b40) != nullptr) << 3) |
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x1b28) != nullptr) << 4) |
+                       (static_cast<unsigned>(Read<const void*>(environment, 0x1b38) != nullptr) << 5);
             };
-            char message[160]{};
+            const auto* leftEnvironment = Read<const void*>(left, 0x3cf0);
+            const auto* rightEnvironment = Read<const void*>(right, 0x3cf0);
+            const bool sharedHistory = leftEnvironment && rightEnvironment &&
+                Read<const void*>(leftEnvironment, 0x1b28) &&
+                Read<const void*>(leftEnvironment, 0x1b28) == Read<const void*>(rightEnvironment, 0x1b28);
+            char message[192]{};
             std::snprintf(message, sizeof(message),
-                          "Katana NatureSky inputs=%#x/%#x called=%#x eyeOptics=%#x nativeResults=%u/%u.",
+                          "Katana NatureSky inputs=%#x/%#x called=%#x eyeOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
                           skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
-                          work.skyResults[0], work.skyResults[1]);
+                          work.skyResults[0], work.skyResults[1], work.skyCompositeEyes,
+                          static_cast<unsigned>(sharedHistory));
             Log(message);
         }
         if (FirstReport(Stage::SceneLighting)) {
@@ -763,6 +803,9 @@ constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00
 constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
 constexpr std::uint8_t kSkyProjection[]{0xe8, 0x77, 0xd0, 0x4d, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00};
 constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c, 0x8b, 0x7d, 0xb0};
+constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
+constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
+constexpr std::uint8_t kSceneClearSkip[]{0x41, 0x09, 0x80, 0x80, 0x07, 0x00, 0x00, 0xe9, 0xbc, 0x04, 0x00, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
 constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
@@ -782,6 +825,9 @@ constexpr std::array kSites{
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
     Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
     Site{0x1fc95ba, kSkyDrawResult, &ObserveSkyDrawResult},
+    Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
+    Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
+    Site{0x1ca06c5, kSceneClearSkip, &ClearReusedSceneColor},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},
@@ -853,8 +899,8 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
             }
         }
         gameImage = image;
-        if (chooseStock && !InstallKatanaReflectionBindings(game)) {
-            Log("Katana did not install right-eye reflection resource bindings.");
+        if (chooseStock && !InstallKatanaEyeBindings(game)) {
+            Log("Katana did not install independent right-eye cloud and reflection bindings.");
         }
         hooks.release();
         ready.store(true, std::memory_order_release);
