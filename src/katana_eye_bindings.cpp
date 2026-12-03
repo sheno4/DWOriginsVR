@@ -25,7 +25,7 @@ constexpr std::size_t kRecordSize = 284;
 constexpr std::size_t kArchiveSize = 210328;
 constexpr std::uint32_t kStockCount = 747;
 constexpr std::size_t kStockIndexBytes = 9984;
-constexpr std::size_t kExpandedIndexBytes = 10304;
+constexpr std::size_t kExpandedIndexBytes = 10368;
 constexpr std::array<std::uint32_t, 7> kArchiveHeader{
     0x4b4f445f, 0x30303030, 28, 14, kStockCount, 0xd9643ef9, kArchiveSize,
 };
@@ -75,8 +75,12 @@ constexpr std::array kCloudPlanes{
     Plane{58804, 0x4ad24b86, 0x6403ce74},
     Plane{34848, 0x29bb6d19, 0xb3e55e14},
 };
-constexpr std::array<std::span<const Plane>, 2> kPlaneGroups{kReflectionPlanes, kCloudPlanes};
-constexpr auto kPlaneCount = kReflectionPlanes.size() + kCloudPlanes.size();
+constexpr std::array kTaaPlanes{
+    Plane{208072, 0xfdb449d4, 0xb54ee614},
+    Plane{86388, 0x6a5c6a52, 0xab8d6f42},
+};
+constexpr std::array<std::span<const Plane>, 3> kPlaneGroups{kReflectionPlanes, kCloudPlanes, kTaaPlanes};
+constexpr auto kPlaneCount = kReflectionPlanes.size() + kCloudPlanes.size() + kTaaPlanes.size();
 constexpr auto kAnnexBytes = kPlaneCount * kRecordSize;
 constexpr auto kCloudKeys = [] {
     std::array<std::uint32_t, kCloudPlanes.size()> keys{};
@@ -103,6 +107,9 @@ constexpr std::array kCloud{
     Binding{0xcc89c1ee, 261, 8, 4}, Binding{0x4b408b21, 277, 12, 4}, Binding{0xd39dc475, 293, 16, 4},
     Binding{0x919ca516, 330, 20, 2}, Binding{0x69ae9435, 338, 22, 2},
 };
+constexpr std::array kTaa{
+    Binding{0xa7695089, 569, 0}, Binding{0x8e3c23fa, 573, 1},
+};
 // The NatureSky factory interleaves the single and split targets and leaves
 // two empty entries. Its preload mask covers only the 24 cloud textures.
 constexpr std::uint32_t kCloudPreload = 0x03fffdef;
@@ -128,6 +135,8 @@ std::atomic<bool> reportedReflection{};
 std::atomic<bool> reportedHistoryMissing{};
 std::atomic<bool> reportedCloudBound{};
 std::atomic<bool> reportedCloudMissing{};
+std::atomic<bool> reportedTaaBound{};
+std::atomic<bool> reportedTaaMissing{};
 
 template <typename T>
 T Read(const void* base, std::size_t offset = 0) noexcept {
@@ -149,7 +158,7 @@ void ReserveArchive(SafetyHookContext& ctx) noexcept {
     if (active.load(std::memory_order_acquire) && ctx.r11 == kBodyBytes && ctx.rsi == kStockIndexBytes &&
         ctx.rdx == kStockIndexBytes + 0x80 &&
         std::memcmp(ArchiveHeader(ctx), kArchiveHeader.data(), sizeof(kArchiveHeader)) == 0) {
-        // Reserve the native index capacity for 775 records and leave the
+        // Reserve the native index capacity for 777 records and leave the
         // original stream's read count and local header intact until verified.
         ctx.rsi = kExpandedIndexBytes;
         ctx.rdx += kAnnexBytes + (kExpandedIndexBytes - kStockIndexBytes);
@@ -202,7 +211,7 @@ void AppendEyePlanes(SafetyHookContext& ctx) noexcept {
     std::memcpy(header + 0x10, &count, sizeof(count));
     std::memcpy(header + 0x18, &total, sizeof(total));
     if (!reportedArchive.exchange(true)) {
-        Log("Katana's native object database received 28 private right-eye reflection and cloud targets.");
+        Log("Katana's native object database received 30 private right-eye rendering targets.");
     }
 }
 
@@ -279,6 +288,29 @@ void ReplaceField(std::byte* field, const std::uint32_t* values) noexcept {
     std::memcpy(field + 0x18, &values, sizeof(values));
 }
 
+void BindTaaNode(const ParsedNode& node, void* manager, void* thread, const void* parameters) noexcept {
+    std::array<std::byte*, kTaa.size()> fields{};
+    if (!ValidateFields(node, kTaa, kTaaPlanes, fields)) {
+        return;
+    }
+    const auto* primaryFormat = LookupPlane(manager, thread, parameters, kTaaPlanes[0].right);
+    const auto* float16Format = LookupPlane(manager, thread, parameters, kTaaPlanes[1].right);
+    if (!primaryFormat || !float16Format || primaryFormat == float16Format ||
+        primaryFormat == LookupPlane(manager, thread, parameters, kTaaPlanes[0].stock) ||
+        float16Format == LookupPlane(manager, thread, parameters, kTaaPlanes[1].stock)) {
+        if (!reportedTaaMissing.exchange(true)) {
+            Log("Katana could not resolve both private right-eye TAA3 internal targets.");
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        ReplaceField(fields[i], &kTaaPlanes[kTaa[i].plane].right);
+    }
+    if (!reportedTaaBound.exchange(true)) {
+        Log("Katana bound independent TAA3 internal targets to the right-eye Apply node.");
+    }
+}
+
 void BindCloudNode(const ParsedNode& node, void* manager, void* thread, const void* parameters) noexcept {
     std::array<std::byte*, kCloud.size()> fields{};
     auto* preload = FindField(node, 0x78a44f8b, 322, 1);
@@ -321,7 +353,7 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto node = Read<std::uint32_t>(record, 0xc);
-    if (node != 0x00266da8 && node != 0x04a750ab && node != 0x8b23d986) {
+    if (node != 0x00266da8 && node != 0x04a750ab && node != 0x8b23d986 && node != 0x00010cb5) {
         return;
     }
     const auto* owner = Stack<const std::byte*>(ctx, 0xa0);
@@ -336,6 +368,12 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
     const auto* descriptors = reinterpret_cast<const void*>(ctx.rax);
     const ParsedNode parsed{record, Read<std::byte*>(descriptors, 8), Read<std::uint32_t>(descriptors)};
     if (!manager || !parsed.fields || parsed.count > Read<std::uint32_t>(record, 0x18)) {
+        return;
+    }
+    if (node == 0x00010cb5) {
+        if (Read<std::uint32_t>(record, 8) == 641 && Read<std::uint32_t>(record, 0x10) == 0xb2d30063) {
+            BindTaaNode(parsed, manager, thread, parameters);
+        }
         return;
     }
     if (node == 0x8b23d986) {

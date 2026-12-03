@@ -36,4 +36,8 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
                     const XrView& eye, float unitsPerMeter,
                     const KatanaCameraBasis* sharedBasis = nullptr) noexcept;
 
+// NatureSky has already moved the eye. Translate its target and matrices by
+// the same amount, preserving the existing stereo orientation and projection.
+bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept;
+
 }  // namespace dwvr

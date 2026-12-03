@@ -3,6 +3,7 @@
 #include "katana_eye_capture.hpp"
 #include "katana_eye_bindings.hpp"
 #include "katana_native_views.hpp"
+#include "katana_stereo.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
@@ -90,11 +91,21 @@ struct Recording {
     std::uint32_t skyCallEyes{};
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
+    std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
     bool worldPackage{};
     bool rightReflectionBindings{};
 };
 
 thread_local Recording recording;
+struct SceneRenderInputs {
+    const void* scene{};
+    const void* atmosphere{};
+    const void* cloudMaterial{};
+    const void* cloudDetailMaterial{};
+    bool operator==(const SceneRenderInputs&) const = default;
+};
+thread_local SceneRenderInputs lastReportedScene;
+thread_local unsigned sceneRevision;
 std::atomic<bool> ready{};
 std::atomic<bool> reportedSelection{};
 std::atomic<bool> reportedColor{};
@@ -117,8 +128,8 @@ enum class Stage : std::uint32_t {
     SceneLighting = 1u << 13,
     StereoExposure = 1u << 14,
     RightReflectionHistory = 1u << 15,
-    SkyDrawPair = 1u << 16,
     RightSceneClear = 1u << 17,
+    DlssViewports = 1u << 18,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -486,18 +497,17 @@ void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
         std::memcmp(localCamera + projection, view + projection, projectionSize) != 0) {
         return;
     }
-    // NatureSky shifts Eye.y for the cloud height. The native look-at
-    // rebuild would also tilt the view unless its target moves with it.
+    // Keep the eye's basis and frustum. The camera update can reconstruct
+    // the look-at basis and apply the authored view angle a second time.
     constexpr std::size_t eyeHeight = 0x14;
-    constexpr std::size_t targetHeight = 0x24;
     const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x1eb0);
-    const auto shift = Read<float>(localCamera, eyeHeight) - Read<float>(sourceCamera, eyeHeight);
-    const auto target = Read<float>(localCamera, targetHeight) + shift;
-    if (!std::isfinite(target)) {
+    if (!PreserveKatanaSkyView({localCamera, KatanaCameraBasis{}.size()}, Read<float>(sourceCamera, eyeHeight))) {
         return;
     }
-    std::memcpy(localCamera + targetHeight, &target, sizeof(target));
+    // The original update still runs and sees both matrices up to date.
+    localCamera[0x160] = std::byte{0};
     localCamera[0x161] = std::byte{0};
+    ctx.rdx &= ~std::uintptr_t{0xff};
     ctx.r8 &= ~std::uintptr_t{0xff};
     recording.skyProjectionEyes |= slot == 0 ? 1u : 2u;
 }
@@ -634,6 +644,23 @@ void ObserveApplyView(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ObserveDlssViewport(std::uintptr_t viewport) noexcept {
+    auto& work = recording;
+    if (work.pair && work.colorEyes < work.dlssViewports.size() && (work.applyEyes & (1u << work.colorEyes))) {
+        // These native wrappers pass a 40-byte Streamline ViewportHandle.
+        // Its integer value follows the 32-byte BaseStructure.
+        work.dlssViewports[work.colorEyes] = ReadAt<std::uint32_t>(viewport + 0x20);
+    }
+}
+
+void ObserveDlssWithTags(SafetyHookContext& ctx) noexcept {
+    ObserveDlssViewport(ctx.rbp - 0x49);
+}
+
+void ObserveDlssEvaluation(SafetyHookContext& ctx) noexcept {
+    ObserveDlssViewport(ctx.rsp + 0x38);
+}
+
 void AfterWorldApply(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.stack || ctx.rsp + kChildStack != work.stack || !work.base.surface ||
@@ -693,7 +720,12 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         };
         const auto* left = work.pair->views[0];
         const auto* right = work.pair->views[1];
-        if (FirstReport(Stage::SkyDrawPair)) {
+        const SceneRenderInputs inputs{
+            work.scene.scene, Read<const void*>(left, kKatanaSkyResourceOffset),
+            Read<const void*>(left, 0x23e0), Read<const void*>(left, 0x23e8),
+        };
+        if (inputs != lastReportedScene) {
+            lastReportedScene = inputs;
             const auto skyInputs = [](const void* view) {
                 const auto* environment = Read<const void*>(view, 0x3cf0);
                 if (!environment) {
@@ -711,12 +743,18 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             const bool sharedHistory = leftEnvironment && rightEnvironment &&
                 Read<const void*>(leftEnvironment, 0x1b28) &&
                 Read<const void*>(leftEnvironment, 0x1b28) == Read<const void*>(rightEnvironment, 0x1b28);
-            char message[192]{};
+            char message[224]{};
             std::snprintf(message, sizeof(message),
-                          "Katana NatureSky inputs=%#x/%#x called=%#x eyeOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
-                          skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
+                          "Katana NatureSky scene=%u inputs=%#x/%#x called=%#x eyeOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
+                          ++sceneRevision, skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
                           work.skyResults[0], work.skyResults[1], work.skyCompositeEyes,
                           static_cast<unsigned>(sharedHistory));
+            Log(message);
+        }
+        if ((work.dlssViewports[0] || work.dlssViewports[1]) && FirstReport(Stage::DlssViewports)) {
+            char message[132]{};
+            std::snprintf(message, sizeof(message), "Katana DLSS evaluation viewport left=%u right=%u.",
+                          work.dlssViewports[0].value_or(UINT32_MAX), work.dlssViewports[1].value_or(UINT32_MAX));
             Log(message);
         }
         if (FirstReport(Stage::SceneLighting)) {
@@ -806,6 +844,8 @@ constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c
 constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kSceneClearSkip[]{0x41, 0x09, 0x80, 0x80, 0x07, 0x00, 0x00, 0xe9, 0xbc, 0x04, 0x00, 0x00};
+constexpr std::uint8_t kDlssWithTags[]{0x48, 0x8b, 0x97, 0x80, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kDlssEvaluation[]{0x48, 0x8b, 0x93, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
 constexpr std::uint8_t kExposureScale[]{0x48, 0x8d, 0x0d, 0x5c, 0xb0, 0xf4, 0x01, 0xbe, 0x05, 0x00, 0x00, 0x00};
@@ -843,6 +883,10 @@ constexpr std::array kSites{
 constexpr std::array kSelectSites{
     Site{0x18e76cf, kSelectA, &SelectGraph},
     Site{0xd8f909, kSelectB, &SelectGraph},
+};
+constexpr std::array kDlssSites{
+    Site{0x189e8f7, kDlssWithTags, &ObserveDlssWithTags},
+    Site{0x18a0c5d, kDlssEvaluation, &ObserveDlssEvaluation},
 };
 
 }
@@ -887,7 +931,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         }
     }
     try {
-        auto hooks = std::make_unique<std::array<SafetyHookMid, kSites.size() + kSelectSites.size()>>();
+        auto hooks = std::make_unique<std::array<SafetyHookMid, kSites.size() + kSelectSites.size() + kDlssSites.size()>>();
         std::size_t index{};
         for (const auto group : siteGroups) {
             for (const auto& site : group) {
@@ -899,8 +943,13 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
             }
         }
         gameImage = image;
+        for (const auto& site : kDlssSites) {
+            if (std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) == 0) {
+                (*hooks)[index++] = safetyhook::create_mid(image + site.rva, site.callback);
+            }
+        }
         if (chooseStock && !InstallKatanaEyeBindings(game)) {
-            Log("Katana did not install independent right-eye cloud and reflection bindings.");
+            Log("Katana did not install private right-eye graph bindings.");
         }
         hooks.release();
         ready.store(true, std::memory_order_release);

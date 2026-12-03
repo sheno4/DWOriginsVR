@@ -32,6 +32,7 @@ constexpr std::size_t kStaticTerrainVtable = 0x353ebb0;
 constexpr std::size_t kHdriProviderVtable = 0x3362d20;
 constexpr std::size_t kSkyMaterialSource = 0x2408;
 constexpr std::size_t kCloudMaterial = 0x23e0;
+constexpr std::size_t kCloudDetailMaterial = 0x23e8;
 constexpr std::uint32_t kWorldDrawShadowmapType = 11;
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 using TrackingClock = std::chrono::steady_clock;
@@ -42,7 +43,7 @@ static_assert(kUnitsPerMeter > 0.0f);
 // runs inside the job's synchronous view-build call, before any culling.
 constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0xb6};
 constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x43, 0x20};
-constexpr std::uint8_t kCameraBytes[]{0xe8, 0xe5, 0x34, 0x01, 0x00, 0x44, 0x8b, 0x6d, 0x88};
+constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 0x8c};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
@@ -79,10 +80,15 @@ constexpr std::uint8_t kCloneSkyMaterialSourceBytes[]{0x4d, 0x8b, 0x91, 0x08, 0x
                                                        0x5c, 0x24, 0x50, 0x4d, 0x85, 0xd2, 0x74, 0x52};
 constexpr std::uint8_t kCloneSkyMaterialCallBytes[]{0xe8, 0x74, 0xf9, 0x02, 0x00};
 constexpr std::uint8_t kCopyCloudMaterialBytes[]{0x48, 0x8b, 0x83, 0xe0, 0x23, 0x00, 0x00,
-                                                0x48, 0x89, 0x87, 0xe0, 0x23, 0x00, 0x00};
+                                                0x48, 0x89, 0x87, 0xe0, 0x23, 0x00, 0x00,
+                                                0x48, 0x8b, 0x83, 0xe8, 0x23, 0x00, 0x00,
+                                                0x48, 0x89, 0x87, 0xe8, 0x23, 0x00, 0x00};
 constexpr std::uint8_t kRetainCloudMaterialBytes[]{0x48, 0x8b, 0x95, 0xb0, 0x24, 0x00, 0x00, 0x48,
                                                   0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b, 0xce, 0xe8,
-                                                  0x34, 0x13, 0x1c, 0x00};
+                                                  0x34, 0x13, 0x1c, 0x00,
+                                                  0x48, 0x8b, 0x95, 0xb8, 0x24, 0x00, 0x00, 0x48,
+                                                  0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b, 0xce, 0xe8,
+                                                  0x20, 0x13, 0x1c, 0x00};
 constexpr std::uint8_t kCopyViewShadowGroupBytes[]{0x8b, 0x83, 0xcc, 0x0d, 0x00, 0x00,
                                                   0x89, 0x86, 0xcc, 0x0d, 0x00, 0x00};
 constexpr std::uint8_t kWorldDrawShadowProfileBytes[]{
@@ -268,11 +274,14 @@ void PrepareRightSkyResources(std::byte* camera, const std::byte* leftView) noex
                     "Katana supplied the primary camera's atmosphere source to the native right view.");
     SupplySkySource(camera, leftView, kSkyMaterialSource, Stage::SkyMaterialSource,
                     "Katana supplied the authored sky material source for the native right-view clone.");
-    auto* cloud = camera + kCloudMaterial;
-    if (!Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(cloud))) {
-        // Validate the same authored material item consumed by 0x1F2FF00.
-        // The cloud renderer builds its writable state and surfaces separately.
-        const auto wrapper = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(leftView) + kCloudMaterial);
+    // Both authored material items have the same native handle layout.
+    // The second may be absent in the scene; native cloud state stays per-eye.
+    for (const auto offset : {kCloudMaterial, kCloudDetailMaterial}) {
+        auto* cloud = camera + offset;
+        if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(cloud))) {
+            continue;
+        }
+        const auto wrapper = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(leftView) + offset);
         const auto instance = wrapper ? Read<std::uintptr_t>(wrapper + 0x20) : 0;
         const auto item = instance ? Read<std::uintptr_t>(instance + 8) : 0;
         const auto payload = item && (Read<std::uint32_t>(item + 4) & 0x3f) == 0x14
@@ -280,7 +289,7 @@ void PrepareRightSkyResources(std::byte* camera, const std::byte* leftView) noex
         if (payload && Read<std::uintptr_t>(payload)) {
             std::memcpy(cloud, &wrapper, sizeof(wrapper));
             if (FirstReport(Stage::CloudMaterialSource)) {
-                Log("Katana supplied the native right eye with the authored cloud material.");
+                Log("Katana supplied authored cloud material inputs to the native right eye.");
             }
         }
     }
@@ -312,11 +321,12 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
-    auto* camera = Read<std::byte*>(ctx.rsp + 0x28);
-    if ((slot != 0 && (slot != kKatanaStereoRightSlot || !job.captureRequested)) ||
-        camera != reinterpret_cast<std::byte*>(ctx.rbp + 0xd0)) {
+    if (slot != 0 && (slot != kKatanaStereoRightSlot || !job.captureRequested)) {
         return;
     }
+    auto* camera = reinterpret_cast<std::byte*>(ctx.rbp + 0xd0);
+    // Katana extracts the frustum planes from this camera immediately after
+    // this site, then passes the same camera to its frame view constructor.
     const std::span storage{camera, KatanaCameraBasis{}.size()};
     if (slot == 0 && !job.cameras) {
         if (Read<float>(reinterpret_cast<std::uintptr_t>(camera) + 0x144) != 250000.0f) {
@@ -330,8 +340,8 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
-            // The original job has already removed the current view bit.
-            // Its remaining loop reads this local after constructing slot 0.
+            // The original job removes the current view bit next, then its
+            // remaining loop reads this local after constructing slot 0.
             // The scene registration and configured task masks stay intact.
             if (job.captureRequested) {
                 constexpr std::size_t remainingViewMaskOffset = 0x74;
@@ -578,7 +588,7 @@ struct Site {
 constexpr std::array kSites{
     Site{0x1ad8530, kBeginBytes, &BeginJob},
     Site{0x1cfdda7, kCameraHdriBytes, &PrepareCameraHdri},
-    Site{0x1cfff06, kCameraBytes, &PrepareView},
+    Site{0x1cffd77, kCameraBytes, &PrepareView},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},

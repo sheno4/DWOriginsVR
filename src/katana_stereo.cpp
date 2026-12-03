@@ -246,6 +246,28 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
     return true;
 }
 
+bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept {
+    if (camera.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    const float shift = fields.eye.y - originalEyeHeight;
+    fields.at.y += shift;
+    const auto undoWorldShift = XMMatrixTranslation(0.0f, -shift, 0.0f);
+    const auto view = undoWorldShift * XMLoadFloat4x4(&fields.view);
+    XMStoreFloat4x4(&fields.baseView, undoWorldShift * XMLoadFloat4x4(&fields.baseView));
+    XMStoreFloat4x4(&fields.view, view);
+    XMStoreFloat4x4(&fields.viewProjection, view * XMLoadFloat4x4(&fields.projection));
+    if (!IsFinite(fields.at) || !IsFinite(fields.baseView) ||
+        !IsFinite(fields.view) || !IsFinite(fields.viewProjection)) {
+        return false;
+    }
+    std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
+    return true;
+}
+
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,
