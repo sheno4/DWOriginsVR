@@ -4,6 +4,7 @@ The external reader is a separate analysis dependency; no archive is modified.
 """
 
 import argparse
+from collections import defaultdict
 import hashlib
 import importlib.util
 import json
@@ -67,12 +68,33 @@ def definitions(data, wanted):
     return found
 
 
+def archive_for(entry, package_dir, additional_archives):
+    candidates = [package_dir / entry["pack"], *additional_archives.get(entry["pack"], ())]
+    for archive in candidates:
+        if not archive.is_file():
+            continue
+        with archive.open("rb") as stream:
+            stream.seek(entry["offset"])
+            raw = stream.read(HEADER.size)
+        if len(raw) != HEADER.size:
+            continue
+        header = HEADER.unpack(raw)
+        if (header[0] == b"IDRK0000" and header[1] == entry["stored_size"]
+                and header[3] == entry["raw_size"] and header[5] == entry["asset_id"]
+                and header[6] == OBJECT_DB_TYPE):
+            return archive, None
+    reason = "archive header disagrees with index" if any(p.is_file() for p in candidates) else "archive absent"
+    return None, reason
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--packages", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--object", action="append", required=True, type=lambda v: int(v, 16))
     parser.add_argument("--index", action="append", choices=("system", "root"))
+    parser.add_argument("--archive-dir", action="append", default=[], type=Path,
+                        help="additional installed FData directory, repeatable")
     parser.add_argument("--reader", type=Path,
                         default=REPO / "build/third-party/yumia_fdata_tools-9d8dc1f/yumia_mod_lib.py")
     args = parser.parse_args()
@@ -82,35 +104,43 @@ def main():
     spec = importlib.util.spec_from_file_location("pinned_fdata_reader", args.reader)
     reader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reader)
+    packages = args.packages.resolve()
+    additional_archives = defaultdict(list)
+    for directory in dict.fromkeys(path.resolve() for path in args.archive_dir):
+        if not directory.is_dir():
+            parser.error(f"archive directory does not exist: {directory}")
+        for archive in sorted(directory.glob("*.fdata")):
+            additional_archives[archive.name.lower()].append(archive)
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"requested": [f"0x{i:08x}" for i in sorted(wanted)], "examined": 0,
               "reader_sha256": hashlib.sha256(args.reader.read_bytes()).hexdigest(),
               "matches": [], "skipped": [], "indices": args.index or ["system"]}
     for name in report["indices"]:
-        for entry in index_entries(args.packages, name):
+        for entry in index_entries(packages, name):
             if "skip" in entry:
                 report["skipped"].append(entry)
                 continue
-            archive = args.packages / entry["pack"]
-            if not archive.is_file():
-                report["skipped"].append({**entry, "skip": "archive absent"})
+            archive, reason = archive_for(entry, packages, additional_archives)
+            if not archive:
+                if reason != "archive absent":
+                    raise ValueError(f"{reason}: {entry}")
+                report["skipped"].append({**entry, "skip": reason})
                 continue
-            with archive.open("rb") as stream:
-                stream.seek(entry["offset"])
-                h = HEADER.unpack(stream.read(HEADER.size))
-            if (h[0] != b"IDRK0000" or h[1] != entry["stored_size"] or h[5] != entry["asset_id"]
-                    or h[6] != OBJECT_DB_TYPE or h[3] != entry["raw_size"]):
-                raise ValueError(f"archive header disagrees with index: {entry}")
             data, _, filename = reader.read_fdata_file(str(archive), entry["offset"])
             if len(data) != entry["raw_size"]:
                 raise ValueError(f"decoded size differs: {entry}")
+            if data[:8] != b"_DOK0000" and archive.parent != packages:
+                report["skipped"].append({**entry, "archive_dir": str(archive.parent),
+                                          "skip": "unsupported object archive payload", "magic_hex": data[:8].hex()})
+                continue
             found = definitions(data, wanted)
             report["examined"] += 1
             if found:
                 target = args.output / name / filename
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-                report["matches"].append({**entry, "file": target.relative_to(args.output).as_posix(),
+                report["matches"].append({**entry, "archive_dir": str(archive.parent),
+                                          "file": target.relative_to(args.output).as_posix(),
                                           "sha256": hashlib.sha256(data).hexdigest(), "definitions": found})
     resolved = {int(item["object_id"], 16) for match in report["matches"] for item in match["definitions"]}
     report["unresolved"] = [f"0x{i:08x}" for i in sorted(wanted - resolved)]

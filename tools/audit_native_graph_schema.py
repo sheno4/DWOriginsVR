@@ -35,9 +35,13 @@ SCHEMA_COMPOUND = 0xD72D4D3E
 BASE_VTABLE = 0x3500D28
 EXECUTE_SLOT = 8
 REGISTRATION_TAIL = re.compile(
-    rb"\x4c\x8d\x05(.{4})\xba(.{4})\x48\x8b\xcb\x48\x83\xc4\x20\x5b\xe9(.{4})", re.S
+    rb"\x4c\x8d\x05(.{4})\xba(.{4})\x48\x8b\xcb"
+    rb"(?:\x48\x8b\x5c\x24.)?\x48\x83\xc4[\x20\x40][\x5b\x5f]\xe9(.{4})", re.S
 )
-STATIC_POINTER_STORE = re.compile(rb"\x48\x8d\x05(.{4})\x48\x89\x05(.{4})", re.S)
+# The initializer can set another static field or zero EDX before storing RAX.
+STATIC_POINTER_STORE = re.compile(
+    rb"\x48\x8d\x05(.{4})(?:\x48\xc7\x05.{8}|\x33\xd2)?\x48\x89\x05(.{4})", re.S
+)
 PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 GRAPH_HEADER = struct.Struct("<8s6I")
 NODE_HEADER = struct.Struct("<8s6I")
@@ -90,8 +94,9 @@ def registration_index(image, class_ids):
         for init in STATIC_POINTER_STORE.finditer(rva_bytes(image, start, end - start)):
             load = start + init.start()
             source = load + 7 + struct.unpack("<i", init[1])[0]
-            destination = load + 14 + struct.unpack("<i", init[2])[0]
-            writes[destination].append((source, load + 7))
+            store_end = start + init.end()
+            destination = store_end + struct.unpack("<i", init[2])[0]
+            writes[destination].append((source, store_end - 7))
         if len(writes[storage]) != 1 or len(writes[storage + 0x10]) != 1:
             continue
         descriptor, descriptor_store = writes[storage][0]
@@ -313,7 +318,7 @@ def unpack_graph(data, asset, widths):
 def reference_kind(name):
     if name.startswith("RenderGraphFile") and name.endswith("ResourceHash"):
         return "render_graph"
-    if name.endswith(("ObjectNameHash", "ObjectHash")):
+    if name.endswith(("ObjectNameHash", "ObjectNameHashArray", "ObjectHeaderNameHash", "ObjectHash")):
         return "object"
     if name.endswith("ResourceHash"):
         return "other_resource"
@@ -333,6 +338,11 @@ def annotate_graph(graph, schemas, graph_manifest, object_lookup):
         for field in node["fields"]:
             key = field["property_id"], field["type"], field["count"]
             name = properties.get(key)
+            # An argument array's schema count is zero. Its factory matches
+            # the ID and type (e.g. 0x82B8CF–0x82B8E5), then reads the count
+            # from the serialized property. Fixed-size properties stay exact.
+            if name is None and field["count"] > 0:
+                name = properties.get((*key[:2], 0))
             if name is None:
                 unknown[(node["class_id"], *key)] += 1
                 continue
@@ -444,7 +454,7 @@ def audit(args):
         "analysis_versions": {"capstone": capstone.__version__, "unicorn": unicorn.__version__},
         "evidence_scope": {
             "edges": "Serialized successor indices, with target zero marked as terminal.",
-            "properties": "Names require an exact property ID, element type and count from the class schema.",
+            "properties": "Names require matching class, property ID, element type and count. Native variable-count schemas use zero for the declared count.",
             "references": "Reference fields are assigned by native schema name. Database matches are candidates for engine lookup.",
             "runtime": "Factory vptr assignments and corresponding virtual slots are static evidence.",
         },
