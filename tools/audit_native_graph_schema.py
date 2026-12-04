@@ -34,6 +34,8 @@ TYPE_WIDTHS = 0x35005B0
 SCHEMA_COMPOUND = 0xD72D4D3E
 BASE_VTABLE = 0x3500D28
 EXECUTE_SLOT = 8
+RENDER_PROVIDER_SKIP_BEGIN = 0x33D62E0
+RENDER_PROVIDER_SKIP_END = 0x33D63B4
 REGISTRATION_TAIL = re.compile(
     rb"\x4c\x8d\x05(.{4})\xba(.{4})\x48\x8b\xcb"
     rb"(?:\x48\x8b\x5c\x24.)?\x48\x83\xc4[\x20\x40][\x5b\x5f]\xe9(.{4})", re.S
@@ -325,14 +327,18 @@ def reference_kind(name):
     return None
 
 
-def annotate_graph(graph, schemas, graph_manifest, object_lookup):
+def annotate_graph(graph, schemas, graph_manifest, object_lookup, provider_skip_ids):
     unknown = Counter()
     resources = defaultdict(list)
     known_count = 0
+    filtered_count = 0
     for node in graph["nodes"]:
         schema = schemas.get(node["class_id"], {})
         if schema.get("binding"):
             node["class_name"] = schema["binding"]["class_name"]
+        if node["record_id"] in provider_skip_ids:
+            node["skipped_by_render_provider"] = True
+            filtered_count += 1
         properties = {(p["property_id"], p["type"], p["count"]): p["name"]
                       for p in schema.get("properties", [])}
         for field in node["fields"]:
@@ -372,6 +378,7 @@ def annotate_graph(graph, schemas, graph_manifest, object_lookup):
     graph["references"] = references
     graph["counts"] = {
         "nodes": len(graph["nodes"]), "links": len(graph["edges"]),
+        "nodes_skipped_by_render_provider": filtered_count,
         "edges": sum(edge["to_node_index"] is not None for edge in graph["edges"]),
         "properties": known_count + unknown.total(), "named_properties": known_count,
         "unresolved_property_occurrences": unknown.total(),
@@ -408,6 +415,14 @@ def audit(args):
             manifest.update(read_manifest(args.input_dir, task))
 
     widths = [image.read(image.offset(TYPE_WIDTHS + slot * 8), "Q") for slot in range(15)]
+    # The RenderGraph provider compares raw record IDs at 0x918A30 before
+    # instantiating a node. The task graph uses a different provider.
+    provider_skip_ids = {
+        hex_id(record_id)
+        for record_id, in struct.iter_unpack(
+            "<I", rva_bytes(image, RENDER_PROVIDER_SKIP_BEGIN,
+                            RENDER_PROVIDER_SKIP_END - RENDER_PROVIDER_SKIP_BEGIN))
+    }
     graphs = {}
     for graph_id in sorted(set(args.graph or manifest)):
         entry = manifest[graph_id]
@@ -447,7 +462,14 @@ def audit(args):
 
     unknown = Counter()
     for graph in graphs.values():
-        unknown.update(annotate_graph(graph, schemas, manifest, objects))
+        skip_ids = provider_skip_ids if Path(graph["asset"]).suffix == ".kidsrender" else set()
+        unknown.update(annotate_graph(graph, schemas, manifest, objects, skip_ids))
+    matched_skip_ids = {
+        node["record_id"]
+        for graph in graphs.values()
+        for node in graph["nodes"]
+        if node.get("skipped_by_render_provider")
+    }
     return {
         "build": 21711288, "image_sha256": digest, "image_base": image.base,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
@@ -457,10 +479,19 @@ def audit(args):
             "properties": "Names require matching class, property ID, element type and count. Native variable-count schemas use zero for the declared count.",
             "references": "Reference fields are assigned by native schema name. Database matches are candidates for engine lookup.",
             "runtime": "Factory vptr assignments and corresponding virtual slots are static evidence.",
+            "render_provider": "A filtered record is skipped before instantiation. Remaining records may still be skipped during traversal.",
         },
         "type_widths": widths, "type_width_table_rva": TYPE_WIDTHS,
         "registrar_rva": REGISTRAR, "descriptor_slots": DESCRIPTOR_SLOTS,
         "runtime_execute_slot": EXECUTE_SLOT,
+        "render_provider_filter": {
+            "compare_rva": 0x918A30,
+            "skip_rva": 0x918AA5,
+            "table_start_rva": RENDER_PROVIDER_SKIP_BEGIN,
+            "table_end_rva_exclusive": RENDER_PROVIDER_SKIP_END,
+            "record_ids": sorted(provider_skip_ids),
+            "unmatched_in_selected_graphs": sorted(provider_skip_ids - matched_skip_ids),
+        },
         "coverage": {
             "graphs": len(graphs), "observed_classes_including_entry": len(counts),
             "observed_classes_with_binding": sum(bool(row.get("binding")) for row in schemas.values()
