@@ -31,6 +31,7 @@ constexpr std::size_t kViewSlots = 0x158;
 constexpr std::size_t kStackCameraSize = 0x3980;
 constexpr std::size_t kStackCameraCtorRva = 0x9d78c0;
 constexpr std::size_t kStackCameraCopyRva = 0x9d05a0;
+constexpr std::size_t kStackCameraCopyBodyOffset = 0x0a;
 constexpr std::size_t kStackCameraDtorRva = 0x9d7640;
 constexpr std::size_t kGlobalSceneUpdateRva = 0x1cff699;
 constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
@@ -120,8 +121,10 @@ constexpr std::uint8_t kCopyShadowmapTypeBytes[]{
 constexpr std::uint8_t kStackCameraCtorBytes[]{
     0x48, 0x89, 0x4c, 0x24, 0x08, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x48, 0xc7, 0x44, 0x24,
 };
-constexpr std::uint8_t kStackCameraCopyBytes[]{
-    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9,
+// Verify the body past +0x0a because camera_probe.cpp installs a MinHook
+// entry detour at 0x9d05a0 before InstallKatanaNativeViewProducer runs.
+constexpr std::uint8_t kStackCameraCopyBodyBytes[]{
+    0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9, 0xe8, 0xeb, 0x07, 0x99, 0xff, 0x8b, 0x83, 0x70, 0x01, 0x00,
 };
 constexpr std::uint8_t kStackCameraDtorBytes[]{
     0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe, 0xff, 0xff, 0xff, 0x48,
@@ -849,7 +852,8 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
         std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0 ||
         std::memcmp(image + kStackCameraCtorRva, kStackCameraCtorBytes, sizeof(kStackCameraCtorBytes)) != 0 ||
-        std::memcmp(image + kStackCameraCopyRva, kStackCameraCopyBytes, sizeof(kStackCameraCopyBytes)) != 0 ||
+        std::memcmp(image + kStackCameraCopyRva + kStackCameraCopyBodyOffset, kStackCameraCopyBodyBytes,
+                    sizeof(kStackCameraCopyBodyBytes)) != 0 ||
         std::memcmp(image + kStackCameraDtorRva, kStackCameraDtorBytes, sizeof(kStackCameraDtorBytes)) != 0 ||
         std::memcmp(image + kGlobalSceneSkipTargetRva, kGlobalSceneSkipTargetBytes,
                     sizeof(kGlobalSceneSkipTargetBytes)) != 0 ||
