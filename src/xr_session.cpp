@@ -178,6 +178,7 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* texture, D3D12_RESOURCE_STATES
 
 struct XrSession::Impl {
     enum class Mode { None, Alternating, SameFrame };
+    enum class CopySourceLifetime { Retained, Borrowed };
 
     struct Swapchain {
         XrSwapchain handle{XR_NULL_HANDLE};
@@ -293,10 +294,10 @@ struct XrSession::Impl {
     bool CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
                  D3D12_RESOURCE_STATES sourceState);
     bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                            D3D12_RESOURCE_STATES sourceState);
+                            D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime);
     std::array<CopyCommands*, 2> GetReadyCopies();
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
-                   D3D12_RESOURCE_STATES sourceState);
+                   D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime);
     void ClearHistory();
     const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };
@@ -861,7 +862,7 @@ void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
 }
 
 bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
-                               D3D12_RESOURCE_STATES sourceState) {
+                               D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime) {
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
@@ -893,6 +894,16 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
     commands.fenceValue = value;
     lastFence = value;
+    if (lifetime == CopySourceLifetime::Borrowed) {
+        // Katana can replace its flip-model swapchain after Present. Finish
+        // all GPU access to its borrowed backbuffer while the caller owns it.
+        if (!CheckD3D(fence->SetEventOnCompletion(value, nullptr), "Wait for borrowed game backbuffer copy") ||
+            !CheckD3D(device->GetDeviceRemovedReason(), "Complete borrowed game backbuffer copy")) {
+            reopen = true;
+            return false;
+        }
+        commands.source.Reset();
+    }
     return true;
 }
 
@@ -907,11 +918,11 @@ bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Reso
         }
         return false;
     }
-    return CopySwapchainImage(commands, eye, source, sourceState);
+    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained);
 }
 
 bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                                        D3D12_RESOURCE_STATES sourceState) {
+                                        D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime) {
     if (!swapchain.acquired) {
         XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         std::uint32_t index{};
@@ -937,7 +948,8 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
         Log("The OpenXR runtime acquired an unknown swapchain image index.");
         reopen = true;
     }
-    const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, source, sourceState);
+    const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, source, sourceState,
+                                                lifetime);
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (!CheckSession(xrReleaseSwapchainImage(swapchain.handle, &release), "xrReleaseSwapchainImage")) {
         reopen = true;
@@ -1191,7 +1203,7 @@ bool XrSession::Impl::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* pre
                 boundDevice && ComIdentity(resourceDevice.Get()).Get() == boundDevice.Get() && PrepareMenuSubmission()) {
                 auto* commands = GetReadyCopies()[0];
                 copied = commands && CopySwapchainImage(*commands, menuSwapchain, presentedMenu,
-                                                         D3D12_RESOURCE_STATE_PRESENT);
+                                                         D3D12_RESOURCE_STATE_PRESENT, CopySourceLifetime::Borrowed);
             }
         }
     } catch (...) {

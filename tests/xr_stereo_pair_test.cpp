@@ -812,7 +812,11 @@ void TestMenuSubmission(const Gpu& gpu) {
     const auto menuEnds = runtime.submissions.size();
     const auto acquisitions = runtime.acquisitions;
     const auto releases = runtime.releases;
+    menuTexture->AddRef();
+    const auto menuReferences = menuTexture->Release();
     Require(session.EndMenuFrame(frame, menuTexture.Get()), "the desktop-size texture did not submit the menu");
+    menuTexture->AddRef();
+    Require(menuTexture->Release() == menuReferences, "menu submission retained the game back buffer");
     Require(runtime.submissions.size() == menuEnds + 1 && runtime.acquisitions == acquisitions + 1 &&
             runtime.releases == releases + 1, "the menu did not acquire and release exactly one swapchain image");
     const auto& submitted = runtime.submissions.back();

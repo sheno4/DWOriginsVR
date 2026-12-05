@@ -79,8 +79,10 @@ public:
                         bool repeatOnMissing = false);
 
     // End the tracked frame with a head-locked menu using the final game
-    // back buffer in PRESENT state on the bound queue. A null source ends
-    // the frame without submitting a layer. True means OpenXR accepted it.
+    // back buffer in PRESENT state on the bound queue. A successful copy
+    // releases the buffer before returning so DXGI can replace the chain.
+    // A null source ends the frame without submitting a layer.
+    // True means OpenXR accepted the menu layer.
     bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu);
 
     void DiscardStereoHistory();
