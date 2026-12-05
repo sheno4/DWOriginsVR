@@ -45,6 +45,9 @@ constexpr std::size_t kWriter = 0x20;
 constexpr std::size_t kWriterTargets = 0x2990;
 constexpr std::size_t kWriterTargetCount = 0x2998;
 constexpr std::size_t kWriterTargetIndex = 0x299c;
+constexpr std::size_t kSkyCameraPayloadOffset = 0x10;
+constexpr std::size_t kSkyDrawReturnOffset = 0x9238;
+constexpr std::size_t kSkyDrawResultRva = 0x1fc95ba;
 constexpr std::size_t kChildStack = 0xd0;
 constexpr std::size_t kFileNodeEntrySize = 0x10;
 constexpr std::uint64_t kFileNodeMagic = 0x303030304b474e49;
@@ -87,7 +90,10 @@ struct Recording {
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
     std::uint32_t colorEyes{};
+    const std::byte* skyCameraPayload{};
+    std::uintptr_t skyDrawCallerStack{};
     std::uint32_t skyProjectionEyes{};
+    std::uint32_t skyRayOpticsEyes{};
     std::uint32_t skyCallEyes{};
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
@@ -479,7 +485,7 @@ void ResolveRightSkyAmbient(SafetyHookContext& ctx) noexcept {
 }
 
 void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
-    const auto& work = recording;
+    auto& work = recording;
     const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x7c);
     if (!work.scene.package || slot != work.slot ||
         reinterpret_cast<const void*>(ctx.r12) != work.context ||
@@ -509,10 +515,39 @@ void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
     localCamera[0x161] = std::byte{0};
     ctx.rdx &= ~std::uintptr_t{0xff};
     ctx.r8 &= ~std::uintptr_t{0xff};
-    recording.skyProjectionEyes |= slot == 0 ? 1u : 2u;
+    const auto returnSlot = ctx.rbp + kSkyDrawReturnOffset;
+    if (!work.skyCameraPayload && ReadAt<const void*>(returnSlot) == gameImage + kSkyDrawResultRva) {
+        work.skyCameraPayload = localCamera + kSkyCameraPayloadOffset;
+        work.skyDrawCallerStack = returnSlot + sizeof(std::uintptr_t);
+    }
+    work.skyProjectionEyes |= slot == 0 ? 1u : 2u;
+}
+
+void PreserveSkyRayOptics(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.skyCameraPayload || ctx.rsp >= work.skyDrawCallerStack ||
+        reinterpret_cast<const std::byte*>(ctx.r14) != work.skyCameraPayload ||
+        !IsStereoPass(reinterpret_cast<std::uintptr_t>(work.context),
+                      reinterpret_cast<std::uintptr_t>(work.scene.package), work.slot)) {
+        return;
+    }
+    // The sky material holds the first camera's payload. The native cloud
+    // branch has just built a second camera with a zero origin and its own
+    // depth range. Restore this eye's orientation and lens before it unprojects
+    // the four cloud rays from that second camera.
+    constexpr auto cameraSize = KatanaCameraBasis{}.size();
+    auto* rayCamera = reinterpret_cast<std::byte*>(ctx.rbp + 0x1b0);
+    const auto* skyCamera = work.skyCameraPayload - kSkyCameraPayloadOffset;
+    if (PreserveKatanaSkyRayOptics({rayCamera, cameraSize}, {skyCamera, cameraSize})) {
+        work.skyRayOpticsEyes |= work.slot == 0 ? 1u : 2u;
+    }
 }
 
 void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
+    if (recording.skyDrawCallerStack == ctx.rsp) {
+        recording.skyCameraPayload = nullptr;
+        recording.skyDrawCallerStack = 0;
+    }
     if (!recording.pair || reinterpret_cast<const void*>(ctx.rsi) != recording.scene.package) {
         return;
     }
@@ -745,9 +780,9 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
                 Read<const void*>(leftEnvironment, 0x1b28) == Read<const void*>(rightEnvironment, 0x1b28);
             char message[224]{};
             std::snprintf(message, sizeof(message),
-                          "Katana NatureSky scene=%u inputs=%#x/%#x called=%#x eyeOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
+                          "Katana NatureSky scene=%u inputs=%#x/%#x called=%#x eyeOptics=%#x rayOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
                           ++sceneRevision, skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
-                          work.skyResults[0], work.skyResults[1], work.skyCompositeEyes,
+                          work.skyRayOpticsEyes, work.skyResults[0], work.skyResults[1], work.skyCompositeEyes,
                           static_cast<unsigned>(sharedHistory));
             Log(message);
         }
@@ -840,6 +875,8 @@ constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x
 constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
 constexpr std::uint8_t kSkyProjection[]{0xe8, 0x77, 0xd0, 0x4d, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00};
+constexpr std::uint8_t kSkyRayOptics[]{0x0f, 0x28, 0x85, 0x30, 0x02, 0x00, 0x00,
+                                     0x48, 0x8d, 0x95, 0x70, 0x02, 0x00, 0x00};
 constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c, 0x8b, 0x7d, 0xb0};
 constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
@@ -864,7 +901,8 @@ constexpr std::array kSites{
     Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
     Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
-    Site{0x1fc95ba, kSkyDrawResult, &ObserveSkyDrawResult},
+    Site{0x2616bbc, kSkyRayOptics, &PreserveSkyRayOptics},
+    Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
     Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
     Site{0x1ca06c5, kSceneClearSkip, &ClearReusedSceneColor},

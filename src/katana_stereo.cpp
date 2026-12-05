@@ -268,6 +268,34 @@ bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight)
     return true;
 }
 
+bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
+                                std::span<const std::byte> renderedCamera) noexcept {
+    if (rayCamera.size() < KatanaCameraBasis{}.size() || renderedCamera.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    auto* bytes = rayCamera.data() + cameraFieldsOffset;
+    CameraFields rays{};
+    CameraFields rendered{};
+    std::memcpy(&rays, bytes, sizeof(rays));
+    std::memcpy(&rendered, renderedCamera.data() + cameraFieldsOffset, sizeof(rendered));
+    if (!IsFinite(rays.view) || !IsFinite(rays.projection) || !IsFinite(rendered.projection) ||
+        !IsRigid(rendered.view, XMLoadFloat4x4(&rendered.view)) ||
+        rendered.projection._11 <= 0.0f || rendered.projection._22 <= 0.0f ||
+        rays.projection._34 != -1.0f || rendered.projection._34 != -1.0f) {
+        return false;
+    }
+    constexpr auto rotationBytes = 3 * sizeof(XMFLOAT4);
+    std::memcpy(rays.view.m, rendered.view.m, rotationBytes);
+    rays.projection._11 = rendered.projection._11;
+    rays.projection._22 = rendered.projection._22;
+    rays.projection._31 = rendered.projection._31;
+    rays.projection._32 = rendered.projection._32;
+    constexpr auto matrices = offsetof(CameraFields, view);
+    constexpr auto end = offsetof(CameraFields, viewProjection);
+    std::memcpy(bytes + matrices, reinterpret_cast<const std::byte*>(&rays) + matrices, end - matrices);
+    return true;
+}
+
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,

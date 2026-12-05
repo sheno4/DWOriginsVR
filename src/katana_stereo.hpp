@@ -40,4 +40,9 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
 // the same amount, preserving the existing stereo orientation and projection.
 bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept;
 
+// Keep the native sky-ray camera's origin and depth range. Its corner rays
+// must use the same rotation and off-center lens as the view being rendered.
+bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
+                                std::span<const std::byte> renderedCamera) noexcept;
+
 }  // namespace dwvr
