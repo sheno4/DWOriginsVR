@@ -52,9 +52,17 @@ constexpr std::size_t kWriterTargetIndex = 0x299c;
 constexpr std::size_t kSkyCameraPayloadOffset = 0x10;
 constexpr std::size_t kSkyDrawReturnOffset = 0x9238;
 constexpr std::size_t kSkyDrawResultRva = 0x1fc95ba;
+constexpr std::size_t kExposurePublishRva = 0x1ca3728;
+constexpr std::size_t kExposureTextureVtable = 0x35629d8;
+constexpr std::size_t kExposureTextureSurface = 0x68;
+constexpr std::size_t kViewSettingEyeTextures = 0x468;
+constexpr std::size_t kPublishedExposureTexture = 0x50;
 constexpr std::size_t kSurfaceVtable = 0x355eb78;
 constexpr std::size_t kClearColorValue = 0x1fd80e0;
 constexpr std::size_t kClearBindings = 0x1c7d790;
+constexpr std::size_t kPushColorBinding = 0x9d8b90;
+constexpr std::size_t kCopyColorBinding = 0x220c040;
+constexpr std::size_t kPopColorBinding = 0x9d8060;
 constexpr std::size_t kChildStack = 0xd0;
 constexpr std::size_t kFileNodeEntrySize = 0x10;
 constexpr std::uint64_t kFileNodeMagic = 0x303030304b474e49;
@@ -90,9 +98,11 @@ struct Recording {
     void* writer{};
     ColorBinding base;
     const void* primarySceneColor{};
+    const void* primaryExposureTexture{};
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
     std::optional<float> primaryApplyExposure;
+    std::optional<float> primaryToneMapScale;
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
@@ -144,6 +154,11 @@ enum class Stage : std::uint32_t {
     RightSceneClear = 1u << 17,
     DlssViewports = 1u << 18,
     RightNativeSceneClear = 1u << 19,
+    EyeExposureCopied = 1u << 20,
+    EyeExposureUnavailable = 1u << 21,
+    StereoToneMap = 1u << 22,
+    WorldExposureCopied = 1u << 23,
+    WorldExposureUnavailable = 1u << 24,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -605,6 +620,85 @@ void MatchExposureScale(SafetyHookContext& ctx) noexcept {
     }
 }
 
+const void* GetExposureSurface(const void* texture) noexcept {
+    constexpr auto floatFormat = 4u;  // Katana R32G32B32A32_FLOAT view.
+    if (!texture || Read<const void*>(texture) != gameImage + kExposureTextureVtable ||
+        Read<std::uint16_t>(texture, 0x48) != 2 || Read<std::uint16_t>(texture, 0x4a) != 1 ||
+        (Read<std::uint16_t>(texture, 0x4e) & 0x7f) != floatFormat) {
+        return nullptr;
+    }
+    // The native texture's +0x68 is the first surface, as in ViewSetting's
+    // exposure draw and the original surface accessor at 0x9D8C30.
+    const auto* surface = Read<const void*>(texture, kExposureTextureSurface);
+    return surface && Read<const void*>(surface) == gameImage + kSurfaceVtable &&
+           Read<std::uint32_t>(surface, 0x48) == 2 && Read<std::uint32_t>(surface, 0x4c) == 1 &&
+           Read<const void*>(surface, 0x10) && Read<const void*>(surface, 0x18) ? surface : nullptr;
+}
+
+bool CopyExposureSurface(void* writer, const void* source, const void* destination) noexcept {
+    if (!source || !destination ||
+        Read<std::uint32_t>(source, 0x40) != Read<std::uint32_t>(destination, 0x40) ||
+        Read<std::uint32_t>(source, 0x44) != Read<std::uint32_t>(destination, 0x44) ||
+        Read<std::uint32_t>(source, 0x5c) != Read<std::uint32_t>(destination, 0x5c) ||
+        Read<const void*>(source, 0x10) == Read<const void*>(destination, 0x10) || !GetColorBinding(writer)) {
+        return false;
+    }
+
+    // One color attachment with viewport and scissor, a full copy, and a pop.
+    constexpr std::uintptr_t commandBytes = 64 + 44 + 8;
+    const auto begin = Read<std::uintptr_t>(writer, 0x4070);
+    const auto cursor = Read<std::uintptr_t>(writer, 0x4080);
+    const auto end = Read<std::uintptr_t>(writer, 0x4078);
+    if (!begin || cursor < begin || cursor > end || end - cursor < commandBytes) {
+        return false;
+    }
+
+    using Push = bool (*)(void*, const void* const*, int, bool, std::uint32_t, std::uint32_t);
+    using Copy = void (*)(void*, int, const void*, const void*, const void*);
+    using Pop = void (*)(void*, int);
+    if (!reinterpret_cast<Push>(gameImage + kPushColorBinding)(writer, &source, 1, false, 0, 0)) {
+        return false;
+    }
+    // Null rectangles request a full copy with native resource tracking.
+    reinterpret_cast<Copy>(gameImage + kCopyColorBinding)(writer, 0, nullptr, destination, nullptr);
+    reinterpret_cast<Pop>(gameImage + kPopColorBinding)(writer, 1);
+    return true;
+}
+
+void MatchPublishedExposure(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rsp + 0x78);
+    if (!ctx.rsi || !IsStereoPass(ctx.r12, ctx.r13, slot) ||
+        ReadAt<const void*>(ctx.rbp - 0x80) != work.writer) {
+        return;
+    }
+    const auto* texture = reinterpret_cast<const void*>(ctx.rax);
+    if (slot == 0) {
+        work.primaryExposureTexture = GetExposureSurface(texture) ? texture : nullptr;
+        return;
+    }
+    // The singleton still retains the left texture until this native setter.
+    // Write the same two texels into the right node's own texture before it
+    // is published. Apply may later use that private texture as a draw target.
+    const auto published = ReadAt<const void*>(ctx.rsi + kPublishedExposureTexture);
+    const auto eyeTextureOffset = kViewSettingEyeTextures + (slot - 1) * sizeof(void*);
+    const bool rightOwnsTexture = texture && ctx.r14 &&
+        ReadAt<const void*>(ctx.r14 + eyeTextureOffset) == texture;
+    const auto* left = published && published == work.primaryExposureTexture ? GetExposureSurface(published) : nullptr;
+    const auto* right = rightOwnsTexture ? GetExposureSurface(texture) : nullptr;
+    const bool copied = CopyExposureSurface(work.writer, left, right);
+    const auto success = work.worldPackage ? Stage::WorldExposureCopied : Stage::EyeExposureCopied;
+    const auto unavailable = work.worldPackage ? Stage::WorldExposureUnavailable : Stage::EyeExposureUnavailable;
+    if (FirstReport(copied ? success : unavailable)) {
+        char message[192]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana %s 2x1 exposure copy into the right eye: recorded=%u leftSurface=%u rightSurface=%u.",
+                      work.worldPackage ? "world map" : "battle", static_cast<unsigned>(copied),
+                      static_cast<unsigned>(left != nullptr), static_cast<unsigned>(right != nullptr));
+        Log(message);
+    }
+}
+
 void ProtectPrimaryReflectionHistory(SafetyHookContext& ctx) noexcept {
     if (ctx.rbx == kKatanaStereoRightSlot && IsStereoPass(ctx.rdi, ctx.r15, kKatanaStereoRightSlot)) {
         recording.rightReflectionBindings = HasKatanaRightReflectionBindings(
@@ -643,6 +737,25 @@ void MatchApplyExposure(SafetyHookContext& ctx) noexcept {
         work.primaryApplyExposure = multiplier;
     } else if (slot == kKatanaStereoRightSlot && work.primaryApplyExposure) {
         multiplier = *work.primaryApplyExposure;
+    }
+}
+
+void MatchToneMapScale(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto renderContext = ReadAt<std::uintptr_t>(ctx.rsp + 0x50);
+    const auto eye = work.slot == 0 ? 0u : 1u;
+    if (!IsStereoPass(renderContext, reinterpret_cast<std::uintptr_t>(work.scene.package), work.slot) ||
+        reinterpret_cast<const void*>(ctx.rbx) != work.writer || (work.applyEyes & (1u << eye)) == 0) {
+        return;
+    }
+    auto& scale = ctx.xmm0.f32[0];
+    if (eye == 0 && std::isfinite(scale) && scale > 0.0f) {
+        work.primaryToneMapScale = scale;
+    } else if (eye == 1 && work.primaryToneMapScale) {
+        scale = *work.primaryToneMapScale;
+        if (FirstReport(Stage::StereoToneMap)) {
+            Log("Katana matched the right eye's native tone-map scale to the primary eye.");
+        }
     }
 }
 
@@ -924,6 +1037,12 @@ constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 
 constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kClearColorValueBytes[]{0x48, 0x85, 0xd2, 0x74, 0x3a, 0xf6, 0x41, 0x28, 0x02};
 constexpr std::uint8_t kClearBindingsBytes[]{0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x49, 0x20, 0x45, 0x8b, 0xd0};
+constexpr std::uint8_t kPushColorBindingBytes[]{0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30};
+constexpr std::uint8_t kCopyColorBindingBytes[]{0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x05, 0x0d, 0x1a, 0x96, 0x01};
+constexpr std::uint8_t kPopColorBindingBytes[]{0x4c, 0x63, 0x81, 0x9c, 0x29, 0x00, 0x00, 0x44, 0x8b, 0xca};
+constexpr std::uint8_t kPublishExposure[]{0x48, 0x85, 0xf6, 0x74, 0x0b, 0x48, 0x8b, 0xd0,
+                                         0x48, 0x8b, 0xce, 0xe8, 0xb8, 0x49, 0x01, 0x00};
+constexpr std::uint8_t kToneMapScale[]{0xf3, 0x0f, 0x10, 0x35, 0xd7, 0x3c, 0x5e, 0x01};
 constexpr std::uint8_t kDlssWithTags[]{0x48, 0x8b, 0x97, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kDlssEvaluation[]{0x48, 0x8b, 0x93, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
@@ -951,10 +1070,12 @@ constexpr std::array kSites{
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},
+    Site{kExposurePublishRva, kPublishExposure, &MatchPublishedExposure},
     Site{0x1fb7314, kTemporalReflection, &ProtectPrimaryReflectionHistory},
     Site{0x1fbbf3a, kTemporalReflectionMerge, &SkipRightTemporalReflectionMerge},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1fcf75f, kApplyExposure, &MatchApplyExposure},
+    Site{0x1fcdf29, kToneMapScale, &MatchToneMapScale},
     Site{0x1c54c07, kAfterApply, &AfterWorldNode},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x7add8c, kLoadChildren, &LoadBattleChildren},
@@ -1005,6 +1126,12 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     if (std::memcmp(image + kClearColorValue, kClearColorValueBytes, sizeof(kClearColorValueBytes)) != 0 ||
         std::memcmp(image + kClearBindings, kClearBindingsBytes, sizeof(kClearBindingsBytes)) != 0) {
         Log("Native dual-view graph capture skipped due to different native color clear layout.");
+        return false;
+    }
+    if (std::memcmp(image + kPushColorBinding, kPushColorBindingBytes, sizeof(kPushColorBindingBytes)) != 0 ||
+        std::memcmp(image + kCopyColorBinding, kCopyColorBindingBytes, sizeof(kCopyColorBindingBytes)) != 0 ||
+        std::memcmp(image + kPopColorBinding, kPopColorBindingBytes, sizeof(kPopColorBindingBytes)) != 0) {
+        Log("Native dual-view graph capture skipped due to a different exposure copy layout.");
         return false;
     }
     for (const auto group : siteGroups) {
