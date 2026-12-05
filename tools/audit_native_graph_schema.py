@@ -36,6 +36,8 @@ BASE_VTABLE = 0x3500D28
 EXECUTE_SLOT = 8
 RENDER_PROVIDER_SKIP_BEGIN = 0x33D62E0
 RENDER_PROVIDER_SKIP_END = 0x33D63B4
+CHECK_SKIP_JUMP_TABLE = 0x1CA0BB0
+CHECK_SKIP_TYPE_COUNT = 34
 REGISTRATION_TAIL = re.compile(
     rb"\x4c\x8d\x05(.{4})\xba(.{4})\x48\x8b\xcb"
     rb"(?:\x48\x8b\x5c\x24.)?\x48\x83\xc4[\x20\x40][\x5b\x5f]\xe9(.{4})", re.S
@@ -390,6 +392,77 @@ def annotate_graph(graph, schemas, graph_manifest, object_lookup, provider_skip_
     return unknown
 
 
+def annotate_render_scopes(graph, skip_targets):
+    """Recover the stock skip and attachment stacks in a render chain."""
+    chain = [edge["to_node_index"] for edge in graph["edges"]]
+    expected_chain = [*range(1, len(graph["nodes"])), None]
+    if chain != expected_chain:
+        raise ValueError(f"{graph['asset']} has a non-linear render chain")
+
+    skip_scopes = []
+    skip_stack = []
+    attachment_scopes = []
+    attachment_stack = []
+    for node in graph["nodes"]:
+        if node.get("skipped_by_render_provider"):
+            continue
+        index = node["index"]
+        class_name = node.get("class_name")
+        if class_name == "EndCheckSkip":
+            if not skip_stack:
+                raise ValueError(f"{graph['asset']} closes an absent skip scope at {index}")
+            skip_stack.pop()["end_node_index"] = index
+        if class_name == "EndScene":
+            if not attachment_stack:
+                raise ValueError(f"{graph['asset']} closes an absent attachment scope at {index}")
+            scope = attachment_stack.pop()
+            if scope["skip_scope_indices"] != [entry["begin_node_index"] for entry in skip_stack]:
+                raise ValueError(f"{graph['asset']} changes guards at attachment scope end {index}")
+            scope["end_node_index"] = index
+        if skip_stack:
+            node["enclosing_skip_scopes"] = [scope["begin_node_index"] for scope in skip_stack]
+        if attachment_stack:
+            node["enclosing_attachment_scopes"] = [scope["begin_node_index"] for scope in attachment_stack]
+        if class_name == "BeginCheckSkip":
+            field = next(field for field in node["fields"] if field.get("name") == "CheckSkipType")
+            check_type = int(field["raw_hex"], 16) & 0x7F
+            scope = {"begin_node_index": index, "check_type": check_type,
+                     "predicate_rva": skip_targets.get(check_type)}
+            skip_scopes.append(scope)
+            skip_stack.append(scope)
+        if class_name == "BeginScene":
+            scope = describe_attachment_scope(node)
+            attachment_scopes.append(scope)
+            attachment_stack.append(scope)
+    if skip_stack or attachment_stack:
+        raise ValueError(f"{graph['asset']} has unclosed render scopes")
+    graph["render_skip_scopes"] = skip_scopes
+    graph["render_attachment_scopes"] = attachment_scopes
+
+
+def describe_attachment_scope(node):
+    fields = {field["name"]: field for field in node["fields"]}
+    flag = int(fields["Flag"]["raw_hex"], 16)
+    color_count = int(fields["ColorRenderTargetNum"]["raw_hex"], 16)
+    color_keys = fields["ColorRenderTargetObjectNameHash"]["reference_values"]
+    color_surfaces = tuple(value for value, in struct.iter_unpack(
+        "<I", bytes.fromhex(fields["ColorRenderTargetSurfaceID"]["raw_hex"])))
+    depth_key, = fields["DepthRenderTargetObjectNameHash"]["reference_values"]
+    depth_surface, = struct.unpack("<I", bytes.fromhex(fields["DepthRenderTargetSurfaceID"]["raw_hex"]))
+    # The factory at 0x7D3973/0x7D3982 chooses the authored attachments.
+    active_color_count = color_count if flag & 0x0A else 0
+    if active_color_count > min(len(color_keys), len(color_surfaces)):
+        raise ValueError(f"too many color attachments at node {node['index']}")
+    return {
+        "begin_node_index": node["index"], "flag": flag,
+        "skip_scope_indices": node.get("enclosing_skip_scopes", []),
+        "authored_color_count": color_count,
+        "colors": [{"key": key, "surface_id": surface}
+                   for key, surface in zip(color_keys[:active_color_count], color_surfaces)],
+        "depth": {"key": depth_key, "surface_id": depth_surface} if flag & 0x14 else None,
+    }
+
+
 def object_index(roots):
     index = defaultdict(list)
     for root in dict.fromkeys(path.resolve() for path in roots):
@@ -422,6 +495,12 @@ def audit(args):
         for record_id, in struct.iter_unpack(
             "<I", rva_bytes(image, RENDER_PROVIDER_SKIP_BEGIN,
                             RENDER_PROVIDER_SKIP_END - RENDER_PROVIDER_SKIP_BEGIN))
+    }
+    skip_targets = {
+        check_type: rva
+        for check_type, (rva,) in enumerate(
+            struct.iter_unpack("<I", rva_bytes(image, CHECK_SKIP_JUMP_TABLE,
+                                               CHECK_SKIP_TYPE_COUNT * 4)), 1)
     }
     graphs = {}
     for graph_id in sorted(set(args.graph or manifest)):
@@ -462,8 +541,11 @@ def audit(args):
 
     unknown = Counter()
     for graph in graphs.values():
-        skip_ids = provider_skip_ids if Path(graph["asset"]).suffix == ".kidsrender" else set()
+        is_render_graph = Path(graph["asset"]).suffix == ".kidsrender"
+        skip_ids = provider_skip_ids if is_render_graph else set()
         unknown.update(annotate_graph(graph, schemas, manifest, objects, skip_ids))
+        if is_render_graph:
+            annotate_render_scopes(graph, skip_targets)
     matched_skip_ids = {
         node["record_id"]
         for graph in graphs.values()
@@ -480,10 +562,13 @@ def audit(args):
             "references": "Reference fields are assigned by native schema name. Database matches are candidates for engine lookup.",
             "runtime": "Factory vptr assignments and corresponding virtual slots are static evidence.",
             "render_provider": "A filtered record is skipped before instantiation. Remaining records may still be skipped during traversal.",
+            "render_skip_scopes": "After provider filtering, stock BeginCheckSkip and EndCheckSkip bracket a skip-bit scope in the linear render chain.",
+            "render_attachment_scopes": "Stock BeginScene/EndScene scopes and authored attachments after factory flag checks. Runtime depth overrides, inherited targets and in-node bindings are resolved by the game.",
         },
         "type_widths": widths, "type_width_table_rva": TYPE_WIDTHS,
         "registrar_rva": REGISTRAR, "descriptor_slots": DESCRIPTOR_SLOTS,
         "runtime_execute_slot": EXECUTE_SLOT,
+        "check_skip_jump_table_rva": CHECK_SKIP_JUMP_TABLE,
         "render_provider_filter": {
             "compare_rva": 0x918A30,
             "skip_rva": 0x918AA5,
