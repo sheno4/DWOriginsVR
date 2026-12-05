@@ -25,6 +25,12 @@ constexpr std::size_t kRegisteredSlots = 0x19860;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
+constexpr std::size_t kCameraPayload = 0x10;
+constexpr std::size_t kCameraHistoryStride = 0x150;
+constexpr std::size_t kSceneCameraHistory = 0x198a0;
+constexpr std::size_t kSceneOlderCameraHistory = 0x1c2a0;
+constexpr std::size_t kPackageCameraHistory = 0x950;
+constexpr std::size_t kPackageOlderCameraHistory = 0x3350;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
 constexpr std::size_t kShadowmapType = 0xe10;
@@ -43,6 +49,7 @@ static_assert(kUnitsPerMeter > 0.0f);
 // runs inside the job's synchronous view-build call, before any culling.
 constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0xb6};
 constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x43, 0x20};
+constexpr std::uint8_t kSavedCameraHistoryBytes[]{0x4d, 0x85, 0xed, 0x0f, 0x84, 0x27, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 0x8c};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
@@ -121,10 +128,17 @@ struct Job {
     std::uintptr_t primaryHdri{};
     std::uint32_t shadowGroup{};
     std::uint32_t cameraMask{};
+    std::uint32_t historyWrites{};
     std::uint32_t cullMask{};
     bool rightOwnerReady{};
     bool rightEffectsOwnerReady{};
     bool captureRequested{};
+};
+
+struct RenderedCameraHistory {
+    std::uintptr_t scene{};
+    std::uint64_t trackingOrigin{};
+    std::array<std::byte, KatanaCameraBasis{}.size() - kCameraPayload> camera{};
 };
 
 std::atomic<bool> ready{false};
@@ -135,6 +149,7 @@ SRWLOCK handoff = SRWLOCK_INIT;
 std::optional<Request> pending;
 std::optional<Request> tracking;
 std::optional<KatanaNativeViewPair> completed;
+std::array<RenderedCameraHistory, 2> renderedCameraHistory{};
 std::array<KatanaScenePackage, 8> preparedScenes{};
 std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> currentSerial{};
@@ -157,6 +172,8 @@ enum class Stage : std::uint32_t {
     SkyMaterialSource,
     CloudMaterialSource,
     EffectsViewsReady,
+    LeftEyeCameraHistory,
+    RightEyeCameraHistory,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -367,6 +384,49 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ObserveNativeCameraHistoryWrite(SafetyHookContext& ctx) noexcept {
+    if (!job.request || ctx.r14 != job.scene || !ctx.rsi ||
+        Read<std::uintptr_t>(job.scene + kActivePackage) != ctx.rsi) {
+        return;
+    }
+    const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) && Read<std::uintptr_t>(ctx.rbp - 0x58) == slot) {
+        job.historyWrites |= 1u << slot;
+    }
+}
+
+void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept {
+    if (!(job.historyWrites & (1u << slot))) {
+        return;
+    }
+    const auto offset = slot * kCameraHistoryStride;
+    auto* scene = reinterpret_cast<std::byte*>(job.scene);
+    auto* package = reinterpret_cast<std::byte*>(job.package);
+    auto* previous = package + kPackageCameraHistory + offset;
+    const auto* current = view + kCameraPayload;
+    const auto origin = job.request->frame.trackingOrigin;
+    AcquireSRWLockExclusive(&handoff);
+    auto& saved = renderedCameraHistory[eye];
+    const auto size = saved.camera.size();
+    // Katana has already rolled its two history records. Preserve that
+    // timing when its previous pose belongs to this eye and tracking space.
+    if (saved.scene != job.scene || saved.trackingOrigin != origin ||
+        std::memcmp(previous, saved.camera.data(), size) != 0) {
+        std::memcpy(previous, current, size);
+        std::memcpy(package + kPackageOlderCameraHistory + offset, current, size);
+        std::memcpy(scene + kSceneOlderCameraHistory + offset, current, size);
+    }
+    std::memcpy(scene + kSceneCameraHistory + offset, current, size);
+    std::memcpy(saved.camera.data(), current, size);
+    saved.scene = job.scene;
+    saved.trackingOrigin = origin;
+    ReleaseSRWLockExclusive(&handoff);
+    if (FirstReport(eye == 0 ? Stage::LeftEyeCameraHistory : Stage::RightEyeCameraHistory)) {
+        Log(eye == 0 ? "Katana camera history stored the rendered left OpenXR eye pose."
+                     : "Katana camera history stored the rendered right OpenXR eye pose.");
+    }
+}
+
 void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (!job.cameras || ctx.rcx != job.package || ctx.r14 != job.scene || !ctx.r8) {
         return;
@@ -391,6 +451,7 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         (eye == 0 || Read<std::uint32_t>(ctx.r8 + kShadowmapType) == kWorldDrawShadowmapType)) {
+        StoreRenderedCameraHistory(slot, eye, view);
         job.views[eye] = view;
     }
 }
@@ -588,6 +649,7 @@ struct Site {
 constexpr std::array kSites{
     Site{0x1ad8530, kBeginBytes, &BeginJob},
     Site{0x1cfdda7, kCameraHdriBytes, &PrepareCameraHdri},
+    Site{0x1cff569, kSavedCameraHistoryBytes, &ObserveNativeCameraHistoryWrite},
     Site{0x1cffd77, kCameraBytes, &PrepareView},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},

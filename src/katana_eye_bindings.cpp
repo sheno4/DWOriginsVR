@@ -79,8 +79,12 @@ constexpr std::array kTaaPlanes{
     Plane{208072, 0xfdb449d4, 0xb54ee614},
     Plane{86388, 0x6a5c6a52, 0xab8d6f42},
 };
-constexpr std::array<std::span<const Plane>, 3> kPlaneGroups{kReflectionPlanes, kCloudPlanes, kTaaPlanes};
-constexpr auto kPlaneCount = kReflectionPlanes.size() + kCloudPlanes.size() + kTaaPlanes.size();
+constexpr std::array kDepthHistoryPlanes{Plane{38892, 0x2fbbc100, 0xc3148c1f}};
+constexpr std::array<std::span<const Plane>, 4> kPlaneGroups{
+    kReflectionPlanes, kCloudPlanes, kTaaPlanes, kDepthHistoryPlanes,
+};
+constexpr auto kPlaneCount = kReflectionPlanes.size() + kCloudPlanes.size() +
+                             kTaaPlanes.size() + kDepthHistoryPlanes.size();
 constexpr auto kAnnexBytes = kPlaneCount * kRecordSize;
 constexpr auto kCloudKeys = [] {
     std::array<std::uint32_t, kCloudPlanes.size()> keys{};
@@ -137,6 +141,8 @@ std::atomic<bool> reportedCloudBound{};
 std::atomic<bool> reportedCloudMissing{};
 std::atomic<bool> reportedTaaBound{};
 std::atomic<bool> reportedTaaMissing{};
+std::atomic<bool> reportedApplyDepthHistory{};
+std::atomic<bool> reportedSsaoDepthHistory{};
 
 template <typename T>
 T Read(const void* base, std::size_t offset = 0) noexcept {
@@ -158,7 +164,7 @@ void ReserveArchive(SafetyHookContext& ctx) noexcept {
     if (active.load(std::memory_order_acquire) && ctx.r11 == kBodyBytes && ctx.rsi == kStockIndexBytes &&
         ctx.rdx == kStockIndexBytes + 0x80 &&
         std::memcmp(ArchiveHeader(ctx), kArchiveHeader.data(), sizeof(kArchiveHeader)) == 0) {
-        // Reserve the native index capacity for 777 records and leave the
+        // Reserve the native index capacity for 778 records and leave the
         // original stream's read count and local header intact until verified.
         ctx.rsi = kExpandedIndexBytes;
         ctx.rdx += kAnnexBytes + (kExpandedIndexBytes - kStockIndexBytes);
@@ -211,7 +217,7 @@ void AppendEyePlanes(SafetyHookContext& ctx) noexcept {
     std::memcpy(header + 0x10, &count, sizeof(count));
     std::memcpy(header + 0x18, &total, sizeof(total));
     if (!reportedArchive.exchange(true)) {
-        Log("Katana's native object database received 30 private right-eye rendering targets.");
+        Log("Katana's native object database received 31 private right-eye rendering targets.");
     }
 }
 
@@ -288,6 +294,28 @@ void ReplaceField(std::byte* field, const std::uint32_t* values) noexcept {
     std::memcpy(field + 0x18, &values, sizeof(values));
 }
 
+void BindDepthHistory(const ParsedNode& node, void* manager, void* thread, const void* parameters,
+                      bool apply) noexcept {
+    // Apply samples the previous depth and stores the new depth into the
+    // same Plane. SSAO must sample that Plane earlier in this eye's graph.
+    const auto offset = apply ? 549u : 246u;
+    const auto& plane = kDepthHistoryPlanes.front();
+    auto* field = FindField(node, 0xf77cc383, offset, 1);
+    if (!field || Read<std::uint32_t>(node.record, offset) != plane.stock) {
+        return;
+    }
+    const auto* target = LookupPlane(manager, thread, parameters, plane.right);
+    if (!target || target == LookupPlane(manager, thread, parameters, plane.stock)) {
+        return;
+    }
+    ReplaceField(field, &plane.right);
+    auto& reported = apply ? reportedApplyDepthHistory : reportedSsaoDepthHistory;
+    if (!reported.exchange(true)) {
+        Log(apply ? "Katana bound right-eye depth history for the native Apply read and write."
+                  : "Katana bound right-eye depth history for the native SSAO read.");
+    }
+}
+
 void BindTaaNode(const ParsedNode& node, void* manager, void* thread, const void* parameters) noexcept {
     std::array<std::byte*, kTaa.size()> fields{};
     if (!ValidateFields(node, kTaa, kTaaPlanes, fields)) {
@@ -353,7 +381,8 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto node = Read<std::uint32_t>(record, 0xc);
-    if (node != 0x00266da8 && node != 0x04a750ab && node != 0x8b23d986 && node != 0x00010cb5) {
+    if (node != 0x00266da8 && node != 0x04a750ab && node != 0x8b23d986 &&
+        node != 0x00010cb5 && node != 0x04780e8e) {
         return;
     }
     const auto* owner = Stack<const std::byte*>(ctx, 0xa0);
@@ -372,7 +401,14 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
     }
     if (node == 0x00010cb5) {
         if (Read<std::uint32_t>(record, 8) == 641 && Read<std::uint32_t>(record, 0x10) == 0xb2d30063) {
+            BindDepthHistory(parsed, manager, thread, parameters, true);
             BindTaaNode(parsed, manager, thread, parameters);
+        }
+        return;
+    }
+    if (node == 0x04780e8e) {
+        if (Read<std::uint32_t>(record, 8) == 250 && Read<std::uint32_t>(record, 0x10) == 0x406cb6ff) {
+            BindDepthHistory(parsed, manager, thread, parameters, false);
         }
         return;
     }

@@ -34,6 +34,10 @@ constexpr std::uint32_t kBattleWaterPass = 0xe45567d8;
 constexpr std::uint32_t kWaterPassClass = 0x1872e683;
 constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
+constexpr std::uint32_t kWorldColorBegin = 0x0027545a;
+constexpr std::uint32_t kWorldColorClear = 0x4f9162df;
+constexpr std::uint32_t kBeginSceneClass = 0xe2c0442a;
+constexpr std::uint32_t kClearSceneClass = 0xcd713e46;
 constexpr std::uint32_t kNestedView = 0x80000000;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kWorldShadowRendererVtable = 0x33ef168;
@@ -48,6 +52,9 @@ constexpr std::size_t kWriterTargetIndex = 0x299c;
 constexpr std::size_t kSkyCameraPayloadOffset = 0x10;
 constexpr std::size_t kSkyDrawReturnOffset = 0x9238;
 constexpr std::size_t kSkyDrawResultRva = 0x1fc95ba;
+constexpr std::size_t kSurfaceVtable = 0x355eb78;
+constexpr std::size_t kClearColorValue = 0x1fd80e0;
+constexpr std::size_t kClearBindings = 0x1c7d790;
 constexpr std::size_t kChildStack = 0xd0;
 constexpr std::size_t kFileNodeEntrySize = 0x10;
 constexpr std::uint64_t kFileNodeMagic = 0x303030304b474e49;
@@ -136,6 +143,7 @@ enum class Stage : std::uint32_t {
     RightReflectionHistory = 1u << 15,
     RightSceneClear = 1u << 17,
     DlssViewports = 1u << 18,
+    RightNativeSceneClear = 1u << 19,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -239,29 +247,6 @@ bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t 
            reinterpret_cast<const void*>(package) == work.scene.package && slot == work.slot &&
            work.colorEyes == (slot == 0 ? 0u : 1u) &&
            Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
-}
-
-void ClearReusedSceneColor(SafetyHookContext& ctx) noexcept {
-    const auto slot = static_cast<std::uint32_t>(ctx.rsi);
-    if ((slot != 0 && slot != kKatanaStereoRightSlot) || (ctx.r10 & 0x7f) != 3 ||
-        !IsStereoPass(ctx.r8, ctx.r11, slot)) {
-        return;
-    }
-    const auto color = GetColorBinding(recording.writer);
-    if (!color) {
-        return;
-    }
-    if (slot == 0) {
-        recording.primarySceneColor = color->surface;
-    } else if (color->surface == recording.primarySceneColor && (ctx.rax & kNestedView)) {
-        // This stock branch assumes Sky fills the previous contents of this
-        // scene surface. Reused between eyes, the contents are the left eye.
-        // Keep any outer skip bits and allow the existing color-only clear.
-        ctx.rax &= ~static_cast<std::uintptr_t>(kNestedView);
-        if (FirstReport(Stage::RightSceneClear)) {
-            Log("Katana ran the right-eye native scene-color clear on the surface reused from the left eye.");
-        }
-    }
 }
 
 void SelectGraph(SafetyHookContext& ctx) noexcept {
@@ -696,16 +681,73 @@ void ObserveDlssEvaluation(SafetyHookContext& ctx) noexcept {
     ObserveDlssViewport(ctx.rsp + 0x38);
 }
 
-void AfterWorldApply(SafetyHookContext& ctx) noexcept {
+void CompleteWorldColorClear(const void* record, const void* instance, bool& executed) noexcept {
+    auto& work = recording;
+    if (!IsStereoPass(reinterpret_cast<std::uintptr_t>(work.context),
+                      reinterpret_cast<std::uintptr_t>(work.scene.package), work.slot)) {
+        return;
+    }
+    if (work.slot == 0 && IsNode(record, instance, kWorldColorBegin, kBeginSceneClass)) {
+        const auto color = GetColorBinding(work.writer);
+        work.primarySceneColor = executed && color && color->depth > work.base.depth ? color->surface : nullptr;
+        return;
+    }
+    if (work.slot != kKatanaStereoRightSlot || !IsNode(record, instance, kWorldColorClear, kClearSceneClass)) {
+        return;
+    }
+    if (executed) {
+        if (FirstReport(Stage::RightNativeSceneClear)) {
+            Log("Katana's native right-eye scene-color clear executed.");
+        }
+        return;
+    }
+    const auto color = GetColorBinding(work.writer);
+    if (!work.primarySceneColor || !color || color->depth <= work.base.depth ||
+        color->surface != work.primarySceneColor ||
+        Read<const void*>(color->surface) != gameImage + kSurfaceVtable ||
+        Read<std::uint32_t>(instance, 0x18) != 0x0f ||
+        (Read<std::uint32_t>(instance, 0x28) & 5u) ||
+        static_cast<std::int32_t>(Read<std::uint32_t>(work.context, 0x780)) >= 0) {
+        return;
+    }
+    const auto depth = Read<std::int32_t>(work.context, 0x820);
+    if (depth < 1 || depth > 32 ||
+        Read<std::uint32_t>(work.context, 0x834 + (static_cast<std::size_t>(depth) - 1) * 4) != 0) {
+        return;
+    }
+
+    // Only the inner sky check skipped the original color clear. Use the
+    // node's authored clear color and the same native command without
+    // changing the skip stack or the depth/stencil attachments.
+    using ColorValue = std::uint32_t (*)(const void*, const void*);
+    using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
+    const auto settings = Read<const void*>(work.scene.package, 0x288);
+    const auto packed = reinterpret_cast<ColorValue>(gameImage + kClearColorValue)(instance, settings);
+    executed = reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, packed, 1.0f, 0);
+    if (executed && FirstReport(Stage::RightSceneClear)) {
+        Log("Katana cleared the reused scene color before drawing the native right eye.");
+    }
+}
+
+void AfterWorldNode(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.stack || ctx.rsp + kChildStack != work.stack || !work.base.surface ||
-        reinterpret_cast<const void*>(ctx.r12) != work.context || !(ctx.rdi & 0xff) ||
+        reinterpret_cast<const void*>(ctx.r12) != work.context ||
         Read<std::uint32_t>(work.context, 0x788) != (kNestedView | work.slot)) {
         return;
     }
     const auto* record = reinterpret_cast<const void*>(ctx.rbx);
     const auto* instance = record ? Read<const void*>(record, 0x30) : nullptr;
-    if (!instance || !IsNode(record, instance, kWorldApply, kApplyClass)) {
+    if (!instance) {
+        return;
+    }
+    const bool nativeExecuted = (ctx.rdi & 0xff) != 0;
+    bool executed = nativeExecuted;
+    CompleteWorldColorClear(record, instance, executed);
+    if (executed && !nativeExecuted) {
+        ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xff}) | 1u;
+    }
+    if (!executed || !IsNode(record, instance, kWorldApply, kApplyClass)) {
         return;
     }
     const auto color = GetColorBinding(work.writer);
@@ -880,7 +922,8 @@ constexpr std::uint8_t kSkyRayOptics[]{0x0f, 0x28, 0x85, 0x30, 0x02, 0x00, 0x00,
 constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c, 0x8b, 0x7d, 0xb0};
 constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
-constexpr std::uint8_t kSceneClearSkip[]{0x41, 0x09, 0x80, 0x80, 0x07, 0x00, 0x00, 0xe9, 0xbc, 0x04, 0x00, 0x00};
+constexpr std::uint8_t kClearColorValueBytes[]{0x48, 0x85, 0xd2, 0x74, 0x3a, 0xf6, 0x41, 0x28, 0x02};
+constexpr std::uint8_t kClearBindingsBytes[]{0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x49, 0x20, 0x45, 0x8b, 0xd0};
 constexpr std::uint8_t kDlssWithTags[]{0x48, 0x8b, 0x97, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kDlssEvaluation[]{0x48, 0x8b, 0x93, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
@@ -905,7 +948,6 @@ constexpr std::array kSites{
     Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
     Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
-    Site{0x1ca06c5, kSceneClearSkip, &ClearReusedSceneColor},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},
@@ -913,7 +955,7 @@ constexpr std::array kSites{
     Site{0x1fbbf3a, kTemporalReflectionMerge, &SkipRightTemporalReflectionMerge},
     Site{0x1fcf6f2, kApplyView, &ObserveApplyView},
     Site{0x1fcf75f, kApplyExposure, &MatchApplyExposure},
-    Site{0x1c54c07, kAfterApply, &AfterWorldApply},
+    Site{0x1c54c07, kAfterApply, &AfterWorldNode},
     Site{0x1ca1009, kLeave, &LeaveWrapper},
     Site{0x7add8c, kLoadChildren, &LoadBattleChildren},
     Site{0x7ade2e, kRightBattleChild, &TrackRightBattleChild},
@@ -958,6 +1000,11 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         std::memcmp(image + 0xcb6f08, kShadowVtableStore, sizeof(kShadowVtableStore)) != 0 ||
         std::memcmp(image + 0x23584bc, kShadowBoundsStore, sizeof(kShadowBoundsStore)) != 0) {
         Log("Native dual-view graph capture skipped due to different shadow renderer layout.");
+        return false;
+    }
+    if (std::memcmp(image + kClearColorValue, kClearColorValueBytes, sizeof(kClearColorValueBytes)) != 0 ||
+        std::memcmp(image + kClearBindings, kClearBindingsBytes, sizeof(kClearBindingsBytes)) != 0) {
+        Log("Native dual-view graph capture skipped due to different native color clear layout.");
         return false;
     }
     for (const auto group : siteGroups) {
