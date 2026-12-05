@@ -45,4 +45,25 @@ bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight)
 bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
                                 std::span<const std::byte> renderedCamera) noexcept;
 
+// Preserve sourceCamera's stereo orientation and asymmetric lens on a
+// vertically shifted local sky camera (used by NatureSky::Update).
+bool PreserveKatanaShiftedSkyView(std::span<std::byte> localCamera,
+                                  std::span<const std::byte> sourceCamera) noexcept;
+
+// Compute the exact UV-to-view-ray mapping (scaleX, scaleY, biasX, biasY)
+// for a reverse-depth asymmetric perspective projection (_34 == -1).
+// Returns false when the projection is symmetric or invalid.
+bool ComputeKatanaAsymmetricUvToViewRay(std::span<const std::byte> projection,
+                                        std::array<float, 4>& outRay) noexcept;
+
+// Copy asymmetric lens terms (_11, _22, _31, _32) from sourceProjection into
+// targetProjection while keeping targetProjection's depth range (_33, _34, _43).
+bool ApplyKatanaAsymmetricFrustumLens(std::span<std::byte> targetProjection,
+                                      std::span<const std::byte> sourceProjection) noexcept;
+
+// Compute conservative half-tangent bounds (1 + |_31|) / _11 and
+// (1 + |_32|) / _22 so symmetric frustum consumers cover off-center VR eyes.
+bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
+                                   float& outTanX, float& outTanY) noexcept;
+
 }  // namespace dwvr

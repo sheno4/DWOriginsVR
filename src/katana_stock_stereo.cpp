@@ -160,6 +160,12 @@ enum class Stage : std::uint32_t {
     StereoToneMap = 1u << 22,
     WorldExposureCopied = 1u << 23,
     WorldExposureUnavailable = 1u << 24,
+    RightShadowCacheFixed = 1u << 25,
+    RightSubLightShadows = 1u << 26,
+    SsaoAsymmetricRays = 1u << 27,
+    ClusterAsymmetricFrustum = 1u << 28,
+    NatureSkyUpdateOptics = 1u << 29,
+    CsmAsymmetricBounds = 1u << 30,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -567,6 +573,123 @@ void ObserveSkyComposite(SafetyHookContext& ctx) noexcept {
     if ((slot == 0 || slot == kKatanaStereoRightSlot) &&
         IsStereoPass(ReadAt<std::uintptr_t>(ctx.rbp + 0x1d30), ReadAt<std::uintptr_t>(ctx.rbp - 0x70), slot)) {
         recording.skyCompositeEyes |= slot == 0 ? 1u : 2u;
+    }
+}
+
+void FixRightShadowCascadeCache(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    // Engine array at +0x3c171a0 has 8 entries of 0x570 bytes (4 * 0x150
+    // cascades each). At 0x1ef1408 Katana erroneously adds slot * 0x150 on
+    // top of &table[slot], reading/writing 0x240 bytes OOB for slot 6.
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp + 0xd0);
+    if (slot == 0 || slot >= 8) {
+        return;
+    }
+    constexpr std::size_t kShadowCascadeCacheTable = 0x3c171a0;
+    constexpr std::size_t kShadowCascadeCacheStride = 0x570;
+    constexpr std::size_t kShadowCascadeEntryStride = 0x150;
+    const auto expectedEntry = reinterpret_cast<std::uintptr_t>(gameImage + kShadowCascadeCacheTable) +
+                               static_cast<std::uintptr_t>(slot) * kShadowCascadeCacheStride;
+    if (ctx.rbx == expectedEntry &&
+        ctx.rdx == expectedEntry + static_cast<std::uintptr_t>(slot) * kShadowCascadeEntryStride) {
+        ctx.rdx = ctx.rbx;
+        if (FirstReport(Stage::RightShadowCacheFixed)) {
+            Log("Katana fixed right-eye shadow cascade cache pointer overflow in World View.");
+        }
+    }
+}
+
+void EnableRightSubLightShadow(SafetyHookContext& ctx) noexcept {
+    if (recording.pair && recording.slot == kKatanaStereoRightSlot &&
+        static_cast<std::uint32_t>(ctx.r8) == kKatanaStereoRightSlot) {
+        // Point- and spot-light shadow index getters disable slots 1..15.
+        // Map the active stereo right eye back to slot 0's shared shadow atlas.
+        ctx.r8 = 0;
+        if (FirstReport(Stage::RightSubLightShadows)) {
+            Log("Katana enabled point- and spot-light shadows for the native right eye.");
+        }
+    }
+}
+
+void FixSsaoRayParam1(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rdi || ctx.r8 != ctx.rdi + 0x1340) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+        std::memcpy(reinterpret_cast<void*>(ctx.r8), ray.data(), sizeof(ray));
+        if (FirstReport(Stage::SsaoAsymmetricRays)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+void FixSsaoRayParam2(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+        std::memcpy(ctx.xmm9.f32, ray.data(), sizeof(ray));
+        if (FirstReport(Stage::SsaoAsymmetricRays)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+void FixClusterLightFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rdi || !ctx.rbp || ctx.rdx != ctx.rbp - 0x29) {
+        return;
+    }
+    auto* tempProjection = reinterpret_cast<std::byte*>(ctx.rdx);
+    const auto* sourceProjection = reinterpret_cast<const std::byte*>(ctx.rdi + 0xb0);
+    if (ApplyKatanaAsymmetricFrustumLens({tempProjection, 16 * sizeof(float)},
+                                         {sourceProjection, 16 * sizeof(float)}) &&
+        FirstReport(Stage::ClusterAsymmetricFrustum)) {
+        Log("Katana preserved asymmetric VR frustum offsets for clustered light culling.");
+    }
+}
+
+void PreserveNatureSkyUpdateProjection(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rbp + 0x1c70);
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x1de0);
+    if (PreserveKatanaShiftedSkyView({localCamera, KatanaCameraBasis{}.size()},
+                                     {sourceCamera, KatanaCameraBasis{}.size()}) &&
+        FirstReport(Stage::NatureSkyUpdateOptics)) {
+        Log("Katana preserved asymmetric VR optics in NatureSky aerial-perspective update.");
+    }
+}
+
+void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r14 || !ctx.rsp) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.r14 + 0xb0);
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricMaxTan({projection, 16 * sizeof(float)}, maxTanX, maxTanY)) {
+        return;
+    }
+    const auto tanX = ReadAt<float>(ctx.rsp + 0x38);
+    const auto tanY = ReadAt<float>(ctx.rsp + 0x40);
+    bool widened = false;
+    if (maxTanX > tanX) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x38), &maxTanX, sizeof(maxTanX));
+        widened = true;
+    }
+    if (maxTanY > tanY) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x40), &maxTanY, sizeof(maxTanY));
+        widened = true;
+    }
+    if (widened && FirstReport(Stage::CsmAsymmetricBounds)) {
+        Log("Katana widened CSM shadow frustum tangents for asymmetric VR eye lenses.");
     }
 }
 
@@ -1051,18 +1174,55 @@ constexpr std::uint8_t kApplyView[]{0xe8, 0xa9, 0x0e, 0xa0, 0xfe, 0xb1, 0x01, 0x
 constexpr std::uint8_t kApplyExposure[]{0xe8, 0x2c, 0xc9, 0xf7, 0xff, 0xf3, 0x44, 0x0f, 0x10, 0x1d};
 constexpr std::uint8_t kAfterApply[]{0x45, 0x84, 0xed, 0x74, 0x40, 0x49, 0x8b, 0x8f, 0xf0, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLeave[]{0x4c, 0x8b, 0x7c, 0x24, 0x40, 0x4c, 0x8b, 0x74, 0x24, 0x48};
+constexpr std::uint8_t kShadowCascadeCacheOob[]{
+    0xe8, 0x88, 0x7f, 0xdc, 0xfe, 0x8b, 0x93, 0x60, 0x05, 0x00, 0x00, 0x4c, 0x8d, 0x83,
+};
+constexpr std::uint8_t kPointShadowSlot[]{
+    0x48, 0x83, 0xec, 0x28, 0x41, 0x8d, 0x40, 0xff, 0x83, 0xf8, 0x0e, 0x76, 0x14,
+};
+constexpr std::uint8_t kSpotShadowSlot[]{
+    0x41, 0x8d, 0x40, 0xff, 0x33, 0xd2, 0x4c, 0x8b, 0xc9, 0x83, 0xf8, 0x0e, 0x76, 0x14,
+};
+constexpr std::uint8_t kSsaoRayParam1[]{
+    0xe8, 0x13, 0xe5, 0xc0, 0xfe, 0x48, 0x8b, 0x47, 0x20, 0x48, 0x85, 0xc0,
+};
+constexpr std::uint8_t kSsaoRayParam2[]{
+    0x44, 0x0f, 0x11, 0x49, 0x04, 0x48, 0x8b, 0xcf, 0x45, 0x0f, 0x57, 0xd7,
+};
+constexpr std::uint8_t kClusterCullFrustum1[]{
+    0xe8, 0x07, 0x4d, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
+};
+constexpr std::uint8_t kClusterCullFrustum2[]{
+    0xe8, 0x75, 0x48, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
+};
+constexpr std::uint8_t kNatureSkyUpdateProj[]{
+    0x0f, 0x28, 0x85, 0xf0, 0x1c, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x30, 0x1d, 0x00, 0x00,
+};
+constexpr std::uint8_t kCsmShadowFrustumTan[]{
+    0xe8, 0x39, 0x2a, 0xfe, 0xff, 0x44, 0x0f, 0x28, 0x84, 0x24, 0xa0, 0x05, 0x00, 0x00,
+};
 constexpr std::array kSites{
     Site{0x1ca0ed3, kGuardRight, &GuardRightChild},
     Site{0x1ca0fb7, kEnter, &EnterChild},
     Site{0x1f9f135, kWorldView, &ObserveWorldView},
     Site{0x1ee00bb, kSkyUpdate, &ResolveRightSkyUpdate},
+    Site{0x1ee04a7, kNatureSkyUpdateProj, &PreserveNatureSkyUpdateProjection},
     Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
     Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
     Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
     Site{0x2616bbc, kSkyRayOptics, &PreserveSkyRayOptics},
+    Site{0x261701a, kSkyRayOptics, &PreserveSkyRayOptics},
     Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
     Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
+    Site{0x1ef1433, kShadowCascadeCacheOob, &FixRightShadowCascadeCache},
+    Site{0x1a6ac70, kPointShadowSlot, &EnableRightSubLightShadow},
+    Site{0x1a6acd0, kSpotShadowSlot, &EnableRightSubLightShadow},
+    Site{0x1cf5ad8, kSsaoRayParam1, &FixSsaoRayParam1},
+    Site{0x1cf6f96, kSsaoRayParam2, &FixSsaoRayParam2},
+    Site{0x2372df4, kClusterCullFrustum1, &FixClusterLightFrustum},
+    Site{0x2373286, kClusterCullFrustum2, &FixClusterLightFrustum},
+    Site{0x23a9612, kCsmShadowFrustumTan, &WidenCsmShadowFrustum},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
     Site{0x1ca33ec, kExposureScale, &MatchExposureScale},

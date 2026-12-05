@@ -296,6 +296,114 @@ bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
     return true;
 }
 
+bool PreserveKatanaShiftedSkyView(std::span<std::byte> localCamera,
+                                  std::span<const std::byte> sourceCamera) noexcept {
+    if (localCamera.size() < KatanaCameraBasis{}.size() || sourceCamera.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    auto* bytes = localCamera.data() + cameraFieldsOffset;
+    CameraFields local{};
+    CameraFields source{};
+    std::memcpy(&local, bytes, sizeof(local));
+    std::memcpy(&source, sourceCamera.data() + cameraFieldsOffset, sizeof(source));
+    if (!IsFinite(local.eye) || !IsFinite(local.projection) || !IsFinite(source.eye) ||
+        !IsFinite(source.baseView) || !IsFinite(source.view) || !IsFinite(source.projection) ||
+        !IsRigid(source.view, XMLoadFloat4x4(&source.view)) ||
+        local.projection._34 != -1.0f || source.projection._34 != -1.0f ||
+        source.projection._11 <= 0.0f || source.projection._22 <= 0.0f ||
+        (source.projection._31 == 0.0f && source.projection._32 == 0.0f)) {
+        return false;
+    }
+    const float shift = local.eye.y - source.eye.y;
+    if (!std::isfinite(shift)) {
+        return false;
+    }
+    const auto undoWorldShift = XMMatrixTranslation(0.0f, -shift, 0.0f);
+    const auto view = undoWorldShift * XMLoadFloat4x4(&source.view);
+    XMStoreFloat4x4(&local.baseView, undoWorldShift * XMLoadFloat4x4(&source.baseView));
+    XMStoreFloat4x4(&local.view, view);
+    local.projection._11 = source.projection._11;
+    local.projection._22 = source.projection._22;
+    local.projection._31 = source.projection._31;
+    local.projection._32 = source.projection._32;
+    XMStoreFloat4x4(&local.viewProjection, view * XMLoadFloat4x4(&local.projection));
+    if (!IsFinite(local.baseView) || !IsFinite(local.view) || !IsFinite(local.projection) ||
+        !IsFinite(local.viewProjection)) {
+        return false;
+    }
+    constexpr auto start = offsetof(CameraFields, baseView);
+    constexpr auto end = offsetof(CameraFields, nearPlane);
+    std::memcpy(bytes + start, reinterpret_cast<const std::byte*>(&local) + start, end - start);
+    return true;
+}
+
+bool ComputeKatanaAsymmetricUvToViewRay(std::span<const std::byte> projection,
+                                        std::array<float, 4>& outRay) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (p._31 == 0.0f && p._32 == 0.0f)) {
+        return false;
+    }
+    const std::array<float, 4> ray{
+        2.0f / p._11,
+        -2.0f / p._22,
+        (-1.0f + p._31) / p._11,
+        (1.0f + p._32) / p._22,
+    };
+    if (!std::isfinite(ray[0]) || !std::isfinite(ray[1]) ||
+        !std::isfinite(ray[2]) || !std::isfinite(ray[3])) {
+        return false;
+    }
+    outRay = ray;
+    return true;
+}
+
+bool ApplyKatanaAsymmetricFrustumLens(std::span<std::byte> targetProjection,
+                                      std::span<const std::byte> sourceProjection) noexcept {
+    if (targetProjection.size() < sizeof(XMFLOAT4X4) || sourceProjection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 dst{};
+    XMFLOAT4X4 src{};
+    std::memcpy(&dst, targetProjection.data(), sizeof(dst));
+    std::memcpy(&src, sourceProjection.data(), sizeof(src));
+    if (!IsFinite(dst) || !IsFinite(src) || dst._34 != -1.0f || src._34 != -1.0f ||
+        src._11 <= 0.0f || src._22 <= 0.0f || (src._31 == 0.0f && src._32 == 0.0f)) {
+        return false;
+    }
+    dst._11 = src._11;
+    dst._22 = src._22;
+    dst._31 = src._31;
+    dst._32 = src._32;
+    std::memcpy(targetProjection.data(), &dst, sizeof(dst));
+    return true;
+}
+
+bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
+                                   float& outTanX, float& outTanY) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (p._31 == 0.0f && p._32 == 0.0f)) {
+        return false;
+    }
+    const float tx = (1.0f + std::fabs(p._31)) / p._11;
+    const float ty = (1.0f + std::fabs(p._32)) / p._22;
+    if (!std::isfinite(tx) || !std::isfinite(ty) || tx <= 0.0f || ty <= 0.0f) {
+        return false;
+    }
+    outTanX = tx;
+    outTanY = ty;
+    return true;
+}
+
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,
