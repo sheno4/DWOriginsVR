@@ -10,7 +10,9 @@
 #include "katana_present_source.hpp"
 #endif
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+#include "katana_dlss_stereo.hpp"
 #include "katana_eye_capture.hpp"
+#include "katana_native_views.hpp"
 #include "katana_stock_stereo.hpp"
 #endif
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
@@ -252,6 +254,7 @@ public:
     void SelectNativeScene(const void* scene) {
         std::lock_guard lock(mutex_);
         if (scene != nativeScene_) {
+            MaybeLogNativeHealth(Clock::now(), true);
             nativeScene_ = scene;
             CancelNativeCapture();
             nativeFrameDeadline_ = {};
@@ -319,7 +322,31 @@ private:
                !nativeEyes_[0].texture;
     }
 
+    void MaybeLogNativeHealth(Clock::time_point now, bool force) noexcept {
+        const auto total = nativeSubmitted_ + nativeMissedHandoff_ + nativeMissedColor_;
+        if (total == lastHealthTotal_) {
+            return;
+        }
+        if (!force && nextNativeHealthLog_ != Clock::time_point{} && now < nextNativeHealthLog_) {
+            return;
+        }
+        lastHealthTotal_ = total;
+        nextNativeHealthLog_ = now + std::chrono::seconds(10);
+        const auto viewStats = GetKatanaNativeViewStats();
+        const auto dlssStats = GetKatanaDlssStats();
+        char message[256]{};
+        sprintf_s(message,
+                  "Katana stereo health (total): submitted=%llu missedHandoff=%llu missedColor=%llu "
+                  "jobsReady=%llu unculled=%llu jobsMissed=%llu pkgMissing=%llu dlss=%llu/%llu dlssgOff=%u.",
+                  nativeSubmitted_, nativeMissedHandoff_, nativeMissedColor_, viewStats.pairsReady,
+                  viewStats.pairsUnculled, viewStats.pairsMissedHandoff, viewStats.packagesMissing,
+                  dlssStats.leftEvaluations, dlssStats.rightEvaluations,
+                  static_cast<unsigned>(dlssStats.frameGenForcedOff));
+        Log(message);
+    }
+
     void PresentNative(ID3D12Resource* backbuffer) {
+        const auto now = Clock::now();
         if (!stereoReady_ || !nativeScene_ || IsKatanaFullScreenMenu(game_)) {
             if (nativeFrame_) {
                 CancelNativeCapture();
@@ -336,25 +363,34 @@ private:
             // The next Present can precede the render worker's consumption
             // of a newly built package. Keep its sample open through that
             // handoff, up to a bounded deadline if the game stops producing.
-            if (!outputReady && Clock::now() < nativeFrameDeadline_) {
+            if (!outputReady && now < nativeFrameDeadline_) {
                 return;
             }
             FinishKatanaNativeFrame(false);
             ResetKatanaEyeCapture(nativeFrame_->serial);
             std::array<EyeRenderSource, 2> sources{};
             if (outputReady) {
+                ++nativeSubmitted_;
                 for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
                     const auto& output = nativeEyes_[eye];
                     sources[eye] = {output.texture.Get(), output.state, output.subresource, queue_,
                                     claimedViews_->sceneEpoch, nativeFrame_->serial, eye};
                 }
-            } else if (nativeScene_ && !loggedNativeDeadline_) {
-                loggedNativeDeadline_ = true;
-                Log(claimedViews_ ? "Katana eye color submission missed its frame deadline."
-                                  : "Katana eye view handoff missed its frame deadline.");
+            } else {
+                if (claimedViews_) {
+                    ++nativeMissedColor_;
+                } else {
+                    ++nativeMissedHandoff_;
+                }
+                if (nativeScene_ && !loggedNativeDeadline_) {
+                    loggedNativeDeadline_ = true;
+                    Log(claimedViews_ ? "Katana eye color submission missed its frame deadline."
+                                      : "Katana eye view handoff missed its frame deadline.");
+                }
             }
             xr_.EndStereoFrame(*nativeFrame_, sources, nativeScene_ != nullptr);
             nativeFrame_.reset();
+            MaybeLogNativeHealth(now, false);
         }
         claimedViews_.reset();
         nativeEyes_ = {};
@@ -371,7 +407,9 @@ private:
             return;
         }
         nativeFrame_ = frame;
-        nativeFrameDeadline_ = Clock::now() + std::chrono::milliseconds(45);
+        // Allow up to 120ms for heavy stereo scenes and scene transitions to
+        // complete their view job + GPU color copy handoff before dropping.
+        nativeFrameDeadline_ = Clock::now() + std::chrono::milliseconds(120);
     }
 
     void CancelNativeCapture() noexcept {
@@ -418,6 +456,11 @@ private:
     bool loggedNativeClaim_{};
     bool loggedNativeOutput_{};
     bool loggedNativeDeadline_{};
+    std::uint64_t nativeSubmitted_{};
+    std::uint64_t nativeMissedHandoff_{};
+    std::uint64_t nativeMissedColor_{};
+    std::uint64_t lastHealthTotal_{};
+    Clock::time_point nextNativeHealthLog_{};
 #endif
 };
 

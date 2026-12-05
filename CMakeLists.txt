@@ -85,6 +85,7 @@ if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
         target_compile_definitions(DWOriginsVR PRIVATE DWORIGINSVR_SELECT_STOCK_STEREO)
     endif()
     target_sources(DWOriginsVR PRIVATE
+        src/katana_dlss_stereo.cpp
         src/katana_eye_capture.cpp
         src/katana_eye_graph.cpp
         src/katana_eye_output.cpp

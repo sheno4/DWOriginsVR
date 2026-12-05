@@ -124,6 +124,7 @@ struct GraphBinding {
     const void* graph{};
     void* manager{};
     std::array<const void*, kReflectionPlanes.size()> reflection{};
+    std::array<const void*, kReflectionPlanes.size()> stockReflection{};
     unsigned nodes{};
 };
 
@@ -432,11 +433,16 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
         return;
     }
     // Use the same graph-domain lookup and retention the constructors use.
+    // LookupPlane releases its temporary reference before the node factory
+    // retains the plane, so an unretained plane can move to a new wrapper
+    // address between the producer and merge BindEyeNode calls.
     std::array<const void*, kReflectionPlanes.size()> targets{};
+    std::array<const void*, kReflectionPlanes.size()> stockTargets{};
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const auto& plane = kReflectionPlanes[i];
         targets[i] = LookupPlane(manager, thread, parameters, plane.right);
-        if (!targets[i] || targets[i] == LookupPlane(manager, thread, parameters, plane.stock) ||
+        stockTargets[i] = LookupPlane(manager, thread, parameters, plane.stock);
+        if (!targets[i] || targets[i] == stockTargets[i] ||
             std::find(targets.begin(), targets.begin() + i, targets[i]) != targets.begin() + i) {
             if (!reportedHistoryMissing.exchange(true)) {
                 char message[116]{};
@@ -451,13 +457,14 @@ void BindEyeNode(SafetyHookContext& ctx) noexcept {
     AcquireSRWLockExclusive(&graphsLock);
     const auto entry = rightGraphs.find(owner);
     if (entry != rightGraphs.end() && entry->second.graph == state.graph &&
-        (!entry->second.nodes || (entry->second.manager == manager && entry->second.reflection == targets))) {
+        (!entry->second.nodes || entry->second.manager == manager)) {
         for (std::size_t i = 0; i < bindings.size(); ++i) {
             ReplaceField(fields[i], &kReflectionPlanes[bindings[i].plane].right);
         }
         ReplaceField(preload, producer ? &kProducerPreload : &kMergePreload);
         entry->second.manager = manager;
         entry->second.reflection = targets;
+        entry->second.stockReflection = stockTargets;
         entry->second.nodes |= producer ? 1u : 2u;
         ready = entry->second.nodes == 3;
     }
@@ -533,19 +540,53 @@ void TrackKatanaRightGraph(const void* owner) noexcept {
     }
 }
 
+bool IsLivePlaneWrapper(const void* wrapper) noexcept {
+    if (!wrapper || !image) {
+        return false;
+    }
+    const auto* provider = Read<const void*>(wrapper, 0x18);
+    return provider && Read<const void*>(provider) == image + kPlaneProvider && Read<const void*>(wrapper, 0x20);
+}
+
 bool HasKatanaRightReflectionBindings(const void* owner, const void* instance, bool producer) noexcept {
     const auto state = FindBinding(owner);
     if (state.nodes != 3 || !instance) {
         return false;
     }
     if (producer) {
-        return Read<const void*>(instance, 0xf8) == state.reflection[0] &&
-               Read<const void*>(instance, 0x120) == state.reflection[1] &&
-               Read<const void*>(instance, 0x70) == state.reflection[2] &&
-               Read<const void*>(instance, 0x78) == state.reflection[3];
+        const std::array<const void*, kReflectionPlanes.size()> live{
+            Read<const void*>(instance, 0xf8),
+            Read<const void*>(instance, 0x120),
+            Read<const void*>(instance, 0x70),
+            Read<const void*>(instance, 0x78),
+        };
+        for (std::size_t i = 0; i < live.size(); ++i) {
+            if (!IsLivePlaneWrapper(live[i]) || live[i] == state.stockReflection[i] ||
+                std::find(live.begin(), live.begin() + i, live[i]) != live.begin() + i) {
+                return false;
+            }
+        }
+        if (live == state.reflection) {
+            return true;
+        }
+        // If merge ran before producer during graph creation, reflection[0..1]
+        // are already retained while reflection[2..3] were pre-retain lookups.
+        if (live[0] == state.reflection[0] && live[1] == state.reflection[1]) {
+            AcquireSRWLockExclusive(&graphsLock);
+            if (const auto entry = rightGraphs.find(owner);
+                entry != rightGraphs.end() && entry->second.graph == state.graph && entry->second.nodes == 3) {
+                entry->second.reflection = live;
+            }
+            ReleaseSRWLockExclusive(&graphsLock);
+            return true;
+        }
+        return false;
     }
-    const bool bound = Read<const void*>(instance, 0x88) == state.reflection[0] &&
-                       Read<const void*>(instance, 0x98) == state.reflection[1];
+    const auto* out0 = Read<const void*>(instance, 0x88);
+    const auto* out1 = Read<const void*>(instance, 0x98);
+    const bool bound = IsLivePlaneWrapper(out0) && IsLivePlaneWrapper(out1) &&
+                       out0 == state.reflection[0] && out1 == state.reflection[1] &&
+                       out0 != state.stockReflection[0] && out1 != state.stockReflection[1];
     if (bound && !reportedReflection.exchange(true)) {
         Log("Katana validated native graph-owned right-eye reflection outputs and histories.");
     }

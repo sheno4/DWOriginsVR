@@ -1,5 +1,6 @@
 #include "katana_stock_stereo.hpp"
 
+#include "katana_dlss_stereo.hpp"
 #include "katana_eye_capture.hpp"
 #include "katana_eye_bindings.hpp"
 #include "katana_native_views.hpp"
@@ -786,10 +787,6 @@ void ObserveDlssViewport(std::uintptr_t viewport) noexcept {
     }
 }
 
-void ObserveDlssWithTags(SafetyHookContext& ctx) noexcept {
-    ObserveDlssViewport(ctx.rbp - 0x49);
-}
-
 void ObserveDlssEvaluation(SafetyHookContext& ctx) noexcept {
     ObserveDlssViewport(ctx.rsp + 0x38);
 }
@@ -1043,7 +1040,6 @@ constexpr std::uint8_t kPopColorBindingBytes[]{0x4c, 0x63, 0x81, 0x9c, 0x29, 0x0
 constexpr std::uint8_t kPublishExposure[]{0x48, 0x85, 0xf6, 0x74, 0x0b, 0x48, 0x8b, 0xd0,
                                          0x48, 0x8b, 0xce, 0xe8, 0xb8, 0x49, 0x01, 0x00};
 constexpr std::uint8_t kToneMapScale[]{0xf3, 0x0f, 0x10, 0x35, 0xd7, 0x3c, 0x5e, 0x01};
-constexpr std::uint8_t kDlssWithTags[]{0x48, 0x8b, 0x97, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kDlssEvaluation[]{0x48, 0x8b, 0x93, 0x80, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
 constexpr std::uint8_t kSceneLuminance[]{0xf3, 0x0f, 0x10, 0x46, 0x18, 0x0f, 0x28, 0xcf};
@@ -1086,7 +1082,6 @@ constexpr std::array kSelectSites{
     Site{0xd8f909, kSelectB, &SelectGraph},
 };
 constexpr std::array kDlssSites{
-    Site{0x189e8f7, kDlssWithTags, &ObserveDlssWithTags},
     Site{0x18a0c5d, kDlssEvaluation, &ObserveDlssEvaluation},
 };
 
@@ -1162,6 +1157,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         }
         if (chooseStock && !InstallKatanaEyeBindings(game)) {
             Log("Katana did not install private right-eye graph bindings.");
+        }
+        if (chooseStock && !InstallKatanaDlssStereo(game)) {
+            Log("Katana did not install per-eye DLSS stereo isolation.");
         }
         hooks.release();
         ready.store(true, std::memory_order_release);

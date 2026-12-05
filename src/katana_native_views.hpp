@@ -55,4 +55,13 @@ std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager,
 std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSerial,
                                                         const void* package) noexcept;
 
+struct KatanaNativeViewStats {
+    std::uint64_t pairsReady{};
+    std::uint64_t pairsUnculled{};
+    std::uint64_t pairsMissedHandoff{};
+    std::uint64_t packagesMissing{};
+};
+
+KatanaNativeViewStats GetKatanaNativeViewStats() noexcept;
+
 }  // namespace dwvr

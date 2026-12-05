@@ -22,9 +22,19 @@ constexpr std::uint32_t kEyeMask = 1u | kRightEyeBit;
 constexpr std::uint32_t kLeftEffectsBit = 1u << kKatanaEffectsLeftSlot;
 constexpr std::uint32_t kRightEffectsBit = 1u << kKatanaEffectsRightSlot;
 constexpr std::size_t kRegisteredSlots = 0x19860;
+constexpr std::size_t kSceneTaskMask0 = 0x19864;
+constexpr std::size_t kSceneTaskMask1 = 0x19868;
+constexpr std::size_t kSceneTaskMask2 = 0x1986c;
 constexpr std::size_t kBuiltSlots = 0x19870;
 constexpr std::size_t kActivePackage = 0x18610;
 constexpr std::size_t kViewSlots = 0x158;
+constexpr std::size_t kStackCameraSize = 0x3980;
+constexpr std::size_t kStackCameraCtorRva = 0x9d78c0;
+constexpr std::size_t kStackCameraCopyRva = 0x9d05a0;
+constexpr std::size_t kStackCameraDtorRva = 0x9d7640;
+constexpr std::size_t kGlobalSceneUpdateRva = 0x1cff699;
+constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
+constexpr std::size_t kViewParamReadRva = 0x1cffdae;
 constexpr std::size_t kCameraPayload = 0x10;
 constexpr std::size_t kCameraHistoryStride = 0x150;
 constexpr std::size_t kSceneCameraHistory = 0x198a0;
@@ -107,6 +117,48 @@ constexpr std::uint8_t kWorldDrawShadowProfileBytes[]{
 constexpr std::uint8_t kCopyShadowmapTypeBytes[]{
     0x8b, 0x83, 0x10, 0x0e, 0x00, 0x00, 0x89, 0x86, 0x10, 0x0e, 0x00, 0x00,
 };
+constexpr std::uint8_t kStackCameraCtorBytes[]{
+    0x48, 0x89, 0x4c, 0x24, 0x08, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x48, 0xc7, 0x44, 0x24,
+};
+constexpr std::uint8_t kStackCameraCopyBytes[]{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9,
+};
+constexpr std::uint8_t kStackCameraDtorBytes[]{
+    0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe, 0xff, 0xff, 0xff, 0x48,
+};
+constexpr std::uint8_t kGlobalSceneUpdateBytes[]{
+    0x0f, 0x10, 0x8d, 0xc8, 0x12, 0x00, 0x00, 0x4c, 0x8d, 0x45, 0xc0,
+};
+constexpr std::uint8_t kGlobalSceneSkipTargetBytes[]{
+    0x48, 0x8b, 0xce, 0xe8, 0xde, 0xdc, 0x1b, 0x00, 0x44, 0x8b, 0xc3,
+};
+constexpr std::uint8_t kViewParamReadBytes[]{
+    0x48, 0x8b, 0x4d, 0xf0, 0x48, 0x83, 0xc1, 0x04, 0xe8, 0x55, 0xa8, 0x32, 0xfe,
+};
+
+struct PrimaryCameraClone {
+    alignas(16) std::array<std::byte, kStackCameraSize> storage{};
+    bool constructed{};
+
+    void* EnsureConstructed(HMODULE image) noexcept {
+        if (!constructed && image) {
+            using Ctor = void (*)(void*);
+            reinterpret_cast<Ctor>(reinterpret_cast<std::byte*>(image) + kStackCameraCtorRva)(storage.data());
+            constructed = true;
+        }
+        return constructed ? storage.data() : nullptr;
+    }
+
+    ~PrimaryCameraClone() {
+        if (constructed && owner) {
+            using Dtor = void (*)(void*);
+            reinterpret_cast<Dtor>(reinterpret_cast<std::byte*>(owner) + kStackCameraDtorRva)(storage.data());
+            constructed = false;
+        }
+    }
+
+    HMODULE owner{};
+};
 
 struct Request {
     StereoFrame frame;
@@ -126,10 +178,13 @@ struct Job {
     std::array<const std::byte*, 2> views{};
     std::array<const std::byte*, 2> effectsViews{};
     std::uintptr_t primaryHdri{};
+    std::uintptr_t primaryViewParam{};
     std::uint32_t shadowGroup{};
     std::uint32_t cameraMask{};
     std::uint32_t historyWrites{};
     std::uint32_t cullMask{};
+    bool hasPrimaryCamera{};
+    bool cullEntered{};
     bool rightOwnerReady{};
     bool rightEffectsOwnerReady{};
     bool captureRequested{};
@@ -150,11 +205,16 @@ std::optional<Request> pending;
 std::optional<Request> tracking;
 std::optional<KatanaNativeViewPair> completed;
 std::array<RenderedCameraHistory, 2> renderedCameraHistory{};
-std::array<KatanaScenePackage, 8> preparedScenes{};
+std::array<KatanaScenePackage, 16> preparedScenes{};
 std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> currentSerial{};
+std::atomic<std::uint64_t> statPairsReady{};
+std::atomic<std::uint64_t> statPairsUnculled{};
+std::atomic<std::uint64_t> statPairsMissedHandoff{};
+std::atomic<std::uint64_t> statPackagesMissing{};
 std::uint64_t nextSceneEpoch{};
 thread_local Job job;
+thread_local PrimaryCameraClone primaryCameraClone;
 
 enum class Stage : std::uint32_t {
     SceneSelected,
@@ -174,6 +234,9 @@ enum class Stage : std::uint32_t {
     EffectsViewsReady,
     LeftEyeCameraHistory,
     RightEyeCameraHistory,
+    RightVisualParamsCloned,
+    RightGlobalUpdateSkipped,
+    UnculledStereoViewsReady,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -194,10 +257,23 @@ bool HasOwners(std::uintptr_t scene, std::uint32_t slot) noexcept {
     return owner && camera && Read<std::uintptr_t>(owner + 0x20) && Read<std::uintptr_t>(camera + 0x20);
 }
 
+bool IsFullViewRect(const std::byte* view) noexcept {
+    constexpr std::array fullView{0.0f, 0.0f, 1.0f, 1.0f};
+    return view && Read<std::array<float, 4>>(reinterpret_cast<std::uintptr_t>(view) + kViewRect) == fullView;
+}
+
 void BeginJob(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || job.stack ||
-        !ctx.rcx || !ctx.r8 || !(Read<std::uint32_t>(ctx.rsp + 0x20) & 1u) ||
-        !(Read<std::uint32_t>(ctx.rcx + kRegisteredSlots) & 1u) || !HasOwners(ctx.rcx, 0)) {
+    if (!ready.load(std::memory_order_acquire) || job.stack || !ctx.rcx || !ctx.r8) {
+        return;
+    }
+    const auto activePackage = Read<std::uintptr_t>(ctx.rcx + kActivePackage);
+    const auto packageEnv = activePackage ? Read<std::uintptr_t>(activePackage + 0x288) : 0;
+    const auto requestedSlots = Read<std::uint32_t>(ctx.rsp + 0x20) |
+                                Read<std::uint32_t>(ctx.rcx + kSceneTaskMask0) |
+                                Read<std::uint32_t>(ctx.rcx + kSceneTaskMask1) |
+                                Read<std::uint32_t>(ctx.rcx + kSceneTaskMask2) |
+                                (packageEnv ? Read<std::uint32_t>(packageEnv + 0x11c) : 0u);
+    if (!(requestedSlots & 1u) || !(Read<std::uint32_t>(ctx.rcx + kRegisteredSlots) & 1u) || !HasOwners(ctx.rcx, 0)) {
         return;
     }
     job.stack = ctx.rsp;
@@ -332,6 +408,27 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void SkipRightGlobalSceneUpdate(SafetyHookContext& ctx) noexcept {
+    if (!job.captureRequested || !job.hasPrimaryCamera || ctx.r14 != job.scene || !ctx.rsi ||
+        ctx.rsi != job.package || Read<std::uintptr_t>(job.scene + kActivePackage) != ctx.rsi) {
+        return;
+    }
+    const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
+    if (slot != kKatanaStereoRightSlot) {
+        return;
+    }
+    // Slot 0 already wrote this frame's global lighting, wind, and environment
+    // state to the scene and package. Skip slot 6's global write block so its
+    // generic stock camera asset cannot overwrite slot 0's stage parameters.
+    ctx.rdx = ctx.r15;
+    ctx.rbx = kKatanaStereoRightSlot;
+    ctx.r8 = kKatanaStereoRightSlot;
+    ctx.rip = reinterpret_cast<std::uintptr_t>(imageModule) + kGlobalSceneSkipTargetRva;
+    if (FirstReport(Stage::RightGlobalUpdateSkipped)) {
+        Log("Katana skipped right-eye global scene-state clobber in the native view job.");
+    }
+}
+
 void PrepareView(SafetyHookContext& ctx) noexcept {
     if (!job.request || ctx.r14 != job.request->scene || ctx.rsi == 0 ||
         Read<std::uintptr_t>(ctx.r14 + kActivePackage) != ctx.rsi) {
@@ -353,14 +450,37 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
                                              kUnitsPerMeter);
     }
+    if (slot == kKatanaStereoRightSlot && job.cameras && job.package == ctx.rsi && job.hasPrimaryCamera) {
+        primaryCameraClone.owner = imageModule;
+        if (auto* clone = primaryCameraClone.EnsureConstructed(imageModule)) {
+            using CopyCamera = void (*)(void*, const void*);
+            reinterpret_cast<CopyCamera>(reinterpret_cast<std::byte*>(imageModule) + kStackCameraCopyRva)(
+                camera, clone);
+            if (job.primaryViewParam) {
+                std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x10), &job.primaryViewParam,
+                            sizeof(job.primaryViewParam));
+            }
+            if (FirstReport(Stage::RightVisualParamsCloned)) {
+                Log("Katana cloned primary-eye stage visual parameters and ViewParam to the native right view.");
+            }
+        }
+    }
     if (job.cameras && job.package == ctx.rsi && job.cameras->Write(slot == 0 ? 0 : 1, storage)) {
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
-            // The original job removes the current view bit next, then its
-            // remaining loop reads this local after constructing slot 0.
-            // The scene registration and configured task masks stay intact.
             if (job.captureRequested) {
+                primaryCameraClone.owner = imageModule;
+                if (auto* clone = primaryCameraClone.EnsureConstructed(imageModule)) {
+                    using CopyCamera = void (*)(void*, const void*);
+                    reinterpret_cast<CopyCamera>(reinterpret_cast<std::byte*>(imageModule) + kStackCameraCopyRva)(
+                        clone, camera);
+                    job.primaryViewParam = Read<std::uintptr_t>(ctx.rbp - 0x10);
+                    job.hasPrimaryCamera = true;
+                }
+                // The original job removes the current view bit next, then its
+                // remaining loop reads this local after constructing slot 0.
+                // The scene registration and configured task masks stay intact.
                 constexpr std::size_t remainingViewMaskOffset = 0x74;
                 const auto address = ctx.rbp - remainingViewMaskOffset;
                 auto remaining = Read<std::uint32_t>(address) | kRightEyeBit;
@@ -371,14 +491,16 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             }
         } else {
             // The right camera has its own lens pose but uses the primary
-            // camera's shadow selection for this frame.
+            // camera's shadow selection and visual parameters for this frame.
             std::memcpy(camera + kCameraShadowGroup, &job.shadowGroup, sizeof(job.shadowGroup));
-            // The right Perspective asset requests type 6. The auxiliary
-            // path had normalized it to type 11. Retain that native shadow
-            // profile in the primary slot so World View gets its bounds layout.
-            constexpr std::array<std::uint32_t, 3> profile{1, 0x80, 0x200};
-            std::memcpy(camera + kShadowmapType, &kWorldDrawShadowmapType, sizeof(kWorldDrawShadowmapType));
-            std::memcpy(camera + 0xe5c, profile.data(), sizeof(profile));
+            // Keep slot 0's live cascade bounds when it already uses type 11;
+            // otherwise enforce type 11 so World View gets compatible bounds.
+            if (Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kShadowmapType) !=
+                kWorldDrawShadowmapType) {
+                constexpr std::array<std::uint32_t, 3> profile{1, 0x80, 0x200};
+                std::memcpy(camera + kShadowmapType, &kWorldDrawShadowmapType, sizeof(kWorldDrawShadowmapType));
+                std::memcpy(camera + 0xe5c, profile.data(), sizeof(profile));
+            }
             PrepareRightSkyResources(camera, job.views[0]);
         }
     }
@@ -451,6 +573,13 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         (eye == 0 || Read<std::uint32_t>(ctx.r8 + kShadowmapType) == kWorldDrawShadowmapType)) {
+        if (eye == 1 && IsFullViewRect(job.views[0])) {
+            // Normalize the right view's viewport immediately on publish so
+            // scenes that bypass occlusion culling (such as the world map)
+            // still publish a valid full-view right eye.
+            constexpr std::array fullView{0.0f, 0.0f, 1.0f, 1.0f};
+            std::memcpy(reinterpret_cast<std::byte*>(ctx.r8) + kViewRect, fullView.data(), sizeof(fullView));
+        }
         StoreRenderedCameraHistory(slot, eye, view);
         job.views[eye] = view;
     }
@@ -458,7 +587,11 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
 
 void IncludeRightInCull(SafetyHookContext& ctx) noexcept {
     if (!job.request || ctx.rsp != job.stack || ctx.rsi != job.request->scene ||
-        ctx.r14 != job.package || (job.cameraMask & kEyeMask) != kEyeMask || !(ctx.rbp & 1u) ||
+        ctx.r14 != job.package) {
+        return;
+    }
+    job.cullEntered = true;
+    if ((job.cameraMask & kEyeMask) != kEyeMask || !(ctx.rbp & 1u) ||
         (Read<std::uint32_t>(ctx.rsi + kBuiltSlots) & kEyeMask) != kEyeMask) {
         return;
     }
@@ -517,7 +650,14 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
         const auto* scene = reinterpret_cast<const void*>(job.scene);
         const auto* manager = reinterpret_cast<const void*>(job.manager);
         const auto* framePackage = reinterpret_cast<const void*>(package);
-        const bool stereoViewsReady = (job.cullMask & kEyeMask) == kEyeMask && package == job.package;
+        const bool publishedBothViews =
+            (job.cameraMask & kEyeMask) == kEyeMask && package == job.package &&
+            job.views[0] && job.views[1] && job.views[0] != job.views[1] &&
+            Read<const std::byte*>(package + kViewSlots) == job.views[0] &&
+            Read<const std::byte*>(package + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot) == job.views[1] &&
+            IsFullViewRect(job.views[0]) && IsFullViewRect(job.views[1]);
+        const bool stereoViewsReady =
+            publishedBothViews && (!job.cullEntered || (job.cullMask & kEyeMask) == kEyeMask);
         const auto* primaryView = reinterpret_cast<const std::byte*>(view);
         const auto* trackedPrimaryView = package == job.package && job.views[0] == primaryView ? primaryView : nullptr;
         const KatanaScenePackage prepared{
@@ -547,15 +687,28 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
         }
         ReleaseSRWLockExclusive(&handoff);
     }
-    if (publishedPair && FirstReport(Stage::EyePairReady)) {
-        Log("Katana produced and culled both eyes in the same native view job.");
-    } else if (currentRequest && !publishedPair && FirstReport(Stage::EyePairMissing)) {
-        char message[144]{};
-        std::snprintf(message, sizeof(message),
-                      "Katana view job missed the stereo handoff (cameras=%#x, verified=%u, culled=%#x, package=%u).",
-                      job.cameraMask, static_cast<unsigned>(!!job.views[0]) | (static_cast<unsigned>(!!job.views[1]) << 1),
-                      job.cullMask, static_cast<unsigned>(package == job.package));
-        Log(message);
+    if (publishedPair) {
+        statPairsReady.fetch_add(1, std::memory_order_relaxed);
+        if (!job.cullEntered) {
+            statPairsUnculled.fetch_add(1, std::memory_order_relaxed);
+            if (FirstReport(Stage::UnculledStereoViewsReady)) {
+                Log("Katana published both eyes in a native view job without occlusion culling.");
+            }
+        } else if (FirstReport(Stage::EyePairReady)) {
+            Log("Katana produced and culled both eyes in the same native view job.");
+        }
+    } else if (currentRequest) {
+        statPairsMissedHandoff.fetch_add(1, std::memory_order_relaxed);
+        if (FirstReport(Stage::EyePairMissing)) {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                          "Katana view job missed the stereo handoff (cameras=%#x, verified=%u, cullEntered=%u, culled=%#x, package=%u).",
+                          job.cameraMask,
+                          static_cast<unsigned>(!!job.views[0]) | (static_cast<unsigned>(!!job.views[1]) << 1),
+                          static_cast<unsigned>(job.cullEntered), job.cullMask,
+                          static_cast<unsigned>(package == job.package));
+            Log(message);
+        }
     }
     constexpr auto effectsMask = kLeftEffectsBit | kRightEffectsBit;
     if (publishedPair && (job.cullMask & effectsMask) == effectsMask && FirstReport(Stage::EffectsViewsReady)) {
@@ -650,6 +803,7 @@ constexpr std::array kSites{
     Site{0x1ad8530, kBeginBytes, &BeginJob},
     Site{0x1cfdda7, kCameraHdriBytes, &PrepareCameraHdri},
     Site{0x1cff569, kSavedCameraHistoryBytes, &ObserveNativeCameraHistoryWrite},
+    Site{kGlobalSceneUpdateRva, kGlobalSceneUpdateBytes, &SkipRightGlobalSceneUpdate},
     Site{0x1cffd77, kCameraBytes, &PrepareView},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
@@ -693,7 +847,13 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + 0x1cffff8, kRetainCloudMaterialBytes, sizeof(kRetainCloudMaterialBytes)) != 0 ||
         std::memcmp(image + 0x1e9f285, kCopyViewShadowGroupBytes, sizeof(kCopyViewShadowGroupBytes)) != 0 ||
         std::memcmp(image + 0x1dfe5d1, kWorldDrawShadowProfileBytes, sizeof(kWorldDrawShadowProfileBytes)) != 0 ||
-        std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0) {
+        std::memcmp(image + 0x1e9f351, kCopyShadowmapTypeBytes, sizeof(kCopyShadowmapTypeBytes)) != 0 ||
+        std::memcmp(image + kStackCameraCtorRva, kStackCameraCtorBytes, sizeof(kStackCameraCtorBytes)) != 0 ||
+        std::memcmp(image + kStackCameraCopyRva, kStackCameraCopyBytes, sizeof(kStackCameraCopyBytes)) != 0 ||
+        std::memcmp(image + kStackCameraDtorRva, kStackCameraDtorBytes, sizeof(kStackCameraDtorBytes)) != 0 ||
+        std::memcmp(image + kGlobalSceneSkipTargetRva, kGlobalSceneSkipTargetBytes,
+                    sizeof(kGlobalSceneSkipTargetBytes)) != 0 ||
+        std::memcmp(image + kViewParamReadRva, kViewParamReadBytes, sizeof(kViewParamReadBytes)) != 0) {
         Log("Native stereo view producer skipped due to different camera visual parameters.");
         return false;
     }
@@ -769,27 +929,29 @@ std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager, co
     std::optional<KatanaScenePackage> result;
     bool packageSeen = false;
     bool managerSeen = false;
-    AcquireSRWLockExclusive(&handoff);
-    for (auto& entry : preparedScenes) {
+    AcquireSRWLockShared(&handoff);
+    for (const auto& entry : preparedScenes) {
         const bool matchesPackage = entry.package == package;
         const bool matchesManager = entry.manager == manager;
         if (matchesPackage && matchesManager) {
             result = entry;
-            entry = {};
             break;
         }
         packageSeen |= matchesPackage;
         managerSeen |= matchesManager;
     }
-    ReleaseSRWLockExclusive(&handoff);
+    ReleaseSRWLockShared(&handoff);
     if (!result) {
         const auto view = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(package) + kViewSlots);
-        if (view && Read<float>(view + 0x144) == 250000.0f && FirstReport(Stage::ScenePackageMissing)) {
-            char message[144]{};
-            std::snprintf(message, sizeof(message),
-                          "Katana battle view package missing from view jobs (packageSeen=%u, managerSeen=%u).",
-                          static_cast<unsigned>(packageSeen), static_cast<unsigned>(managerSeen));
-            Log(message);
+        if (view && Read<float>(view + 0x144) == 250000.0f) {
+            statPackagesMissing.fetch_add(1, std::memory_order_relaxed);
+            if (FirstReport(Stage::ScenePackageMissing)) {
+                char message[144]{};
+                std::snprintf(message, sizeof(message),
+                              "Katana battle view package missing from view jobs (packageSeen=%u, managerSeen=%u).",
+                              static_cast<unsigned>(packageSeen), static_cast<unsigned>(managerSeen));
+                Log(message);
+            }
         }
     }
     return result;
@@ -805,6 +967,15 @@ std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSer
     }
     ReleaseSRWLockExclusive(&handoff);
     return result;
+}
+
+KatanaNativeViewStats GetKatanaNativeViewStats() noexcept {
+    return KatanaNativeViewStats{
+        statPairsReady.load(std::memory_order_relaxed),
+        statPairsUnculled.load(std::memory_order_relaxed),
+        statPairsMissedHandoff.load(std::memory_order_relaxed),
+        statPackagesMissing.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace dwvr
