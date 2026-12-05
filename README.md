@@ -29,6 +29,8 @@ cmake --build build --config Release --target DWOriginsVR
 
 构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。模块在原生双视图节点创建子图时选择原版战场图。加上 `-DDWORIGINSVR_SELECT_STOCK_STEREO=ON` 可让战场任务自动进入该双视图节点。也可在开发进程加载渲染图前设置 `DWORIGINSVR_STOCK_STEREO=1`。该路径用于 SDR、原生渲染比例的战斗画面验证。
 
+主菜单、暂停、战前简报和已识别的设置页面会把原版最终画面放在头显正前方，保留游戏画面的宽高比。全屏界面结束后继续使用原生双眼路径。游戏照常读取键鼠或普通手柄，战斗常驻 HUD 的独立合成仍待接入。已安装时，连接头显并启动 OpenXR 运行时，再按平时的方式启动游戏。 [OpenXR 平面合成规范](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/rendering.adoc#quad-layer-composition)
+
 构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
 
 实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。每只眼的提交尺寸取自当前 OpenXR 运行时的推荐值，游戏缓冲区仍由原版画质和分辨率设置决定。尺寸或 SDR 像素格式不同时，在 GPU 上进行缩放或转换。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)

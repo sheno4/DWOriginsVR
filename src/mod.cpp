@@ -32,6 +32,68 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+std::uintptr_t GetTopKatanaStateVtable(HMODULE game) noexcept {
+    // Build 21711288: C8E790 uses the last entry of the application's
+    // active state stack to report its name. Read that identity without
+    // invoking a virtual method on a state that can change on another thread.
+    const auto base = reinterpret_cast<std::uintptr_t>(game);
+    __try {
+        const auto app = *reinterpret_cast<const std::uintptr_t*>(base + 0x3C16290);
+        if (!app) {
+            return 0;
+        }
+        const auto stack = *reinterpret_cast<const std::uintptr_t*>(app + 0xA0);
+        if (!stack) {
+            return 0;
+        }
+        const auto* bounds = reinterpret_cast<const volatile std::uintptr_t*>(stack + 8);
+        const auto begin = bounds[0];
+        const auto end = bounds[1];
+        if (!begin || end <= begin || (end - begin) % sizeof(std::uintptr_t) != 0) {
+            return 0;
+        }
+        const auto top = *reinterpret_cast<const volatile std::uintptr_t*>(end - sizeof(std::uintptr_t));
+        const auto vtable = top ? *reinterpret_cast<const volatile std::uintptr_t*>(top) : 0;
+        return bounds[0] == begin && bounds[1] == end && vtable >= base ? vtable - base : 0;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 0;
+    }
+}
+
+bool IsKatanaFullScreenMenu(HMODULE game) noexcept {
+    switch (GetTopKatanaStateVtable(game)) {
+    case 0x33ED768: // Title
+    case 0x33ED7E0: // SpecialContents
+    case 0x33ED848: // SystemCheck
+    case 0x33ED8A8: // SaveLoad
+    case 0x33EDA40: // TavernStory
+    case 0x33EDAA8: // Tavern HomeMenu
+    case 0x33EDB78: // HomeAstrologyOldMoney
+    case 0x33EDBE0: // HomeAstrologyCommunication
+    case 0x33EDC48: // HomeAstrologyBondList
+    case 0x33EDCB0: // HomeCommandAstrology
+    case 0x33EDD18: // HomeCommandOption
+    case 0x33EDD80: // HomeCommandStory
+    case 0x33EDDE8: // HomeCommandGenerationJewel
+    case 0x33EDE50: // HomeCommandChangeCostume
+    case 0x33EDEB8: // HomeCommandRecord
+    case 0x33EDF20: // HomeCommandShopping
+    case 0x33EDFB8: // HomeCommandLetter
+    case 0x33EE020: // HomeCommandCatalog
+    case 0x33EE088: // HomeCommandBattleReady
+    case 0x33EE0F0: // HomeCommandWar
+    case 0x33EE3B0: // BattleResult
+    case 0x33EE410: // BattlePause
+    case 0x33EE600: // BattleBriefing
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 bool ObservePresentation(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept {
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (FAILED(swapchain->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0) {
@@ -75,6 +137,10 @@ bool ObservePresentation(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) 
 
 class GameSession {
 public:
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    explicit GameSession(HMODULE game, bool stereoReady) noexcept : game_(game), stereoReady_(stereoReady) {}
+#endif
+
     void Present(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
                  [[maybe_unused]] std::uint64_t present, ID3D12Resource* renderedBuffer = nullptr) {
         std::lock_guard lock(mutex_);
@@ -137,7 +203,7 @@ public:
         }
 
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
-        PresentNative();
+        PresentNative(backbuffer.Get());
 #else
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
         // Only the eye built and consumed since the previous game Present
@@ -253,7 +319,18 @@ private:
                !nativeEyes_[0].texture;
     }
 
-    void PresentNative() {
+    void PresentNative(ID3D12Resource* backbuffer) {
+        if (!stereoReady_ || !nativeScene_ || IsKatanaFullScreenMenu(game_)) {
+            if (nativeFrame_) {
+                CancelNativeCapture();
+                const auto frame = *nativeFrame_;
+                nativeFrame_.reset();
+                xr_.EndMenuFrame(frame, backbuffer);
+            } else if (const auto frame = xr_.BeginStereoFrame()) {
+                xr_.EndMenuFrame(*frame, backbuffer);
+            }
+            return;
+        }
         if (nativeFrame_) {
             const bool outputReady = claimedViews_ && nativeEyes_[0].texture && nativeEyes_[1].texture;
             // The next Present can precede the render worker's consumption
@@ -283,10 +360,6 @@ private:
         nativeEyes_ = {};
         auto frame = xr_.BeginStereoFrame();
         if (!frame) {
-            return;
-        }
-        if (!nativeScene_) {
-            xr_.EndStereoFrame(*frame, {});
             return;
         }
         if (!anchor_ || anchorOrigin_ != frame->trackingOrigin) {
@@ -335,6 +408,8 @@ private:
     std::uint64_t anchorOrigin_ = 0;
 #endif
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    HMODULE game_{};
+    bool stereoReady_{};
     const void* nativeScene_ = nullptr;
     std::optional<StereoFrame> nativeFrame_;
     Clock::time_point nativeFrameDeadline_{};
@@ -379,9 +454,13 @@ void Initialize() {
         gameSession.store(new GameSession, std::memory_order_release);
     }
 #elif defined(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
-    if (InstallKatanaNativeViewProducer(game) && InstallKatanaPresentSource(game) &&
-        InstallKatanaEyeCapture(game) && InstallKatanaStockStereoGraph(game)) {
-        gameSession.store(new GameSession, std::memory_order_release);
+    if (InstallKatanaPresentSource(game)) {
+        const bool stereoReady = InstallKatanaNativeViewProducer(game) && InstallKatanaEyeCapture(game) &&
+                                 InstallKatanaStockStereoGraph(game);
+        if (!stereoReady) {
+            Log("Katana native stereo unavailable; the game can still be presented as an OpenXR menu panel.");
+        }
+        gameSession.store(new GameSession(game, stereoReady), std::memory_order_release);
     }
 #else
     gameSession.store(new GameSession, std::memory_order_release);

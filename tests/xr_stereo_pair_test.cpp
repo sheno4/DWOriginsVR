@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -172,12 +173,13 @@ struct Submission {
     XrSpace space{};
     std::uint32_t viewCount{};
     std::array<XrCompositionLayerProjectionView, 2> views{};
+    std::optional<XrCompositionLayerQuad> quad;
 };
 
 struct Runtime {
     ID3D12Device* device{};
     ID3D12CommandQueue* queue{};
-    std::array<Swapchain, 4> swapchains{};
+    std::array<Swapchain, 5> swapchains{};
     int swapchainCreates{};
     int swapchainDestroys{};
     int failSwapchainCreate{};
@@ -242,6 +244,11 @@ XrResult XRAPI_CALL GraphicsRequirements(XrInstance, XrSystemId, XrGraphicsRequi
     return XR_SUCCESS;
 }
 
+XrResult XRAPI_CALL SystemProperties(XrInstance, XrSystemId, XrSystemProperties* properties) {
+    properties->graphicsProperties = {2'048, 2'048, 2};
+    return XR_SUCCESS;
+}
+
 }  // namespace
 
 namespace dwvr {
@@ -269,10 +276,13 @@ XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProperties(XrInstance, XrInstancePro
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction* function) {
-    if (std::strcmp(name, "xrGetD3D12GraphicsRequirementsKHR") != 0) {
+    if (std::strcmp(name, "xrGetD3D12GraphicsRequirementsKHR") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(GraphicsRequirements);
+    } else if (std::strcmp(name, "xrGetSystemProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(SystemProperties);
+    } else {
         return XR_ERROR_FUNCTION_UNSUPPORTED;
     }
-    *function = reinterpret_cast<PFN_xrVoidFunction>(GraphicsRequirements);
     return XR_SUCCESS;
 }
 
@@ -505,12 +515,17 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info)
     }
     runtime.frameOpen = false;
     Submission result{info->displayTime, info->layerCount};
-    if (info->layerCount == 1 && info->layers && info->layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-        const auto& layer = *reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[0]);
-        result.space = layer.space;
-        result.viewCount = layer.viewCount;
-        if (layer.viewCount == result.views.size()) {
-            std::copy_n(layer.views, result.views.size(), result.views.begin());
+    if (info->layerCount == 1 && info->layers && info->layers[0]) {
+        const auto* header = info->layers[0];
+        if (header->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            const auto& layer = *reinterpret_cast<const XrCompositionLayerProjection*>(header);
+            result.space = layer.space;
+            result.viewCount = layer.viewCount;
+            if (layer.viewCount == result.views.size()) {
+                std::copy_n(layer.views, result.views.size(), result.views.begin());
+            }
+        } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+            result.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(header);
         }
     }
     runtime.submissions.push_back(result);
@@ -777,6 +792,68 @@ void TestScaledBlit(const Gpu& gpu) {
     std::puts("PASS: scaled stereo blit and frame balance");
 }
 
+void TestMenuSubmission(const Gpu& gpu) {
+    StartRuntime(gpu);
+    runtime.eyeWidth = {16, 16};
+    runtime.eyeHeight = {9, 9};
+    const Sources sources(gpu);
+    const auto menuTexture = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
+                                         D3D12_RESOURCE_STATE_PRESENT);
+    const auto wrongTexture = MakeTexture(gpu.device.Get(), runtime.eyeWidth[0], runtime.eyeHeight[0], sourceFormat,
+                                          D3D12_RESOURCE_STATE_PRESENT);
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "menu configuration failed");
+
+    const auto beforeMenu = BeginStereo(session);
+    Require(session.EndStereoFrame(beforeMenu, sources.For(beforeMenu)), "could not seed stereo before the menu");
+
+    const auto frame = BeginStereo(session);
+    const auto menuEnds = runtime.submissions.size();
+    const auto acquisitions = runtime.acquisitions;
+    const auto releases = runtime.releases;
+    Require(session.EndMenuFrame(frame, menuTexture.Get()), "the desktop-size texture did not submit the menu");
+    Require(runtime.submissions.size() == menuEnds + 1 && runtime.acquisitions == acquisitions + 1 &&
+            runtime.releases == releases + 1, "the menu did not acquire and release exactly one swapchain image");
+    const auto& submitted = runtime.submissions.back();
+    Require(submitted.layerCount == 1 && submitted.quad && submitted.viewCount == 0 &&
+            submitted.displayTime == frame.predictedDisplayTime, "the menu did not submit just one quad at display time");
+    const auto& quad = *submitted.quad;
+    Require(quad.space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_VIEW) &&
+            quad.eyeVisibility == XR_EYE_VISIBILITY_BOTH, "the menu quad was not head-locked and visible to both eyes");
+    Require(quad.pose.position.z < 0.0f && Equal(quad.pose, {{0, 0, 0, 1}, {0, 0, quad.pose.position.z}}),
+            "the menu was not centered directly in front of the viewer");
+    const auto& image = quad.subImage;
+    Require(image.swapchain == runtime.lastReleases[1] && image.imageArrayIndex == 0 &&
+            image.imageRect.offset.x == 0 && image.imageRect.offset.y == 0 &&
+            image.imageRect.extent.width == static_cast<std::int32_t>(sourceWidth) &&
+            image.imageRect.extent.height == static_cast<std::int32_t>(sourceHeight),
+            "the menu did not reference the entire released desktop-size image");
+    const float sourceAspect = static_cast<float>(sourceWidth) / static_cast<float>(sourceHeight);
+    Require(quad.size.width > 0.0f && quad.size.height > 0.0f &&
+            std::abs(quad.size.width / quad.size.height - sourceAspect) < 0.0001f,
+            "the menu size did not preserve the desktop aspect ratio");
+
+    const auto missingPair = BeginStereo(session);
+    Require(!session.EndStereoFrame(missingPair, {}, true), "a missing pair was reported as fresh stereo");
+    CheckEmptyEnded(menuEnds + 1);
+
+    const auto afterMenu = BeginStereo(session);
+    Require(session.EndStereoFrame(afterMenu, sources.For(afterMenu)), "the menu did not return to stereo");
+    CheckLayer(afterMenu.views, afterMenu.predictedDisplayTime);
+
+    const auto rejected = BeginStereo(session);
+    const auto previousEnds = runtime.submissions.size();
+    const auto previousAcquisitions = runtime.acquisitions;
+    Require(!session.EndMenuFrame(rejected, wrongTexture.Get()), "the eye-size texture was accepted as a menu source");
+    CheckEmptyEnded(previousEnds);
+    Require(runtime.acquisitions == previousAcquisitions, "invalid menu source acquired a swapchain image");
+
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: one head-locked menu quad using the desktop source, followed by fresh stereo");
+}
+
 void TestAfr(const Gpu& gpu) {
     StartRuntime(gpu);
     const auto source = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
@@ -917,6 +994,7 @@ int main(int argc, char** argv) {
         TestStereo(gpu);
         TestCopyCapacity(gpu);
         TestScaledBlit(gpu);
+        TestMenuSubmission(gpu);
         TestAfr(gpu);
         TestSourceReplacement(gpu);
         TestNativeEyeExtents(gpu);
