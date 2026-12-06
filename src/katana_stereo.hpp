@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -12,6 +13,61 @@ namespace dwvr {
 // The first 0x150 bytes contain the native view and optical fields. The
 // remaining engine metadata must stay with the camera actually being rendered.
 using KatanaCameraBasis = std::array<std::byte, 0x150>;
+inline constexpr std::size_t kKatanaCameraPayloadSize = KatanaCameraBasis{}.size() - 0x10;
+using KatanaCameraPayload = std::array<std::byte, kKatanaCameraPayloadSize>;
+
+// Tracks the last actually claimed/rendered OpenXR camera pose per eye so
+// speculative or superseded view-build jobs never corrupt temporal motion vectors.
+class KatanaCommittedCameraHistory {
+public:
+    void ResolvePrevious(std::size_t eye, std::uintptr_t scene, std::uint64_t trackingOrigin,
+                         const KatanaCameraPayload& current, KatanaCameraPayload& outPrevious,
+                         KatanaCameraPayload& outOlder) const noexcept;
+
+    void CommitClaimed(std::size_t eye, std::uintptr_t scene, std::uint64_t trackingOrigin,
+                       const KatanaCameraPayload& claimed, KatanaCameraPayload& outPrevious,
+                       KatanaCameraPayload& outOlder) noexcept;
+
+    void Reset() noexcept;
+
+private:
+    struct Entry {
+        std::uintptr_t scene{};
+        std::uint64_t trackingOrigin{};
+        KatanaCameraPayload current{};
+        KatanaCameraPayload older{};
+        bool valid{};
+    };
+    std::array<Entry, 2> eyes_{};
+};
+
+// Per-eye temporal ViewProjection state bank for engine objects that store
+// a single (lastFrame, prevVP, curVP) tuple shared across both stereo eyes.
+struct KatanaSunProjEyeState {
+    std::uint32_t lastFrame{};
+    std::array<std::byte, 64> prevViewProj{};
+    std::array<std::byte, 64> curViewProj{};
+    bool initialized{};
+};
+
+class KatanaSunProjBank {
+public:
+    bool SwitchEye(std::uintptr_t objectKey, std::size_t eye, std::uint32_t currentFrame,
+                   std::span<const std::byte, 64> incomingViewProj, std::uint32_t& liveLastFrame,
+                   std::span<std::byte, 64> livePrevViewProj,
+                   std::span<std::byte, 64> liveCurViewProj) noexcept;
+    void Reset() noexcept;
+
+private:
+    struct Slot {
+        std::uintptr_t key{};
+        std::size_t activeEye{};
+        bool hasActiveEye{};
+        std::array<KatanaSunProjEyeState, 2> eyes{};
+    };
+    std::array<Slot, 16> slots_{};
+    std::size_t nextEvict_{};
+};
 
 class KatanaEyeCameras {
 public:
@@ -70,5 +126,11 @@ bool ApplyKatanaAsymmetricFrustumLens(std::span<std::byte> targetProjection,
 // (1 + |_32|) / _22 so symmetric frustum consumers cover off-center VR eyes.
 bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
                                    float& outTanX, float& outTanY) noexcept;
+
+// Compare two 4x4 projection matrices while tolerating temporal subpixel
+// jitter in _31 (index 8) and _32 (index 9).
+bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,
+                                           std::span<const std::byte> b,
+                                           float jitterTolerance = 0.01f) noexcept;
 
 }  // namespace dwvr

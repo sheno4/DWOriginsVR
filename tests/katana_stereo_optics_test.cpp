@@ -379,6 +379,168 @@ bool TestZeroOriginSkyView() {
     return true;
 }
 
+bool TestProjectionJitterMatching() {
+    std::array<float, 16> base{};
+    base[0] = 0.72654253f;
+    base[5] = 0.70020759f;
+    base[10] = 6.4004096e-5f;
+    base[11] = -1.0f;
+    base[14] = 16.001024f;
+
+    auto jittered = base;
+    jittered[8] = 0.00024414062f;
+    jittered[9] = -0.00029149518f;
+
+    auto wrongFocal = jittered;
+    wrongFocal[0] = 1.0037792f;
+
+    auto hugeOffset = jittered;
+    hugeOffset[8] = 0.15f;
+
+    if (!dwvr::MatchesKatanaProjectionIgnoringJitter(std::as_bytes(std::span{base}),
+                                                     std::as_bytes(std::span{jittered}))) {
+        std::fprintf(stderr, "FAIL: jittered projection should match within tolerance\n");
+        return false;
+    }
+    if (dwvr::MatchesKatanaProjectionIgnoringJitter(std::as_bytes(std::span{base}),
+                                                    std::as_bytes(std::span{wrongFocal}))) {
+        std::fprintf(stderr, "FAIL: mismatched focal length must not match\n");
+        return false;
+    }
+    if (dwvr::MatchesKatanaProjectionIgnoringJitter(std::as_bytes(std::span{base}),
+                                                    std::as_bytes(std::span{hugeOffset}))) {
+        std::fprintf(stderr, "FAIL: out-of-range _31 offset must not match\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestCommittedCameraHistory() {
+    const auto makePayload = [](std::uint8_t tag) {
+        dwvr::KatanaCameraPayload payload{};
+        payload.fill(std::byte{tag});
+        return payload;
+    };
+    dwvr::KatanaCommittedCameraHistory history{};
+    const std::uintptr_t sceneA = 0x1000;
+    const std::uintptr_t sceneB = 0x2000;
+    const auto p0 = makePayload(0x10);
+    const auto pSpeculative = makePayload(0x22);
+    const auto p1 = makePayload(0x30);
+    const auto p2 = makePayload(0x40);
+    const auto pSceneB = makePayload(0x55);
+
+    dwvr::KatanaCameraPayload prev{};
+    dwvr::KatanaCameraPayload older{};
+
+    // First frame resolves as clean cut and commits p0 on claim.
+    history.ResolvePrevious(0, sceneA, 1, p0, prev, older);
+    if (prev != p0 || older != p0) {
+        std::fprintf(stderr, "FAIL: initial frame resolve should return current pose\n");
+        return false;
+    }
+    history.CommitClaimed(0, sceneA, 1, p0, prev, older);
+    if (prev != p0 || older != p0) {
+        std::fprintf(stderr, "FAIL: initial frame claim should return current pose\n");
+        return false;
+    }
+
+    // Speculative unrendered build must NOT advance committed history.
+    history.ResolvePrevious(0, sceneA, 1, pSpeculative, prev, older);
+    if (prev != p0 || older != p0) {
+        std::fprintf(stderr, "FAIL: speculative build saw wrong previous pose\n");
+        return false;
+    }
+
+    // Actual claimed frame 1 must still see p0 (never pSpeculative).
+    history.CommitClaimed(0, sceneA, 1, p1, prev, older);
+    if (prev != p0 || older != p0) {
+        std::fprintf(stderr, "FAIL: frame 1 claim corrupted by speculative build\n");
+        return false;
+    }
+
+    // Pipelined frame 2 built before frame 1 was claimed gets patched to p1 on claim.
+    history.CommitClaimed(0, sceneA, 1, p2, prev, older);
+    if (prev != p1 || older != p0) {
+        std::fprintf(stderr, "FAIL: frame 2 claim did not see (prev=p1, older=p0)\n");
+        return false;
+    }
+
+    // Right eye stays completely independent from left eye.
+    history.ResolvePrevious(1, sceneA, 1, p1, prev, older);
+    if (prev != p1 || older != p1) {
+        std::fprintf(stderr, "FAIL: right eye leaked left eye history\n");
+        return false;
+    }
+
+    // Scene transition triggers clean cut.
+    history.CommitClaimed(0, sceneB, 1, pSceneB, prev, older);
+    if (prev != pSceneB || older != pSceneB) {
+        std::fprintf(stderr, "FAIL: scene change did not reset camera history\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestSunProjBankPerEyeIsolation() {
+    const auto makeMat = [](std::uint8_t tag) {
+        std::array<std::byte, 64> mat{};
+        mat.fill(std::byte{tag});
+        return mat;
+    };
+    dwvr::KatanaSunProjBank bank{};
+    const std::uintptr_t obj = 0xBEEF00;
+    std::uint32_t liveFrame = 99;
+    auto livePrev = makeMat(0x01);
+    auto liveCur = makeMat(0x02);
+
+    const auto simulateEngine = [&](std::uint32_t frame, const std::array<std::byte, 64>& incoming) {
+        if (liveFrame != frame) {
+            livePrev = liveCur;
+        }
+        liveCur = incoming;
+        liveFrame = frame;
+    };
+
+    const auto l100 = makeMat(0x10);
+    const auto r100 = makeMat(0x20);
+    const auto l101 = makeMat(0x11);
+    const auto r101 = makeMat(0x21);
+
+    // Frame 100 Left eye.
+    if (!bank.SwitchEye(obj, 0, 100, l100, liveFrame, livePrev, liveCur)) return false;
+    simulateEngine(100, l100);
+    if (livePrev != makeMat(0x02) || liveCur != l100) {
+        std::fprintf(stderr, "FAIL: frame 100 left sun-proj state unexpected\n");
+        return false;
+    }
+
+    // Frame 100 Right eye: first sight must seed from r100, never l100.
+    if (!bank.SwitchEye(obj, 1, 100, r100, liveFrame, livePrev, liveCur)) return false;
+    simulateEngine(100, r100);
+    if (livePrev != r100 || liveCur != r100) {
+        std::fprintf(stderr, "FAIL: frame 100 right sun-proj leaked left eye VP\n");
+        return false;
+    }
+
+    // Frame 101 Left eye: must restore l100 -> prevVP, l101 -> curVP.
+    if (!bank.SwitchEye(obj, 0, 101, l101, liveFrame, livePrev, liveCur)) return false;
+    simulateEngine(101, l101);
+    if (livePrev != l100 || liveCur != l101) {
+        std::fprintf(stderr, "FAIL: frame 101 left sun-proj lost left eye prevVP\n");
+        return false;
+    }
+
+    // Frame 101 Right eye: must restore r100 -> prevVP, r101 -> curVP.
+    if (!bank.SwitchEye(obj, 1, 101, r101, liveFrame, livePrev, liveCur)) return false;
+    simulateEngine(101, r101);
+    if (livePrev != r100 || liveCur != r101) {
+        std::fprintf(stderr, "FAIL: frame 101 right sun-proj lost right eye prevVP\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -386,6 +548,9 @@ int main() {
     if (!TestExplicitAsymmetricHelpers()) return 1;
     if (!TestShiftedSkyView()) return 1;
     if (!TestZeroOriginSkyView()) return 1;
+    if (!TestProjectionJitterMatching()) return 1;
+    if (!TestCommittedCameraHistory()) return 1;
+    if (!TestSunProjBankPerEyeIsolation()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

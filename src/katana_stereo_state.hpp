@@ -105,6 +105,16 @@ enum class Stage : std::uint64_t {
     VolumetricFogStereoFresh = 1ull << 29,
     MeshletDualViewSlotFixed = 1ull << 30,
     BattleSkyDomeOptics = 1ull << 31,
+    HorizonClipUpPreserved = 1ull << 32,
+    ShadowGlobalResetRearmed = 1ull << 33,
+    WorldShadowKeyIsolated = 1ull << 34,
+    VolFogRightSkyLight = 1ull << 35,
+    VolFogRightSubLightSlot = 1ull << 36,
+    VolFogSeparateStateKept = 1ull << 37,
+    OldEffectRightSlot = 1ull << 38,
+    ApplyAspectFixed = 1ull << 39,
+    GlareAspectFixed = 1ull << 40,
+    SunProjPosIsolated = 1ull << 41,
 };
 
 struct Site {

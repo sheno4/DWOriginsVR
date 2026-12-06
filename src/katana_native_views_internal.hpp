@@ -52,6 +52,9 @@ struct Job {
     std::optional<KatanaEyeCameras> effectsCameras;
     std::array<const std::byte*, 2> views{};
     std::array<const std::byte*, 2> effectsViews{};
+    std::array<KatanaCameraPayload, 2> eyeCameraPayloads{};
+    std::uint64_t eyeTrackingOrigin{};
+    std::uint32_t eyeCameraMask{};
     std::uintptr_t primaryHdri{};
     std::uintptr_t primaryViewParam{};
     std::uint32_t shadowGroup{};
@@ -69,6 +72,7 @@ struct Job {
 enum class RegistrationStage : std::uint32_t {
     PlaceableRegistration,
     WorldRegistration,
+    WorldOpacityParity,
     StaticTerrainRegistration,
     SceneLightRegistration,
     SceneSubmitRegistration,
@@ -92,6 +96,8 @@ inline T Read(std::uintptr_t address) noexcept {
 
 extern std::atomic<bool> ready;
 extern std::atomic<std::uintptr_t> selectedScene;
+extern std::atomic<std::uintptr_t> inFlightStereoScene;
+extern std::atomic<std::uintptr_t> inFlightStereoPackage;
 extern HMODULE imageModule;
 extern SRWLOCK handoff;
 extern std::optional<Request> pending;
@@ -103,6 +109,8 @@ extern std::atomic<std::uint64_t> statMonoSkippedRight;
 extern thread_local Job job;
 
 HMODULE GetNativeViewImage() noexcept;
+void MarkInFlightStereoPackage(std::uintptr_t scene, std::uintptr_t package) noexcept;
+void ClearInFlightStereoPackage(std::uintptr_t package) noexcept;
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept;
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept;
 bool FirstRegistrationReport(RegistrationStage stage) noexcept;

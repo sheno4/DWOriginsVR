@@ -30,6 +30,8 @@ constexpr std::size_t kGlobalSceneUpdateRva = 0x1cff699;
 constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
 constexpr std::size_t kViewParamReadRva = 0x1cffdae;
 constexpr std::size_t kPostBuildViewParamRva = 0x1d00e01;
+constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
+constexpr std::size_t kViewHdriFogMaskOffset = 0x3a7c;
 constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
@@ -48,6 +50,7 @@ constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x
 constexpr std::uint8_t kSavedCameraHistoryBytes[]{0x4d, 0x85, 0xed, 0x0f, 0x84, 0x27, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 0x8c};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
+constexpr std::uint8_t kWrite3A7CAfterBytes[]{0x48, 0x8b, 0x95, 0x78, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b};
 constexpr std::uint8_t kPostBuildViewParamBytes[]{0x48, 0x8b, 0x48, 0x20, 0x32, 0xc0, 0x8b, 0x51, 0x08};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
@@ -149,6 +152,7 @@ enum class Stage : std::uint32_t {
     RightGlobalUpdateSkipped,
     UnculledStereoViewsReady,
     RightPostBuildViewParamSynced,
+    RightHdriFogMaskSynced,
 };
 
 bool FirstReport(Stage stage) noexcept {
@@ -227,6 +231,7 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
         ReleaseSRWLockExclusive(&handoff);
     }
     if (!job.captureRequested) {
+        ClearInFlightStereoPackage(activePackage);
         statMonoSkippedRight.fetch_add(1, std::memory_order_relaxed);
     }
     if (job.captureRequested) {
@@ -244,8 +249,7 @@ void PrepareCameraHdri(SafetyHookContext& ctx) noexcept {
     const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
     if (slot == 0) {
         const auto provider = ctx.rax ? Read<std::uintptr_t>(ctx.rax + 0x18) : 0;
-        const auto hdri = reinterpret_cast<std::uintptr_t>(imageModule) + kHdriProviderVtable;
-        if (provider && Read<std::uintptr_t>(provider) == hdri && Read<std::uintptr_t>(ctx.rax + 0x20)) {
+        if (provider && Read<std::uintptr_t>(ctx.rax + 0x20)) {
             job.primaryHdri = ctx.rax;
         }
     } else if (slot == kKatanaStereoRightSlot && !ctx.rax && job.primaryHdri && job.package == ctx.rsi) {
@@ -392,6 +396,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
             job.shadowmapType = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kShadowmapType);
             if (job.captureRequested) {
+                MarkInFlightStereoPackage(job.scene, job.package);
                 primaryCameraClone.owner = imageModule;
                 if (auto* clone = primaryCameraClone.EnsureConstructed(imageModule)) {
                     using CopyCamera = void (*)(void*, const void*);
@@ -422,18 +427,38 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
 }
 
 void SyncRightPostBuildViewParam(SafetyHookContext& ctx) noexcept {
-    if (!job.captureRequested || ctx.r14 != job.scene ||
-        static_cast<std::uint32_t>(ctx.rsi) != kKatanaStereoRightSlot) {
+    // PostBuild_1D00DE0 runs on worker threads where thread_local job is empty.
+    // Gate on cross-thread HasPreparedStereoViews(scene) so 0x1EA46F0 always
+    // receives slot 0's live ViewParam for slot 6 without touching rbx.
+    if (static_cast<std::uint32_t>(ctx.rsi) != kKatanaStereoRightSlot || !HasPreparedStereoViews(ctx.r14)) {
         return;
     }
-    // PostBuild_1D00DE0 passes [ViewParam+8] into 0x1EA46F0 (view draw/light
-    // list finalization). Supply slot 0's ViewParam wrapper here without
-    // modifying rbx so 0x1D00E59 still uses slot 6's camera wrapper.
     const auto leftViewParam = Read<std::uintptr_t>(ctx.r14 + 0x10);
     if (leftViewParam && Read<std::uintptr_t>(leftViewParam + 0x20)) {
         ctx.rax = leftViewParam;
         if (FirstReport(Stage::RightPostBuildViewParamSynced)) {
             Log("Katana synced post-build ViewParam settings to the native right view.");
+        }
+    }
+}
+
+void SyncRightViewHdriFogMask(SafetyHookContext& ctx) noexcept {
+    if (!job.captureRequested || ctx.r14 != job.scene || ctx.rsi != job.package ||
+        static_cast<std::uint32_t>(ctx.r12) != kKatanaStereoRightSlot || !job.views[0] || !job.views[1]) {
+        return;
+    }
+    // 0x1EC1460 writes camera->vtable[+0x478]() into view[slot]+0x3a7c, which
+    // FogSlotCheck (0x1CB8140) compares against (1 << slot) in sky, transparent,
+    // deferred and forward lighting passes. Mirror slot 0's polarity to slot 6.
+    const auto leftMask = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(job.views[0]) + kViewHdriFogMaskOffset);
+    const std::uint32_t desiredRightMask = (leftMask & 1u) != 0 ? kRightEyeBit : 0u;
+    const auto currentRightMask =
+        Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(job.views[1]) + kViewHdriFogMaskOffset);
+    if (currentRightMask != desiredRightMask) {
+        std::memcpy(const_cast<std::byte*>(job.views[1]) + kViewHdriFogMaskOffset, &desiredRightMask,
+                    sizeof(desiredRightMask));
+        if (FirstReport(Stage::RightHdriFogMaskSynced)) {
+            Log("Katana synced the right eye's +0x3a7c HDRI/fog slot mask to match slot 0.");
         }
     }
 }
@@ -592,6 +617,7 @@ constexpr std::array kViewJobSites{
     Site{0x1cffd77, kCameraBytes, &PrepareView},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
+    Site{kWrite3A7CAfterRva, kWrite3A7CAfterBytes, &SyncRightViewHdriFogMask},
     Site{kPostBuildViewParamRva, kPostBuildViewParamBytes, &SyncRightPostBuildViewParam},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad865b, kCulledBytes, &ObserveCulledView},

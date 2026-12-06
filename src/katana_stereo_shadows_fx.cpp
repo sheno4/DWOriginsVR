@@ -1,7 +1,10 @@
 #include "katana_stereo_state.hpp"
 
 #include "katana_eye_bindings.hpp"
+#include "katana_stereo.hpp"
 #include "log.hpp"
+
+#include <windows.h>
 
 #include <array>
 #include <cmath>
@@ -10,6 +13,30 @@
 
 namespace dwvr::stock_stereo_detail {
 namespace {
+
+thread_local std::uintptr_t rearmShadowSingleton{};
+thread_local std::uint64_t rearmShadowFrameSerial{};
+thread_local std::array<std::uint32_t, 2> eyeWorldShadowKeys{};
+thread_local std::array<bool, 2> eyeWorldShadowKeyInit{};
+thread_local std::array<const void*, 2> lastVolFogStates{};
+SRWLOCK sunProjLock = SRWLOCK_INIT;
+KatanaSunProjBank sunProjBank{};
+
+std::optional<float> ActiveStereoEyeAspect() noexcept {
+    const auto& work = recording;
+    if (!work.pair) {
+        return std::nullopt;
+    }
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const auto* view = work.pair->views[eye];
+    if (!view) {
+        return std::nullopt;
+    }
+    constexpr std::size_t kCameraAspectOffset = 0x14c;
+    const float aspect = Read<float>(view, kCameraAspectOffset);
+    return (std::isfinite(aspect) && aspect >= 0.25f && aspect <= 4.0f) ? std::optional<float>{aspect}
+                                                                        : std::nullopt;
+}
 
 void FixRightShadowCascadeCache(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
@@ -67,16 +94,191 @@ void InvalidateSharedStaticShadowCache(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RearmShadowGlobalReset(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || !ctx.rcx) {
+        return;
+    }
+    // 0xCBB5C0 checks global singleton [0x143C163B8]+0x1d and clears it to 0
+    // after resetting shadow cascades on the left eye, starving the right eye.
+    constexpr std::size_t kPendingResetOffset = 0x1d;
+    const auto serial = recording.pair->frameSerial;
+    if (recording.slot == 0) {
+        if (ReadAt<std::uint8_t>(ctx.rcx + kPendingResetOffset) != 0) {
+            rearmShadowSingleton = ctx.rcx;
+            rearmShadowFrameSerial = serial;
+        }
+    } else if (recording.slot == kKatanaStereoRightSlot && serial != 0 &&
+               rearmShadowFrameSerial == serial && ctx.rcx == rearmShadowSingleton) {
+        constexpr std::uint8_t kPending = 1;
+        std::memcpy(reinterpret_cast<void*>(ctx.rcx + kPendingResetOffset), &kPending, sizeof(kPending));
+        rearmShadowFrameSerial = 0;
+        if (FirstReport(Stage::ShadowGlobalResetRearmed)) {
+            Log("Katana re-armed the global shadow cascade reset flag for the native right eye.");
+        }
+    }
+}
+
+void IsolateWorldShadowKey(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || !ctx.rbx || !gameImage) {
+        return;
+    }
+    // 0xCB752C compares [rbx+0xdb8] against one function-static key at
+    // 0x3C42744 shared across eyes, causing the right eye to skip cascade
+    // invalidation whenever the left eye just updated the static key.
+    constexpr std::size_t kSharedShadowKeyRva = 0x3c42744;
+    constexpr std::size_t kRendererShadowKeyOffset = 0xdb8;
+    const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const auto currentKey = ReadAt<std::uint32_t>(ctx.rbx + kRendererShadowKeyOffset);
+    const std::uint32_t previousKey = eyeWorldShadowKeyInit[eye] ? eyeWorldShadowKeys[eye] : (currentKey ^ 1u);
+    auto* sharedKey = const_cast<std::byte*>(gameImage + kSharedShadowKeyRva);
+    std::memcpy(sharedKey, &previousKey, sizeof(previousKey));
+    eyeWorldShadowKeys[eye] = currentKey;
+    eyeWorldShadowKeyInit[eye] = true;
+    if (FirstReport(Stage::WorldShadowKeyIsolated)) {
+        Log("Katana isolated the static world-shadow invalidation key per stereo eye.");
+    }
+}
+
+void SupplyVolFogRightSkyLight(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot ||
+        static_cast<std::uint32_t>(ctx.rbx) != kKatanaStereoRightSlot || ctx.r12 != 0 ||
+        reinterpret_cast<const void*>(ctx.rsi) != work.scene.package) {
+        return;
+    }
+    // 0x1ED1790 aborts the entire volumetric fog pass if total light count == 0.
+    // Supply slot 0's directional light when slot 6 has none yet.
+    const auto* sunEntry = Read<const void*>(work.pair->views[0], kSkyLight);
+    if (HasSkyLight(sunEntry)) {
+        ctx.r12 = Read<std::uintptr_t>(sunEntry, 8);
+        if (FirstReport(Stage::VolFogRightSkyLight)) {
+            Log("Katana supplied the primary directional light to right-eye VolumetricFog.");
+        }
+    }
+}
+
+void EnableVolFogRightPointShadow(SafetyHookContext& ctx) noexcept {
+    if (recording.pair && recording.slot == kKatanaStereoRightSlot &&
+        static_cast<std::uint32_t>(ctx.rax) == kKatanaStereoRightSlot) {
+        // 0x1CAB6E0 disables point-light shadows in VolumetricFog for slots 1..15.
+        ctx.rax = 0;
+        if (FirstReport(Stage::VolFogRightSubLightSlot)) {
+            Log("Katana enabled right-eye point-light shadows in VolumetricFog.");
+        }
+    }
+}
+
 void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
     if (!recording.pair) {
         return;
     }
-    // VolumetricFogScatter shares one 3D froxel history buffer and one previous
-    // ViewProjection across both eyes. Apply the engine's own camera-cut
-    // sentinel (-1.0f in xmm12) to prevent cross-eye temporal ghosting.
-    ctx.xmm12.f32[0] = -1.0f;
-    if (FirstReport(Stage::VolumetricFogStereoFresh)) {
-        Log("Katana disabled cross-eye volumetric fog temporal history blending.");
+    const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const auto* statePtr = reinterpret_cast<const void*>(ctx.r14);
+    lastVolFogStates[eye] = statePtr;
+    const bool sharedBetweenEyes =
+        !statePtr ||
+        (lastVolFogStates[0] != nullptr && lastVolFogStates[1] != nullptr && lastVolFogStates[0] == lastVolFogStates[1]);
+    if (sharedBetweenEyes) {
+        // VolumetricFogScatter shares a single 3D froxel history volume here.
+        // Apply the engine's camera-cut sentinel (-1.0f in xmm12) to avoid ghosting.
+        ctx.xmm12.f32[0] = -1.0f;
+        if (FirstReport(Stage::VolumetricFogStereoFresh)) {
+            Log("Katana disabled cross-eye volumetric fog temporal history blending.");
+        }
+    } else if (lastVolFogStates[0] && lastVolFogStates[1] && FirstReport(Stage::VolFogSeparateStateKept)) {
+        Log("Katana confirmed private per-eye volumetric fog history volumes; native temporal accumulation preserved.");
+    }
+}
+
+void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || recording.slot != kKatanaStereoRightSlot || !ctx.rbp || !ctx.r14 || !gameImage) {
+        return;
+    }
+    // 0x1F9C415 gates the [r14+0x130]==2 OldEffect VFX pass on slot == 0 only.
+    // Skip straight to 0x1F9C424 without disturbing rdi (0) or [rbp-0x68].
+    if (ReadAt<std::uint32_t>(ctx.rbp - 0x68) == kKatanaStereoRightSlot &&
+        ReadAt<std::uint32_t>(ctx.r14 + 0x130) == 2u) {
+        ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + 0x1f9c424);
+        if (FirstReport(Stage::OldEffectRightSlot)) {
+            Log("Katana enabled slot-6 right-eye execution for OldEffect VFX pass.");
+        }
+    }
+}
+
+void FixApplyAspect(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.applyEyes == 0 || !ctx.rbp ||
+        ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
+        return;
+    }
+    const auto aspect = ActiveStereoEyeAspect();
+    if (!aspect) {
+        return;
+    }
+    const auto rtWidth = ReadAt<std::uint32_t>(ctx.rbp + 0x1f88);
+    const auto rtHeight = ReadAt<std::uint32_t>(ctx.rbp + 0x1f8c);
+    if (rtWidth == 0 || rtHeight == 0) {
+        return;
+    }
+    const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
+    const float current = ReadAt<float>(ctx.rbp - 0x0c);
+    // Replace only the RT_w/RT_h viewport-aspect mode (eax == 2), leaving
+    // constant modes (1.0f / 3.333f) intact.
+    if (std::fabs(current - rtAspect) <= 1.0e-4f) {
+        const float value = *aspect;
+        std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x0c), &value, sizeof(value));
+        if (FirstReport(Stage::ApplyAspectFixed)) {
+            Log("Katana matched Apply post-process aspect parameter (0x6e) to the VR eye aspect.");
+        }
+    }
+}
+
+void FixGlareHardcodedAspect(SafetyHookContext& ctx) noexcept {
+    const auto aspect = ActiveStereoEyeAspect();
+    if (!aspect) {
+        return;
+    }
+    constexpr float kSixteenByNine = 16.0f / 9.0f;
+    if (std::fabs(ctx.xmm0.f32[0] - kSixteenByNine) <= 1.0e-4f) {
+        ctx.xmm0.f32[0] = *aspect;
+        if (FirstReport(Stage::GlareAspectFixed)) {
+            Log("Katana replaced hardcoded 16:9 glare/lens-flare aspect ratio with the VR eye aspect.");
+        }
+    }
+}
+
+void IsolateSunProjPosHistory(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || !ctx.rdi || !ctx.rsi || !ctx.rsp) {
+        return;
+    }
+    const auto frameOwner = ReadAt<std::uintptr_t>(ctx.rsp + 0x38);
+    if (!frameOwner) {
+        return;
+    }
+    const auto currentFrame = ReadAt<std::uint32_t>(frameOwner + 0x1cd0);
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+
+    auto liveLastFrame = ReadAt<std::uint32_t>(ctx.rdi + 0x54);
+    std::array<std::byte, 64> livePrevVP{};
+    std::array<std::byte, 64> liveCurVP{};
+    std::array<std::byte, 64> incomingVP{};
+    std::memcpy(livePrevVP.data(), reinterpret_cast<const void*>(ctx.rdi + 0x60), livePrevVP.size());
+    std::memcpy(liveCurVP.data(), reinterpret_cast<const void*>(ctx.rdi + 0xa0), liveCurVP.size());
+    std::memcpy(incomingVP.data(), reinterpret_cast<const void*>(ctx.rsi), incomingVP.size());
+
+    AcquireSRWLockExclusive(&sunProjLock);
+    const bool switched =
+        sunProjBank.SwitchEye(ctx.rdi, eye, currentFrame, incomingVP, liveLastFrame, livePrevVP, liveCurVP);
+    ReleaseSRWLockExclusive(&sunProjLock);
+    if (!switched) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rdi + 0x54), &liveLastFrame, sizeof(liveLastFrame));
+    std::memcpy(reinterpret_cast<void*>(ctx.rdi + 0x60), livePrevVP.data(), livePrevVP.size());
+    std::memcpy(reinterpret_cast<void*>(ctx.rdi + 0xa0), liveCurVP.data(), liveCurVP.size());
+    if (FirstReport(Stage::SunProjPosIsolated)) {
+        Log("Katana isolated per-eye temporal ViewProjection history for sun-glare/lens-flare passes.");
     }
 }
 
@@ -304,6 +506,39 @@ constexpr std::uint8_t kSpotShadowSlot[]{
 constexpr std::uint8_t kWorldShadowUpdateBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
 };
+constexpr std::uint8_t kShadowGlobalObjBytes[]{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+};
+constexpr std::uint8_t kWorldShadowKeyBytes[]{
+    0x8b, 0x05, 0x12, 0xb2, 0xf8, 0x02, 0x39, 0x83, 0xb8, 0x0d, 0x00, 0x00, 0x74, 0x3a,
+};
+constexpr std::uint8_t kVolFogSkyLightBytes[]{
+    0x4c, 0x8b, 0xac, 0x24, 0x10, 0x01, 0x00, 0x00, 0x0f, 0x57, 0xf6, 0x4c, 0x89, 0x64, 0x24, 0x38,
+};
+constexpr std::uint8_t kVolFogHelperSlotBytes[]{
+    0xff, 0xc8, 0x83, 0xf8, 0x0e, 0x76, 0x0d, 0x48, 0x85, 0xc9, 0x74, 0x08, 0x8b, 0x81,
+};
+constexpr std::uint8_t kOldEffectSlot0Bytes[]{
+    0x39, 0x7d, 0x98, 0x75, 0x39, 0x41, 0x83, 0xbe, 0x30, 0x01, 0x00, 0x00, 0x02, 0x75, 0x2f,
+};
+constexpr std::uint8_t kApplyAspectBytes[]{
+    0x48, 0x8b, 0x4d, 0x78, 0x4c, 0x8d, 0x45, 0xf4, 0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,
+};
+constexpr std::uint8_t kLensFlareAspectBytes[]{
+    0x48, 0x89, 0x85, 0xa0, 0x02, 0x00, 0x00, 0x33, 0xc0, 0xf3, 0x0f, 0x11, 0x85, 0x58, 0x02, 0x00, 0x00,
+};
+constexpr std::uint8_t kGlare2AspectBytes[]{
+    0x4c, 0x8b, 0xf1, 0x48, 0x89, 0x44, 0x24, 0x40, 0x48, 0x89, 0x44, 0x24, 0x48, 0x48, 0x89, 0x44,
+};
+constexpr std::uint8_t kGlare3AspectBytes[]{
+    0x48, 0x8d, 0x05, 0x7a, 0x9a, 0xc8, 0x00, 0x48, 0x89, 0x44, 0x24, 0x30, 0x4c, 0x8b, 0xea,
+};
+constexpr std::uint8_t kGlare4AspectBytes[]{
+    0x48, 0x89, 0x8d, 0x68, 0x04, 0x00, 0x00, 0x33, 0xc9, 0xf3, 0x0f, 0x11, 0x85, 0xc8, 0x03, 0x00, 0x00,
+};
+constexpr std::uint8_t kSunProjPosEnterBytes[]{
+    0x48, 0x8b, 0x44, 0x24, 0x38, 0x8b, 0x80, 0xd0, 0x1c, 0x00, 0x00, 0x39, 0x47, 0x54,
+};
 constexpr std::uint8_t kVolumetricFogHistory1Bytes[]{
     0x48, 0x83, 0x7b, 0x28, 0x00, 0x75, 0x07, 0x32, 0xc0, 0xe9, 0xa5, 0x02, 0x00, 0x00, 0x0f, 0x28,
 };
@@ -320,10 +555,21 @@ constexpr std::uint8_t kMeshletHiZSlotBytes[]{
 constexpr std::array kShadowFxSites{
     Site{0x1ef1433, kShadowCascadeCacheOob, &FixRightShadowCascadeCache},
     Site{0xcb7450, kWorldShadowUpdateBytes, &InvalidateSharedStaticShadowCache},
+    Site{0xcbb5c0, kShadowGlobalObjBytes, &RearmShadowGlobalReset},
+    Site{0xcb752c, kWorldShadowKeyBytes, &IsolateWorldShadowKey},
     Site{0x1a6ac70, kPointShadowSlot, &EnableRightSubLightShadow},
     Site{0x1a6acd0, kSpotShadowSlot, &EnableRightSubLightShadow},
+    Site{0x1ed182d, kVolFogSkyLightBytes, &SupplyVolFogRightSkyLight},
+    Site{0x1cab78b, kVolFogHelperSlotBytes, &EnableVolFogRightPointShadow},
     Site{0x2661c2f, kVolumetricFogHistory1Bytes, &DisableVolumetricFogCrossEyeHistory},
     Site{0x2662214, kVolumetricFogHistory2Bytes, &DisableVolumetricFogCrossEyeHistory},
+    Site{0x1f9c415, kOldEffectSlot0Bytes, &EnableRightOldEffectPass},
+    Site{0x1fd2757, kApplyAspectBytes, &FixApplyAspect},
+    Site{0x28942a4, kLensFlareAspectBytes, &FixGlareHardcodedAspect},
+    Site{0x28a0e31, kGlare2AspectBytes, &FixGlareHardcodedAspect},
+    Site{0x28a79d7, kGlare3AspectBytes, &FixGlareHardcodedAspect},
+    Site{0x28af574, kGlare4AspectBytes, &FixGlareHardcodedAspect},
+    Site{0x28969d9, kSunProjPosEnterBytes, &IsolateSunProjPosHistory},
     Site{0x1cac166, kMeshletResolveLodSlotBytes, &MaskMeshletResolveLodSlot},
     Site{0x1cac6c1, kMeshletHiZSlotBytes, &MaskMeshletHiZSlot},
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},

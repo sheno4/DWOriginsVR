@@ -13,10 +13,11 @@ namespace {
 
 using namespace native_views_detail;
 
-struct RenderedCameraHistory {
-    std::uintptr_t scene{};
+struct CompletedPairRecord {
+    KatanaNativeViewPair pair;
     std::uint64_t trackingOrigin{};
-    std::array<std::byte, KatanaCameraBasis{}.size() - kCameraPayload> camera{};
+    std::array<KatanaCameraPayload, 2> eyeCameras{};
+    bool hasEyeCameras{};
 };
 
 enum class HandoffStage : std::uint32_t {
@@ -28,15 +29,33 @@ enum class HandoffStage : std::uint32_t {
 
 std::atomic<std::uint32_t> reportedHandoffStages{};
 std::atomic<std::uint32_t> reportedRegStages{};
-std::array<std::optional<KatanaNativeViewPair>, 4> completedPairs{};
+std::array<std::optional<CompletedPairRecord>, 4> completedPairs{};
 std::size_t nextCompletedPair{};
 std::uint64_t highestRequestedSerial{};
 std::uint64_t minValidSerial{1};
-std::array<RenderedCameraHistory, 2> renderedCameraHistory{};
+KatanaCommittedCameraHistory committedCameraHistory{};
 std::array<KatanaScenePackage, 16> preparedScenes{};
 std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> statPackagesMissing{};
 std::uint64_t nextSceneEpoch{};
+
+void CommitClaimedPairLocked(const CompletedPairRecord& record) noexcept {
+    if (!record.hasEyeCameras || !record.pair.package || !record.pair.scene) {
+        return;
+    }
+    const auto sceneAddress = reinterpret_cast<std::uintptr_t>(record.pair.scene);
+    auto* packageBytes = const_cast<std::byte*>(static_cast<const std::byte*>(record.pair.package));
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        const std::uint32_t slot = eye == 0 ? 0u : kKatanaStereoRightSlot;
+        const auto offset = slot * kCameraHistoryStride;
+        KatanaCameraPayload previous{};
+        KatanaCameraPayload older{};
+        committedCameraHistory.CommitClaimed(eye, sceneAddress, record.trackingOrigin,
+                                             record.eyeCameras[eye], previous, older);
+        std::memcpy(packageBytes + kPackageCameraHistory + offset, previous.data(), previous.size());
+        std::memcpy(packageBytes + kPackageOlderCameraHistory + offset, older.data(), older.size());
+    }
+}
 
 bool FirstHandoffReport(HandoffStage stage) noexcept {
     const auto bit = 1u << static_cast<std::uint32_t>(stage);
@@ -49,6 +68,8 @@ namespace native_views_detail {
 
 std::atomic<bool> ready{false};
 std::atomic<std::uintptr_t> selectedScene{};
+std::atomic<std::uintptr_t> inFlightStereoScene{};
+std::atomic<std::uintptr_t> inFlightStereoPackage{};
 HMODULE imageModule{};
 SRWLOCK handoff = SRWLOCK_INIT;
 std::optional<Request> pending;
@@ -63,6 +84,19 @@ HMODULE GetNativeViewImage() noexcept {
     return imageModule;
 }
 
+void MarkInFlightStereoPackage(std::uintptr_t scene, std::uintptr_t package) noexcept {
+    inFlightStereoScene.store(scene, std::memory_order_release);
+    inFlightStereoPackage.store(package, std::memory_order_release);
+}
+
+void ClearInFlightStereoPackage(std::uintptr_t package) noexcept {
+    if (!package) {
+        return;
+    }
+    std::uintptr_t expected = package;
+    inFlightStereoPackage.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+}
+
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
     if (!ready.load(std::memory_order_acquire) || !scene || selectedScene.load(std::memory_order_acquire) != scene ||
         (Read<std::uint32_t>(scene + kBuiltSlots) & kEyeMask) != kEyeMask) {
@@ -72,10 +106,15 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
     if (!packageAddress) {
         return false;
     }
-    // PostBuild_1D00DE0 runs inside the active view job before FinishJob publishes
-    // the package into preparedScenes. Recognize the live in-progress stereo pair.
+    // PostBuild_1D00DE0 and worker-thread scene/light/geometry registrations run
+    // concurrently across threads while the active view job is still in flight,
+    // before FinishJob publishes the package into preparedScenes.
     if (job.stack && job.scene == scene && job.captureRequested && job.package == packageAddress &&
         job.views[0] && job.views[1]) {
+        return true;
+    }
+    if (inFlightStereoScene.load(std::memory_order_acquire) == scene &&
+        inFlightStereoPackage.load(std::memory_order_acquire) == packageAddress) {
         return true;
     }
     const auto* package = reinterpret_cast<const void*>(packageAddress);
@@ -86,7 +125,13 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
         return entry.stereoViewsReady && entry.package == package && entry.scene == reinterpret_cast<const void*>(scene);
     });
     ReleaseSRWLockShared(&handoff);
-    return matches;
+    if (matches) {
+        return true;
+    }
+    const auto leftView = Read<std::uintptr_t>(packageAddress + kViewSlots);
+    const auto rightView = Read<std::uintptr_t>(packageAddress + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot);
+    return leftView != 0 && rightView != 0 && leftView != rightView &&
+           Read<float>(leftView + 0x144) == 250000.0f && Read<float>(rightView + 0x144) == 250000.0f;
 }
 
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept {
@@ -109,31 +154,34 @@ bool FirstRegistrationReport(RegistrationStage stage) noexcept {
 }
 
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept {
+    if (!job.request || eye >= 2) {
+        return;
+    }
+    const auto origin = job.request->frame.trackingOrigin;
+    KatanaCameraPayload current{};
+    std::memcpy(current.data(), view + kCameraPayload, current.size());
+    job.eyeCameraPayloads[eye] = current;
+    job.eyeCameraMask |= 1u << eye;
+    job.eyeTrackingOrigin = origin;
+
     if (!(job.historyWrites & (1u << slot))) {
         return;
     }
     const auto offset = slot * kCameraHistoryStride;
     auto* scene = reinterpret_cast<std::byte*>(job.scene);
     auto* package = reinterpret_cast<std::byte*>(job.package);
-    auto* previous = package + kPackageCameraHistory + offset;
-    const auto* current = view + kCameraPayload;
-    const auto origin = job.request->frame.trackingOrigin;
-    AcquireSRWLockExclusive(&handoff);
-    auto& saved = renderedCameraHistory[eye];
-    const auto size = saved.camera.size();
-    // Katana has already rolled its two history records. Preserve that
-    // timing when its previous pose belongs to this eye and tracking space.
-    if (saved.scene != job.scene || saved.trackingOrigin != origin ||
-        std::memcmp(previous, saved.camera.data(), size) != 0) {
-        std::memcpy(previous, current, size);
-        std::memcpy(package + kPackageOlderCameraHistory + offset, current, size);
-        std::memcpy(scene + kSceneOlderCameraHistory + offset, current, size);
-    }
-    std::memcpy(scene + kSceneCameraHistory + offset, current, size);
-    std::memcpy(saved.camera.data(), current, size);
-    saved.scene = job.scene;
-    saved.trackingOrigin = origin;
-    ReleaseSRWLockExclusive(&handoff);
+    KatanaCameraPayload previous{};
+    KatanaCameraPayload older{};
+    AcquireSRWLockShared(&handoff);
+    committedCameraHistory.ResolvePrevious(eye, job.scene, origin, current, previous, older);
+    ReleaseSRWLockShared(&handoff);
+
+    // Seed the package's previous-frame camera history from the last ACTUALLY
+    // claimed/rendered stereo frame (never from speculative unrendered view jobs).
+    std::memcpy(package + kPackageCameraHistory + offset, previous.data(), previous.size());
+    std::memcpy(package + kPackageOlderCameraHistory + offset, older.data(), older.size());
+    std::memcpy(scene + kSceneOlderCameraHistory + offset, older.data(), older.size());
+    std::memcpy(scene + kSceneCameraHistory + offset, current.data(), current.size());
     if (FirstHandoffReport(eye == 0 ? HandoffStage::LeftEyeCameraHistory : HandoffStage::RightEyeCameraHistory)) {
         Log(eye == 0 ? "Katana camera history stored the rendered left OpenXR eye pose."
                      : "Katana camera history stored the rendered right OpenXR eye pose.");
@@ -168,10 +216,15 @@ bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_un
     const auto jobSerial = job.captureRequested && job.request ? job.request->frame.serial : 0u;
     currentRequest = jobSerial != 0 && jobSerial >= minValidSerial;
     if (currentRequest && stereoViewsReady) {
-        const KatanaNativeViewPair produced{jobSerial, epoch, scene, framePackage, job.views};
+        const CompletedPairRecord produced{
+            KatanaNativeViewPair{jobSerial, epoch, scene, framePackage, job.views},
+            job.eyeTrackingOrigin,
+            job.eyeCameraPayloads,
+            (job.eyeCameraMask & 3u) == 3u,
+        };
         bool replaced = false;
         for (auto& entry : completedPairs) {
-            if (entry && entry->package == framePackage) {
+            if (entry && entry->pair.package == framePackage) {
                 entry = produced;
                 replaced = true;
                 break;
@@ -274,8 +327,9 @@ std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSer
     std::optional<KatanaNativeViewPair> result;
     AcquireSRWLockExclusive(&handoff);
     for (auto& entry : completedPairs) {
-        if (entry && entry->frameSerial == frameSerial && entry->package == package) {
-            result = entry;
+        if (entry && entry->pair.frameSerial == frameSerial && entry->pair.package == package) {
+            CommitClaimedPairLocked(*entry);
+            result = entry->pair;
             entry.reset();
             break;
         }
@@ -290,15 +344,16 @@ std::optional<KatanaNativeViewPair> TakeKatanaNativeViewsForPackage(const void* 
     }
     std::optional<KatanaNativeViewPair> result;
     AcquireSRWLockExclusive(&handoff);
-    std::optional<KatanaNativeViewPair>* best{};
+    std::optional<CompletedPairRecord>* best{};
     for (auto& entry : completedPairs) {
-        if (entry && entry->package == package &&
-            (!best || entry->frameSerial > (*best)->frameSerial)) {
+        if (entry && entry->pair.package == package &&
+            (!best || entry->pair.frameSerial > (*best)->pair.frameSerial)) {
             best = &entry;
         }
     }
     if (best) {
-        result = *best;
+        CommitClaimedPairLocked(**best);
+        result = (*best)->pair;
         best->reset();
     }
     ReleaseSRWLockExclusive(&handoff);

@@ -118,6 +118,27 @@ void RegisterRightWorld(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void MirrorRightWorldOpacity(SafetyHookContext& ctx) noexcept {
+    if (!ctx.rbx || !ctx.rbp) {
+        return;
+    }
+    // WorldTraversal reads a 16-float per-view-slot opacity/fade array at
+    // [rbx + 0xa8 + slot * 4]. Camera-proximity and gameplay hiding fade slot 0
+    // to 0.0f while leaving slot 6 at 1.0f, causing extra right-eye models.
+    constexpr std::size_t kSlotOpacityArrayOffset = 0xa8;
+    const auto leftAddr = ctx.rbx + kSlotOpacityArrayOffset;
+    const auto rightAddr = ctx.rbx + kSlotOpacityArrayOffset + kKatanaStereoRightSlot * sizeof(float);
+    const auto leftOpacity = Read<float>(leftAddr);
+    const auto rightOpacity = Read<float>(rightAddr);
+    if (leftOpacity == rightOpacity || !HasPreparedStereoViews(Read<std::uintptr_t>(ctx.rbp + 0x70))) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(rightAddr), &leftOpacity, sizeof(leftOpacity));
+    if (FirstRegistrationReport(RegistrationStage::WorldOpacityParity)) {
+        Log("Katana mirrored per-view-slot object opacity from slot 0 to slot 6 in WorldTraversal.");
+    }
+}
+
 void RegisterRightStaticTerrain(SafetyHookContext& ctx) noexcept {
     const auto mask = static_cast<std::uint32_t>(ctx.r12);
     const auto image = reinterpret_cast<std::uintptr_t>(GetNativeViewImage());
@@ -246,6 +267,7 @@ constexpr std::uint8_t kCameraFxRegBytes[]{0x41, 0xff, 0x52, 0x30, 0xf3, 0x0f, 0
 
 // World traversal, static terrain, lights, and early frustum-cull checks.
 constexpr std::uint8_t kWorldRegBytes[]{0x8b, 0x85, 0x88, 0x3b, 0x00, 0x00, 0x89, 0x85, 0x0c, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kWorldOpacityBytes[]{0xf3, 0x0f, 0x10, 0x83, 0xa8, 0x00, 0x00, 0x00, 0x4c, 0x8d, 0x8d, 0x08, 0x02, 0x00, 0x00};
 constexpr std::uint8_t kStaticTerrainMaskBytes[]{0x45, 0x85, 0xe4, 0x0f, 0x84, 0x6f, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kSceneLightMaskBytes[]{0x4d, 0x8d, 0x4d, 0x18, 0x0f, 0x84, 0x8e, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kDirectionalMaskBytes[]{0x4d, 0x8d, 0x47, 0x18, 0x0f, 0x84, 0xdc, 0x00, 0x00, 0x00};
@@ -307,6 +329,7 @@ constexpr std::array kRegistrationSites{
     Site{0x19eb99c, kCameraFxRegBytes, &RegisterRightPlaceables},
     // World traversal, static terrain, lights, early frustum checks.
     Site{0x19c7042, kWorldRegBytes, &RegisterRightWorld},
+    Site{0x19c70a8, kWorldOpacityBytes, &MirrorRightWorldOpacity},
     Site{0x1f554de, kStaticTerrainMaskBytes, &RegisterRightStaticTerrain},
     Site{0x1d04b30, kSceneLightMaskBytes, &RegisterRightLightsRcx},
     Site{0x1dfe097, kDirectionalMaskBytes, &RegisterRightLightsRbx},

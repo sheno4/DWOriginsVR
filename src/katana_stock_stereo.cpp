@@ -550,14 +550,23 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
                           work.skyRayOpticsEyes, work.skyDomeOpticsEyes, work.skyResults[0], work.skyResults[1],
                           work.skyCompositeEyes, static_cast<unsigned>(sharedHistory));
             Log(message);
+            const auto lightCount = [](const std::byte* view, std::size_t listOffset) {
+                const auto* list = Read<const void*>(view, listOffset);
+                return list ? Read<std::uint32_t>(list, 0xf4) : 0u;
+            };
             std::snprintf(message, sizeof(message),
                           "Katana stereo scene=%u parity (L/R): entries=%u/%u shadowType=%u/%u shadowGroup=%u/%u "
-                          "terrain=%#x/%#x subMask=%#x/%#x.",
+                          "terrain=%#x/%#x subMask=%#x/%#x skyLight=%u/%u hdriFog=%#x/%#x pt=%u/%u spot=%u/%u.",
                           rev, worldEntries(left), worldEntries(right),
                           Read<std::uint32_t>(left, 0xe10), Read<std::uint32_t>(right, 0xe10),
                           Read<std::uint32_t>(left, 0xdcc), Read<std::uint32_t>(right, 0xdcc),
                           terrain(left), terrain(right),
-                          ViewSubsystemMask(left), ViewSubsystemMask(right));
+                          ViewSubsystemMask(left), ViewSubsystemMask(right),
+                          static_cast<unsigned>(HasSkyLight(Read<const void*>(left, kSkyLight))),
+                          static_cast<unsigned>(HasSkyLight(Read<const void*>(right, kSkyLight))),
+                          Read<std::uint32_t>(left, 0x3a7c), Read<std::uint32_t>(right, 0x3a7c),
+                          lightCount(left, 0x3c78), lightCount(right, 0x3c78),
+                          lightCount(left, 0x3c80), lightCount(right, 0x3c80));
             Log(message);
         }
         if ((work.dlssViewports[0] || work.dlssViewports[1]) && FirstReport(Stage::DlssViewports)) {

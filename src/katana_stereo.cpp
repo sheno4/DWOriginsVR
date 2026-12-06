@@ -458,6 +458,123 @@ bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
     return true;
 }
 
+bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,
+                                           std::span<const std::byte> b,
+                                           float jitterTolerance) noexcept {
+    if (a.size() < sizeof(XMFLOAT4X4) || b.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(jitterTolerance) || jitterTolerance < 0.0f) {
+        return false;
+    }
+    std::array<float, 16> lhs{};
+    std::array<float, 16> rhs{};
+    std::memcpy(lhs.data(), a.data(), sizeof(lhs));
+    std::memcpy(rhs.data(), b.data(), sizeof(rhs));
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i])) {
+            return false;
+        }
+        const float tol = (i == 8 || i == 9) ? jitterTolerance : 1.0e-5f;
+        if (std::fabs(lhs[i] - rhs[i]) > tol) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void KatanaCommittedCameraHistory::ResolvePrevious(std::size_t eye, std::uintptr_t scene,
+                                                   std::uint64_t trackingOrigin,
+                                                   const KatanaCameraPayload& current,
+                                                   KatanaCameraPayload& outPrevious,
+                                                   KatanaCameraPayload& outOlder) const noexcept {
+    if (eye < eyes_.size() && eyes_[eye].valid && eyes_[eye].scene == scene &&
+        eyes_[eye].trackingOrigin == trackingOrigin) {
+        outPrevious = eyes_[eye].current;
+        outOlder = eyes_[eye].older;
+        return;
+    }
+    outPrevious = current;
+    outOlder = current;
+}
+
+void KatanaCommittedCameraHistory::CommitClaimed(std::size_t eye, std::uintptr_t scene,
+                                                 std::uint64_t trackingOrigin,
+                                                 const KatanaCameraPayload& claimed,
+                                                 KatanaCameraPayload& outPrevious,
+                                                 KatanaCameraPayload& outOlder) noexcept {
+    ResolvePrevious(eye, scene, trackingOrigin, claimed, outPrevious, outOlder);
+    if (eye < eyes_.size()) {
+        auto& entry = eyes_[eye];
+        entry.older = outPrevious;
+        entry.current = claimed;
+        entry.scene = scene;
+        entry.trackingOrigin = trackingOrigin;
+        entry.valid = true;
+    }
+}
+
+void KatanaCommittedCameraHistory::Reset() noexcept {
+    eyes_ = {};
+}
+
+bool KatanaSunProjBank::SwitchEye(std::uintptr_t objectKey, std::size_t eye, std::uint32_t currentFrame,
+                                  std::span<const std::byte, 64> incomingViewProj,
+                                  std::uint32_t& liveLastFrame,
+                                  std::span<std::byte, 64> livePrevViewProj,
+                                  std::span<std::byte, 64> liveCurViewProj) noexcept {
+    if (!objectKey || eye >= 2) {
+        return false;
+    }
+    Slot* slot = nullptr;
+    for (auto& candidate : slots_) {
+        if (candidate.key == objectKey) {
+            slot = &candidate;
+            break;
+        }
+    }
+    if (!slot) {
+        for (auto& candidate : slots_) {
+            if (candidate.key == 0) {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = &slots_[nextEvict_];
+            nextEvict_ = (nextEvict_ + 1) % slots_.size();
+        }
+        *slot = {};
+        slot->key = objectKey;
+    }
+    if (slot->hasActiveEye && slot->activeEye != eye) {
+        auto& prevEye = slot->eyes[slot->activeEye];
+        prevEye.lastFrame = liveLastFrame;
+        std::memcpy(prevEye.prevViewProj.data(), livePrevViewProj.data(), prevEye.prevViewProj.size());
+        std::memcpy(prevEye.curViewProj.data(), liveCurViewProj.data(), prevEye.curViewProj.size());
+        prevEye.initialized = true;
+    }
+    auto& targetEye = slot->eyes[eye];
+    if (targetEye.initialized) {
+        liveLastFrame = targetEye.lastFrame;
+        std::memcpy(livePrevViewProj.data(), targetEye.prevViewProj.data(), targetEye.prevViewProj.size());
+        std::memcpy(liveCurViewProj.data(), targetEye.curViewProj.data(), targetEye.curViewProj.size());
+    } else if (slot->hasActiveEye && slot->activeEye != eye) {
+        // First time this eye touches the shared object: seed cur/prev with this
+        // eye's own ViewProj so the first frame has zero cross-eye disparity jump.
+        liveLastFrame = currentFrame - 1u;
+        std::memcpy(livePrevViewProj.data(), incomingViewProj.data(), incomingViewProj.size());
+        std::memcpy(liveCurViewProj.data(), incomingViewProj.data(), incomingViewProj.size());
+        targetEye.initialized = true;
+    }
+    slot->activeEye = eye;
+    slot->hasActiveEye = true;
+    return true;
+}
+
+void KatanaSunProjBank::Reset() noexcept {
+    slots_ = {};
+    nextEvict_ = 0;
+}
+
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,

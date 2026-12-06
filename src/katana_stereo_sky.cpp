@@ -4,6 +4,7 @@
 #include "log.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -74,7 +75,8 @@ void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
     constexpr std::size_t projectionSize = 16 * sizeof(float);
     auto* localCamera = reinterpret_cast<std::byte*>(ctx.rcx);
     if (!view || view != View(work.scene.package, slot) ||
-        std::memcmp(localCamera + projection, view + projection, projectionSize) != 0) {
+        !MatchesKatanaProjectionIgnoringJitter({localCamera + projection, projectionSize},
+                                               {view + projection, projectionSize})) {
         return;
     }
     // Keep the eye's basis and frustum. The camera update can reconstruct
@@ -183,6 +185,35 @@ void PreserveBattleSkyDomeShifted(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void PreserveHorizonClipUp(SafetyHookContext& ctx, std::ptrdiff_t copiedUpOffset) noexcept {
+    if (!recording.pair || !ctx.rbp) {
+        return;
+    }
+    // 0x267C890 copies the eye camera onto the stack then overwrites xmm2 with
+    // hardcoded (0,1,0,0) before LookAt, stripping headset roll from horizon /
+    // water / fog scissor-clip calculations. Restore the copied camera's real up.
+    const auto up = ReadAt<std::array<float, 4>>(ctx.rbp + copiedUpOffset);
+    const float lenSq = up[0] * up[0] + up[1] * up[1] + up[2] * up[2];
+    if (!std::isfinite(lenSq) || lenSq < 0.5f || lenSq > 1.5f) {
+        return;
+    }
+    ctx.xmm2.f32[0] = up[0];
+    ctx.xmm2.f32[1] = up[1];
+    ctx.xmm2.f32[2] = up[2];
+    ctx.xmm2.f32[3] = up[3];
+    if (FirstReport(Stage::HorizonClipUpPreserved)) {
+        Log("Katana preserved headset roll in horizon/water/fog clip-line camera rebuilds.");
+    }
+}
+
+void PreserveHorizonClipUpA(SafetyHookContext& ctx) noexcept {
+    PreserveHorizonClipUp(ctx, -0x80);
+}
+
+void PreserveHorizonClipUpB(SafetyHookContext& ctx) noexcept {
+    PreserveHorizonClipUp(ctx, -0x30);
+}
+
 void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
     if (recording.skyDrawCallerStack == ctx.rsp) {
         recording.skyCameraPayload = nullptr;
@@ -228,6 +259,12 @@ constexpr std::uint8_t kBattleSkyDomeZeroBytes[]{
 constexpr std::uint8_t kBattleSkyDomeShiftBytes[]{
     0xe8, 0x82, 0x2b, 0x4e, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00, 0x48, 0x8d,
 };
+constexpr std::uint8_t kHorizonClipUpABytes[]{
+    0x0f, 0x28, 0xc8, 0x0f, 0x5c, 0x4c, 0x24, 0x70, 0x0f, 0x29, 0x55, 0x80, 0xc7, 0x85, 0xa0, 0x00,
+};
+constexpr std::uint8_t kHorizonClipUpBBytes[]{
+    0x0f, 0x28, 0xc8, 0x0f, 0x5c, 0x4d, 0xc0, 0x0f, 0x29, 0x55, 0xd0, 0xc7, 0x85, 0xf0, 0x00,
+};
 
 constexpr std::array kSkySites{
     Site{0x1ee00bb, kSkyUpdate, &ResolveRightSkyUpdate},
@@ -238,6 +275,9 @@ constexpr std::array kSkySites{
     Site{0x1edc140, kBattleSkyDomeZeroBytes, &PreserveBattleSkyDomeZeroOrigin},
     Site{0x1edc4a9, kBattleSkyDomeShiftBytes, &PreserveBattleSkyDomeShifted},
     Site{0x2616bbc, kSkyRayOptics, &PreserveSkyRayOptics},
+    Site{0x261701a, kSkyRayOptics, &PreserveSkyRayOptics},
+    Site{0x267c908, kHorizonClipUpABytes, &PreserveHorizonClipUpA},
+    Site{0x267ccb6, kHorizonClipUpBBytes, &PreserveHorizonClipUpB},
     Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
     Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
