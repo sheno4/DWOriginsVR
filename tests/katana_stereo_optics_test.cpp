@@ -1,4 +1,5 @@
 #include "katana_stereo.hpp"
+#include "xr_blit.hpp"
 
 #include <DirectXMath.h>
 
@@ -7,6 +8,10 @@
 #include <cstdio>
 #include <cstring>
 #include <numbers>
+
+namespace dwvr {
+void Log(const char*) noexcept {}
+}  // namespace dwvr
 
 namespace {
 
@@ -62,26 +67,53 @@ KatanaCameraBasis MakeNativeReverseDepthCamera(float nearPlane = 10.0f, float fa
     return cam;
 }
 
-bool TestAsymmetricUvToViewRay() {
+XMFLOAT4X4 MakeAsymmetricReverseDepthProj(const XrFovf& fov, float nearPlane = 10.0f,
+                                          float farPlane = 250000.0f) noexcept {
+    const float l = std::tan(fov.angleLeft);
+    const float r = std::tan(fov.angleRight);
+    const float b = std::tan(fov.angleDown);
+    const float t = std::tan(fov.angleUp);
+    XMFLOAT4X4 p{};
+    p._11 = 2.0f / (r - l);
+    p._22 = 2.0f / (t - b);
+    p._31 = (r + l) / (r - l);
+    p._32 = (t + b) / (t - b);
+    p._33 = nearPlane / (farPlane - nearPlane);
+    p._34 = -1.0f;
+    p._43 = (nearPlane * farPlane) / (farPlane - nearPlane);
+    return p;
+}
+
+bool TestSymmetricBoundingFrustumAndCropEquivalence() {
     auto native = MakeNativeReverseDepthCamera();
     const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    // Heavily asymmetric headset FOVs matching real Quest/VirtualDesktop lenses.
     const std::array<XrView, 2> eyes{{
         {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
-         {-52.0f * kDeg, 38.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}},
+         {-52.0f * kDeg, 38.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
         {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
-         {-38.0f * kDeg, 52.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}},
+         {-38.0f * kDeg, 52.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
     }};
-
-    // Symmetric native projection must return false (no-op).
-    std::array<float, 4> ray{};
-    if (ComputeKatanaAsymmetricUvToViewRay(std::span{native}.subspan(0xc0, sizeof(XMFLOAT4X4)), ray)) {
-        std::fprintf(stderr, "FAIL: symmetric projection should return false\n");
-        return false;
-    }
 
     const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f);
     if (!built) {
         std::fprintf(stderr, "FAIL: KatanaEyeCameras::Build failed\n");
+        return false;
+    }
+
+    // Verify ApplyKatanaEye also zeroes camera->roll (+0x150) when buffer includes it.
+    std::array<std::byte, 0x160> extendedCam{};
+    std::memcpy(extendedCam.data(), native.data(), native.size());
+    const float nonzeroRoll = 0.35f;
+    std::memcpy(extendedCam.data() + 0x150, &nonzeroRoll, sizeof(nonzeroRoll));
+    if (!ApplyKatanaEye(extendedCam, anchor, eyes[0], 100.0f)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaEye(extended) failed\n");
+        return false;
+    }
+    float clearedRoll = 1.0f;
+    std::memcpy(&clearedRoll, extendedCam.data() + 0x150, sizeof(clearedRoll));
+    if (clearedRoll != 0.0f) {
+        std::fprintf(stderr, "FAIL: camera->roll (+0x150) was not cleared: %g\n", clearedRoll);
         return false;
     }
 
@@ -91,70 +123,126 @@ bool TestAsymmetricUvToViewRay() {
             std::fprintf(stderr, "FAIL: Write(%zu) failed\n", i);
             return false;
         }
-        const auto projSpan = std::span<const std::byte>{cam}.subspan(0xc0, sizeof(XMFLOAT4X4));
-        if (!ComputeKatanaAsymmetricUvToViewRay(projSpan, ray)) {
-            std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricUvToViewRay(%zu) failed\n", i);
-            return false;
-        }
-        const float tLeft = std::tan(eyes[i].fov.angleLeft);
-        const float tRight = std::tan(eyes[i].fov.angleRight);
-        const float tTop = std::tan(eyes[i].fov.angleUp);
-        const float tBottom = std::tan(eyes[i].fov.angleDown);
+        XMFLOAT4X4 symProj{};
+        float vfov = 0.0f;
+        float aspect = 0.0f;
+        std::memcpy(&symProj, cam.data() + 0xc0, sizeof(symProj));
+        std::memcpy(&vfov, cam.data() + 0x148, sizeof(vfov));
+        std::memcpy(&aspect, cam.data() + 0x14c, sizeof(aspect));
 
-        // D3D UV: (0,0)=top-left, (1,0)=top-right, (0,1)=bottom-left, (1,1)=bottom-right
-        const auto evalX = [&](float u) { return u * ray[0] + ray[2]; };
-        const auto evalY = [&](float v) { return v * ray[1] + ray[3]; };
-        if (!Near(evalX(0.0f), tLeft) || !Near(evalX(1.0f), tRight) ||
-            !Near(evalY(0.0f), tTop) || !Near(evalY(1.0f), tBottom)) {
-            std::fprintf(stderr,
-                         "FAIL: eye %zu corners mismatch: got x=[%g,%g] y=[%g,%g], expected x=[%g,%g] y=[%g,%g]\n",
-                         i, evalX(0.0f), evalX(1.0f), evalY(0.0f), evalY(1.0f), tLeft, tRight, tTop, tBottom);
+        // Projection MUST be strictly symmetric (_31 == 0, _32 == 0) and match (vfov, aspect)
+        // exactly so Katana's Camera::BuildProjection (0x23bfcf0) and tanf(vfov/2) shaders agree.
+        if (symProj._31 != 0.0f || symProj._32 != 0.0f) {
+            std::fprintf(stderr, "FAIL: eye %zu projection is not symmetric (_31=%g _32=%g)\n",
+                         i, symProj._31, symProj._32);
+            return false;
+        }
+        const float rebuiltTanY = std::tan(vfov * 0.5f);
+        const float rebuiltTanX = rebuiltTanY * aspect;
+        if (!Near(1.0f / rebuiltTanX, symProj._11, 1.0e-5f) ||
+            !Near(1.0f / rebuiltTanY, symProj._22, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: eye %zu (vfov, aspect) does not match (_11, _22)\n", i);
             return false;
         }
 
-        float maxTanX = 0.0f;
-        float maxTanY = 0.0f;
-        if (!ComputeKatanaAsymmetricMaxTan(projSpan, maxTanX, maxTanY)) {
-            std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricMaxTan(%zu) failed\n", i);
+        const auto uvRect = ComputeSymmetricFovUvRect(eyes[i].fov);
+        if (IsIdentityUvRect(uvRect)) {
+            std::fprintf(stderr, "FAIL: asymmetric eye %zu produced identity UV crop\n", i);
             return false;
         }
-        const float expectedMaxX = std::fmax(std::fabs(tLeft), std::fabs(tRight));
-        const float expectedMaxY = std::fmax(std::fabs(tTop), std::fabs(tBottom));
-        if (!Near(maxTanX, expectedMaxX) || !Near(maxTanY, expectedMaxY)) {
-            std::fprintf(stderr, "FAIL: eye %zu maxTan mismatch: got (%g,%g), expected (%g,%g)\n",
-                         i, maxTanX, maxTanY, expectedMaxX, expectedMaxY);
-            return false;
+        const XMFLOAT4X4 asymProj = MakeAsymmetricReverseDepthProj(eyes[i].fov);
+
+        // Project a 5x5 grid of view-space rays (including all 4 frustum corners)
+        // through both the asymmetric OpenXR lens and (symmetric lens + XrBlit UV crop).
+        const float l = std::tan(eyes[i].fov.angleLeft);
+        const float r = std::tan(eyes[i].fov.angleRight);
+        const float b = std::tan(eyes[i].fov.angleDown);
+        const float t = std::tan(eyes[i].fov.angleUp);
+        for (int ix = 0; ix <= 4; ++ix) {
+            for (int iy = 0; iy <= 4; ++iy) {
+                const float fx = static_cast<float>(ix) * 0.25f;
+                const float fy = static_cast<float>(iy) * 0.25f;
+                const float z = -250.0f;
+                const float x = (-z) * (l + fx * (r - l));
+                const float y = (-z) * (t - fy * (t - b));
+                const auto pt = XMVectorSet(x, y, z, 1.0f);
+
+                const auto clipAsym = XMVector4Transform(pt, XMLoadFloat4x4(&asymProj));
+                const float uAsym = 0.5f + 0.5f * (XMVectorGetX(clipAsym) / XMVectorGetW(clipAsym));
+                const float vAsym = 0.5f - 0.5f * (XMVectorGetY(clipAsym) / XMVectorGetW(clipAsym));
+
+                const auto clipSym = XMVector4Transform(pt, XMLoadFloat4x4(&symProj));
+                const float uSym = 0.5f + 0.5f * (XMVectorGetX(clipSym) / XMVectorGetW(clipSym));
+                const float vSym = 0.5f - 0.5f * (XMVectorGetY(clipSym) / XMVectorGetW(clipSym));
+
+                // XrBlit samples source at uSym = uvRect.uOffset + uOut * uvRect.uScale.
+                const float uOut = (uSym - uvRect.uOffset) / uvRect.uScale;
+                const float vOut = (vSym - uvRect.vOffset) / uvRect.vScale;
+                if (!Near(uOut, uAsym, 1.0e-5f) || !Near(vOut, vAsym, 1.0e-5f) ||
+                    !Near(uOut, fx, 1.0e-5f) || !Near(vOut, fy, 1.0e-5f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: eye %zu ray (%d,%d) crop mismatch: got (%g,%g) asym (%g,%g)\n",
+                                 i, ix, iy, uOut, vOut, uAsym, vAsym);
+                    return false;
+                }
+            }
         }
+    }
+
+    // Symmetric FOV must yield an exact identity UV rect.
+    const XrFovf symFov{-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg};
+    if (!IsIdentityUvRect(ComputeSymmetricFovUvRect(symFov))) {
+        std::fprintf(stderr, "FAIL: symmetric FOV did not produce identity UV rect\n");
+        return false;
     }
     return true;
 }
 
-bool TestAsymmetricFrustumLens() {
-    auto native = MakeNativeReverseDepthCamera(10.0f, 250000.0f);
-    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
-    const XrView rightEye{XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {0.032f, 0.0f, 0.0f}},
-                          {-38.0f * kDeg, 52.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}};
-    auto eyeCam = native;
-    if (!ApplyKatanaEye(eyeCam, anchor, rightEye, 100.0f)) {
-        std::fprintf(stderr, "FAIL: ApplyKatanaEye failed\n");
+bool TestExplicitAsymmetricHelpers() {
+    auto native = MakeNativeReverseDepthCamera();
+    std::array<float, 4> ray{};
+    if (ComputeKatanaAsymmetricUvToViewRay(std::span{native}.subspan(0xc0, sizeof(XMFLOAT4X4)), ray)) {
+        std::fprintf(stderr, "FAIL: symmetric projection should return false\n");
         return false;
     }
 
-    // Build a clamped-far symmetric temporary projection (like ClusterLightCulling).
+    const XrFovf fov{-52.0f * kDeg, 38.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg};
+    const XMFLOAT4X4 asym = MakeAsymmetricReverseDepthProj(fov);
+    std::array<std::byte, sizeof(XMFLOAT4X4)> projBytes{};
+    std::memcpy(projBytes.data(), &asym, sizeof(asym));
+    if (!ComputeKatanaAsymmetricUvToViewRay(projBytes, ray)) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricUvToViewRay failed on explicit asymmetric matrix\n");
+        return false;
+    }
+    const float tLeft = std::tan(fov.angleLeft);
+    const float tRight = std::tan(fov.angleRight);
+    const float tTop = std::tan(fov.angleUp);
+    const float tBottom = std::tan(fov.angleDown);
+    if (!Near(ray[2], tLeft) || !Near(ray[0] + ray[2], tRight) ||
+        !Near(ray[3], tTop) || !Near(ray[1] + ray[3], tBottom)) {
+        std::fprintf(stderr, "FAIL: explicit asymmetric UV ray corners mismatch\n");
+        return false;
+    }
+
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricMaxTan(projBytes, maxTanX, maxTanY) ||
+        !Near(maxTanX, std::fmax(std::fabs(tLeft), std::fabs(tRight))) ||
+        !Near(maxTanY, std::fmax(std::fabs(tTop), std::fabs(tBottom)))) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricMaxTan mismatch\n");
+        return false;
+    }
+
     auto clamped = MakeNativeReverseDepthCamera(10.0f, 5000.0f);
     XMFLOAT4X4 before{};
     std::memcpy(&before, clamped.data() + 0xc0, sizeof(before));
-    XMFLOAT4X4 src{};
-    std::memcpy(&src, eyeCam.data() + 0xc0, sizeof(src));
-
-    if (!ApplyKatanaAsymmetricFrustumLens(std::span{clamped}.subspan(0xc0, sizeof(XMFLOAT4X4)),
-                                          std::span<const std::byte>{eyeCam}.subspan(0xc0, sizeof(XMFLOAT4X4)))) {
+    if (!ApplyKatanaAsymmetricFrustumLens(std::span{clamped}.subspan(0xc0, sizeof(XMFLOAT4X4)), projBytes)) {
         std::fprintf(stderr, "FAIL: ApplyKatanaAsymmetricFrustumLens failed\n");
         return false;
     }
     XMFLOAT4X4 after{};
     std::memcpy(&after, clamped.data() + 0xc0, sizeof(after));
-    if (after._11 != src._11 || after._22 != src._22 || after._31 != src._31 || after._32 != src._32 ||
+    if (after._11 != asym._11 || after._22 != asym._22 || after._31 != asym._31 || after._32 != asym._32 ||
         after._33 != before._33 || after._34 != before._34 || after._43 != before._43) {
         std::fprintf(stderr, "FAIL: frustum lens copy did not preserve depth terms or copy _31/_32\n");
         return false;
@@ -165,7 +253,7 @@ bool TestAsymmetricFrustumLens() {
 bool TestShiftedSkyView() {
     auto native = MakeNativeReverseDepthCamera();
     const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
-    // Apply 20-degree head roll + asymmetric FOV.
+    // Apply 20-degree head roll + asymmetric FOV (rendered via symmetric bounding frustum).
     const auto rollQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), 20.0f * kDeg);
     XMFLOAT4 q{};
     XMStoreFloat4(&q, rollQ);
@@ -177,20 +265,16 @@ bool TestShiftedSkyView() {
         return false;
     }
 
-    // Simulate NatureSky::Update creating a vertically shifted localCamera with symmetric projection.
+    // Simulate NatureSky::Update creating a vertically shifted localCamera.
     auto local = source;
     float eyeY = 0.0f;
     std::memcpy(&eyeY, local.data() + 0x14, sizeof(eyeY));
     constexpr float kSkyShift = 100000.0f;
     eyeY += kSkyShift;
     std::memcpy(local.data() + 0x14, &eyeY, sizeof(eyeY));
-    // Wipe _31, _32 to simulate 0x23bfcf0 overwriting local.projection.
-    const float zero = 0.0f;
-    std::memcpy(local.data() + 0xc0 + 0x20, &zero, sizeof(zero));
-    std::memcpy(local.data() + 0xc0 + 0x24, &zero, sizeof(zero));
 
     if (!PreserveKatanaShiftedSkyView(local, source)) {
-        std::fprintf(stderr, "FAIL: PreserveKatanaShiftedSkyView failed\n");
+        std::fprintf(stderr, "FAIL: PreserveKatanaShiftedSkyView failed on symmetric rolled camera\n");
         return false;
     }
 
@@ -222,13 +306,11 @@ bool TestShiftedSkyView() {
                      XMVectorGetX(origin), XMVectorGetY(origin), XMVectorGetZ(origin));
         return false;
     }
-    // Asymmetric projection must be restored.
     if (dstProj._31 != srcProj._31 || dstProj._32 != srcProj._32 ||
         dstProj._11 != srcProj._11 || dstProj._22 != srcProj._22) {
-        std::fprintf(stderr, "FAIL: shifted sky projection lens not restored\n");
+        std::fprintf(stderr, "FAIL: shifted sky projection lens not preserved\n");
         return false;
     }
-    // ViewProjection must equal View * Projection.
     XMFLOAT4X4 expectedVp{};
     XMStoreFloat4x4(&expectedVp, XMLoadFloat4x4(&dstView) * XMLoadFloat4x4(&dstProj));
     for (int r = 0; r < 4; ++r) {
@@ -245,8 +327,8 @@ bool TestShiftedSkyView() {
 }  // namespace
 
 int main() {
-    if (!TestAsymmetricUvToViewRay()) return 1;
-    if (!TestAsymmetricFrustumLens()) return 1;
+    if (!TestSymmetricBoundingFrustumAndCropEquivalence()) return 1;
+    if (!TestExplicitAsymmetricHelpers()) return 1;
     if (!TestShiftedSkyView()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;

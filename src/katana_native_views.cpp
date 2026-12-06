@@ -3,6 +3,7 @@
 #include "katana_right_slot.hpp"
 #include "katana_stereo.hpp"
 #include "log.hpp"
+#include "mod.hpp"
 
 #include <safetyhook.hpp>
 
@@ -37,6 +38,7 @@ constexpr std::size_t kGlobalSceneUpdateRva = 0x1cff699;
 constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
 constexpr std::size_t kViewParamReadRva = 0x1cffdae;
 constexpr std::size_t kCameraPayload = 0x10;
+constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kCameraHistoryStride = 0x150;
 constexpr std::size_t kSceneCameraHistory = 0x198a0;
 constexpr std::size_t kSceneOlderCameraHistory = 0x1c2a0;
@@ -206,15 +208,18 @@ HMODULE imageModule{};
 SRWLOCK handoff = SRWLOCK_INIT;
 std::optional<Request> pending;
 std::optional<Request> tracking;
-std::optional<KatanaNativeViewPair> completed;
+std::array<std::optional<KatanaNativeViewPair>, 4> completedPairs{};
+std::size_t nextCompletedPair{};
+std::uint64_t highestRequestedSerial{};
+std::uint64_t minValidSerial{1};
 std::array<RenderedCameraHistory, 2> renderedCameraHistory{};
 std::array<KatanaScenePackage, 16> preparedScenes{};
 std::size_t nextPreparedScene{};
-std::atomic<std::uint64_t> currentSerial{};
 std::atomic<std::uint64_t> statPairsReady{};
 std::atomic<std::uint64_t> statPairsUnculled{};
 std::atomic<std::uint64_t> statPairsMissedHandoff{};
 std::atomic<std::uint64_t> statPackagesMissing{};
+std::atomic<std::uint64_t> statMonoSkippedRight{};
 std::uint64_t nextSceneEpoch{};
 thread_local Job job;
 thread_local PrimaryCameraClone primaryCameraClone;
@@ -315,6 +320,18 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
         pending.reset();
     }
     ReleaseSRWLockExclusive(&handoff);
+    if (!job.captureRequested && TrySupplyKatanaNativeViews(reinterpret_cast<const void*>(ctx.rcx))) {
+        AcquireSRWLockExclusive(&handoff);
+        if (pending && pending->scene == ctx.rcx) {
+            job.request = pending;
+            job.captureRequested = true;
+            pending.reset();
+        }
+        ReleaseSRWLockExclusive(&handoff);
+    }
+    if (!job.captureRequested) {
+        statMonoSkippedRight.fetch_add(1, std::memory_order_relaxed);
+    }
     if (job.captureRequested) {
         job.rightEffectsOwnerReady = EnsureKatanaRightEffectsSlot(
             imageModule, reinterpret_cast<void*>(ctx.rcx), reinterpret_cast<void*>(ctx.rdx),
@@ -407,6 +424,8 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
         job.effectsCameras = KatanaEyeCameras::Build(camera, frame.head, frame.views, kUnitsPerMeter);
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
+        constexpr float zeroRoll = 0.0f;
+        std::memcpy(reinterpret_cast<std::byte*>(ctx.rbp + 0xd0) + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
         job.cameraMask |= 1u << slot;
     }
 }
@@ -469,6 +488,8 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         }
     }
     if (job.cameras && job.package == ctx.rsi && job.cameras->Write(slot == 0 ? 0 : 1, storage)) {
+        constexpr float zeroRoll = 0.0f;
+        std::memcpy(camera + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
@@ -678,12 +699,24 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
             preparedScenes[nextPreparedScene] = prepared;
             nextPreparedScene = (nextPreparedScene + 1) % preparedScenes.size();
         }
-        const auto serial = currentSerial.load(std::memory_order_relaxed);
-        currentRequest = job.captureRequested && serial == job.request->frame.serial;
+        const auto jobSerial = job.captureRequested && job.request ? job.request->frame.serial : 0u;
+        currentRequest = jobSerial != 0 && jobSerial >= minValidSerial;
         if (currentRequest && stereoViewsReady) {
-            completed = KatanaNativeViewPair{serial, epoch, scene, framePackage, job.views};
+            const KatanaNativeViewPair produced{jobSerial, epoch, scene, framePackage, job.views};
+            bool replaced = false;
+            for (auto& entry : completedPairs) {
+                if (entry && entry->package == framePackage) {
+                    entry = produced;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                completedPairs[nextCompletedPair] = produced;
+                nextCompletedPair = (nextCompletedPair + 1) % completedPairs.size();
+            }
             publishedPair = true;
-        } else if (currentRequest && !pending && !completed) {
+        } else if (currentRequest && !pending) {
             // An active XR sample may span several game Presents. Give its
             // scene another native view job if this one was incomplete.
             pending = job.request;
@@ -907,19 +940,29 @@ bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor, c
         return false;
     }
     AcquireSRWLockExclusive(&handoff);
-    currentSerial.store(frame.serial, std::memory_order_release);
-    completed.reset();
+    if (frame.serial > highestRequestedSerial) {
+        highestRequestedSerial = frame.serial;
+    }
     tracking = Request{frame, anchor, reinterpret_cast<std::uintptr_t>(scene), TrackingClock::now()};
     pending = tracking;
     ReleaseSRWLockExclusive(&handoff);
     return true;
 }
 
+bool HasPendingKatanaNativeViews() noexcept {
+    AcquireSRWLockShared(&handoff);
+    const bool hasPending = pending.has_value();
+    ReleaseSRWLockShared(&handoff);
+    return hasPending;
+}
+
 void FinishKatanaNativeFrame(bool clearTracking) noexcept {
     AcquireSRWLockExclusive(&handoff);
-    currentSerial.store(0, std::memory_order_release);
     pending.reset();
-    completed.reset();
+    for (auto& entry : completedPairs) {
+        entry.reset();
+    }
+    minValidSerial = highestRequestedSerial + 1;
     if (clearTracking) {
         tracking.reset();
     }
@@ -965,9 +1008,33 @@ std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSer
                                                         const void* package) noexcept {
     std::optional<KatanaNativeViewPair> result;
     AcquireSRWLockExclusive(&handoff);
-    if (completed && completed->frameSerial == frameSerial && completed->package == package) {
-        result = completed;
-        completed.reset();
+    for (auto& entry : completedPairs) {
+        if (entry && entry->frameSerial == frameSerial && entry->package == package) {
+            result = entry;
+            entry.reset();
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&handoff);
+    return result;
+}
+
+std::optional<KatanaNativeViewPair> TakeKatanaNativeViewsForPackage(const void* package) noexcept {
+    if (!package) {
+        return std::nullopt;
+    }
+    std::optional<KatanaNativeViewPair> result;
+    AcquireSRWLockExclusive(&handoff);
+    std::optional<KatanaNativeViewPair>* best{};
+    for (auto& entry : completedPairs) {
+        if (entry && entry->package == package &&
+            (!best || entry->frameSerial > (*best)->frameSerial)) {
+            best = &entry;
+        }
+    }
+    if (best) {
+        result = *best;
+        best->reset();
     }
     ReleaseSRWLockExclusive(&handoff);
     return result;
@@ -979,6 +1046,7 @@ KatanaNativeViewStats GetKatanaNativeViewStats() noexcept {
         statPairsUnculled.load(std::memory_order_relaxed),
         statPairsMissedHandoff.load(std::memory_order_relaxed),
         statPackagesMissing.load(std::memory_order_relaxed),
+        statMonoSkippedRight.load(std::memory_order_relaxed),
     };
 }
 

@@ -35,6 +35,7 @@ struct KatanaEyeTargets {
 // A native graph recorder calls this only while its identified scene and
 // the corresponding resources are ready, and clears it during graph teardown.
 void SetKatanaStereoScene(const void* scene) noexcept;
+bool TrySupplyKatanaNativeViews(const void* scene) noexcept;
 std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePackage& frame) noexcept;
 std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& pair) noexcept;
 

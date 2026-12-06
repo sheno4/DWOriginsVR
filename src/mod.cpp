@@ -263,33 +263,82 @@ public:
         }
     }
 
+    bool TrySupplyNativeViews(const void* scene) {
+        std::lock_guard lock(mutex_);
+        if (!stereoReady_ || !stereoActive_ || !configured_ || !scene || scene != nativeScene_ ||
+            !anchor_ || IsKatanaFullScreenMenu(game_)) {
+            return false;
+        }
+        if (HasPendingKatanaNativeViews()) {
+            return true;
+        }
+        auto next = xr_.SampleNextStereoViews();
+        if (!next) {
+            return false;
+        }
+        if (anchorOrigin_ != next->trackingOrigin) {
+            anchor_ = next->head;
+            anchorOrigin_ = next->trackingOrigin;
+        }
+        return IssueNativeRequestLocked(*next);
+    }
+
     std::optional<KatanaNativeViewPair> ClaimNativeViews(const KatanaScenePackage& frame) {
         std::lock_guard lock(mutex_);
-        if (!nativeFrame_ || claimedViews_ || !frame.scene || frame.scene != nativeScene_ ||
+        if (!stereoActive_ || !frame.scene || frame.scene != nativeScene_ ||
             !frame.package || frame.sceneEpoch == 0) {
             return std::nullopt;
         }
-        claimedViews_ = TakeKatanaNativeViews(nativeFrame_->serial, frame.package);
-        if (claimedViews_ && (claimedViews_->scene != frame.scene || claimedViews_->sceneEpoch != frame.sceneEpoch)) {
-            claimedViews_.reset();
+        auto claimed = TakeKatanaNativeViewsForPackage(frame.package);
+        if (!claimed || claimed->scene != frame.scene || claimed->sceneEpoch != frame.sceneEpoch) {
+            return std::nullopt;
         }
-        if (claimedViews_ && !loggedNativeClaim_) {
+        const auto issued = FindIssuedRequestLocked(claimed->frameSerial);
+        if (!issued) {
+            return std::nullopt;
+        }
+        claimedPairs_[nextClaimedPair_] = ClaimedNativePair{*issued, *claimed};
+        nextClaimedPair_ = (nextClaimedPair_ + 1) % claimedPairs_.size();
+        if (!loggedNativeClaim_) {
             loggedNativeClaim_ = true;
             Log("Katana render graph claimed a same-frame native eye pair.");
         }
-        return claimedViews_;
+        // Immediately queue the next pipelined stereo request so CPU frame K+1
+        // never runs as a wasted mono frame while frame K is decoding/presenting.
+        if (!HasPendingKatanaNativeViews()) {
+            if (auto next = xr_.SampleNextStereoViews()) {
+                if (anchorOrigin_ != next->trackingOrigin) {
+                    anchor_ = next->head;
+                    anchorOrigin_ = next->trackingOrigin;
+                }
+                IssueNativeRequestLocked(*next);
+            }
+        }
+        return claimed;
     }
 
     bool PublishNativeEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs) {
         std::lock_guard lock(mutex_);
-        if (!HasNativePair(pair, outputs[0].queue) || outputs[1].queue != queue_ ||
-            !outputs[0].texture || !outputs[1].texture || outputs[0].texture == outputs[1].texture) {
+        auto* claimed = FindClaimedPairLocked(pair);
+        if (!claimed || !queue_ || outputs[0].queue != queue_ || outputs[1].queue != queue_ ||
+            pair.sceneEpoch == 0 || !outputs[0].texture || !outputs[1].texture ||
+            outputs[0].texture == outputs[1].texture) {
             return false;
         }
+        ReadyNativeOutput ready{};
+        ready.frame = claimed->frame;
+        ready.pair = claimed->pair;
         for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
             const auto& output = outputs[eye];
-            nativeEyes_[eye] = {output.texture, output.state, output.subresource};
+            ready.eyes[eye] = {output.texture, output.state, output.subresource};
         }
+        for (auto& slot : claimedPairs_) {
+            if (slot && slot->pair == pair) {
+                slot.reset();
+                break;
+            }
+        }
+        PushReadyOutputLocked(std::move(ready));
         if (!loggedNativeOutput_) {
             loggedNativeOutput_ = true;
             Log("Katana submitted both eye color copies on the OpenXR queue.");
@@ -300,10 +349,11 @@ public:
     std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair) {
         std::lock_guard lock(mutex_);
         constexpr auto maxExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
-        if (!HasNativePair(pair, queue_) || width_ > maxExtent || height_ > maxExtent) {
+        auto* claimed = FindClaimedPairLocked(pair);
+        if (!claimed || !queue_ || pair.sceneEpoch == 0 || width_ > maxExtent || height_ > maxExtent) {
             return std::nullopt;
         }
-        return KatanaEyeTargets{queue_, nativeFrame_->renderExtents,
+        return KatanaEyeTargets{queue_, claimed->frame.renderExtents,
                                 {static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)}, format_};
     }
 #endif
@@ -316,10 +366,84 @@ private:
         std::uint32_t subresource{};
     };
 
-    bool HasNativePair(const KatanaNativeViewPair& pair, ID3D12CommandQueue* queue) const noexcept {
-        return queue && queue == queue_ && claimedViews_ && pair == *claimedViews_ &&
-               pair.sceneEpoch != 0 && nativeFrame_ && pair.frameSerial == nativeFrame_->serial &&
-               !nativeEyes_[0].texture;
+    struct ClaimedNativePair {
+        StereoFrame frame;
+        KatanaNativeViewPair pair;
+    };
+
+    struct ReadyNativeOutput {
+        StereoFrame frame;
+        KatanaNativeViewPair pair;
+        std::array<NativeEye, 2> eyes;
+    };
+
+    bool IssueNativeRequestLocked(const StereoFrame& frame) noexcept {
+        if (!anchor_ || !nativeScene_ || !RequestKatanaNativeViews(frame, *anchor_, nativeScene_)) {
+            return false;
+        }
+        issuedRequests_[nextIssuedRequest_] = frame;
+        nextIssuedRequest_ = (nextIssuedRequest_ + 1) % issuedRequests_.size();
+        return true;
+    }
+
+    std::optional<StereoFrame> FindIssuedRequestLocked(std::uint64_t serial) const noexcept {
+        for (const auto& entry : issuedRequests_) {
+            if (entry && entry->serial == serial) {
+                return entry;
+            }
+        }
+        return std::nullopt;
+    }
+
+    ClaimedNativePair* FindClaimedPairLocked(const KatanaNativeViewPair& pair) noexcept {
+        for (auto& entry : claimedPairs_) {
+            if (entry && entry->pair == pair) {
+                return &(*entry);
+            }
+        }
+        return nullptr;
+    }
+
+    bool HasAnyClaimedPairLocked() const noexcept {
+        for (const auto& entry : claimedPairs_) {
+            if (entry) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void PushReadyOutputLocked(ReadyNativeOutput&& ready) noexcept {
+        if (!readyOutputs_[0]) {
+            readyOutputs_[0] = std::move(ready);
+            return;
+        }
+        if (!readyOutputs_[1]) {
+            readyOutputs_[1] = std::move(ready);
+            return;
+        }
+        const std::size_t replaceIndex =
+            readyOutputs_[0]->frame.serial <= readyOutputs_[1]->frame.serial ? 0 : 1;
+        readyOutputs_[replaceIndex] = std::move(ready);
+    }
+
+    std::optional<ReadyNativeOutput> PopNewestReadyOutputLocked() noexcept {
+        if (!readyOutputs_[0] && !readyOutputs_[1]) {
+            return std::nullopt;
+        }
+        std::optional<ReadyNativeOutput> newest;
+        if (readyOutputs_[0] && readyOutputs_[1]) {
+            newest = std::move(readyOutputs_[0]->frame.serial >= readyOutputs_[1]->frame.serial
+                                   ? *readyOutputs_[0]
+                                   : *readyOutputs_[1]);
+        } else if (readyOutputs_[0]) {
+            newest = std::move(*readyOutputs_[0]);
+        } else {
+            newest = std::move(*readyOutputs_[1]);
+        }
+        readyOutputs_[0].reset();
+        readyOutputs_[1].reset();
+        return newest;
     }
 
     void MaybeLogNativeHealth(Clock::time_point now, bool force) noexcept {
@@ -334,13 +458,14 @@ private:
         nextNativeHealthLog_ = now + std::chrono::seconds(10);
         const auto viewStats = GetKatanaNativeViewStats();
         const auto dlssStats = GetKatanaDlssStats();
-        char message[256]{};
+        char message[288]{};
         sprintf_s(message,
                   "Katana stereo health (total): submitted=%llu missedHandoff=%llu missedColor=%llu "
-                  "jobsReady=%llu unculled=%llu jobsMissed=%llu pkgMissing=%llu dlss=%llu/%llu dlssgOff=%u.",
+                  "jobsReady=%llu unculled=%llu jobsMissed=%llu monoSkipped=%llu pkgMissing=%llu "
+                  "dlss=%llu/%llu dlssgOff=%u.",
                   nativeSubmitted_, nativeMissedHandoff_, nativeMissedColor_, viewStats.pairsReady,
-                  viewStats.pairsUnculled, viewStats.pairsMissedHandoff, viewStats.packagesMissing,
-                  dlssStats.leftEvaluations, dlssStats.rightEvaluations,
+                  viewStats.pairsUnculled, viewStats.pairsMissedHandoff, viewStats.monoSkippedRight,
+                  viewStats.packagesMissing, dlssStats.leftEvaluations, dlssStats.rightEvaluations,
                   static_cast<unsigned>(dlssStats.frameGenForcedOff));
         Log(message);
     }
@@ -359,41 +484,39 @@ private:
             return;
         }
         if (nativeFrame_) {
-            const bool outputReady = claimedViews_ && nativeEyes_[0].texture && nativeEyes_[1].texture;
+            auto ready = PopNewestReadyOutputLocked();
             // The next Present can precede the render worker's consumption
             // of a newly built package. Keep its sample open through that
             // handoff, up to a bounded deadline if the game stops producing.
-            if (!outputReady && now < nativeFrameDeadline_) {
+            if (!ready && now < nativeFrameDeadline_) {
                 return;
             }
-            FinishKatanaNativeFrame(false);
-            ResetKatanaEyeCapture(nativeFrame_->serial);
             std::array<EyeRenderSource, 2> sources{};
-            if (outputReady) {
+            if (ready) {
                 ++nativeSubmitted_;
                 for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
-                    const auto& output = nativeEyes_[eye];
+                    const auto& output = ready->eyes[eye];
                     sources[eye] = {output.texture.Get(), output.state, output.subresource, queue_,
-                                    claimedViews_->sceneEpoch, nativeFrame_->serial, eye};
+                                    ready->pair.sceneEpoch, ready->frame.serial, eye};
                 }
+                xr_.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr);
             } else {
-                if (claimedViews_) {
+                const bool hadClaimed = HasAnyClaimedPairLocked();
+                if (hadClaimed) {
                     ++nativeMissedColor_;
                 } else {
                     ++nativeMissedHandoff_;
                 }
                 if (nativeScene_ && !loggedNativeDeadline_) {
                     loggedNativeDeadline_ = true;
-                    Log(claimedViews_ ? "Katana eye color submission missed its frame deadline."
-                                      : "Katana eye view handoff missed its frame deadline.");
+                    Log(hadClaimed ? "Katana eye color submission missed its frame deadline."
+                                   : "Katana eye view handoff missed its frame deadline.");
                 }
+                xr_.EndStereoFrame(*nativeFrame_, *nativeFrame_, {}, nativeScene_ != nullptr);
             }
-            xr_.EndStereoFrame(*nativeFrame_, sources, nativeScene_ != nullptr);
             nativeFrame_.reset();
             MaybeLogNativeHealth(now, false);
         }
-        claimedViews_.reset();
-        nativeEyes_ = {};
         auto frame = xr_.BeginStereoFrame();
         if (!frame) {
             return;
@@ -402,7 +525,12 @@ private:
             anchor_ = frame->head;
             anchorOrigin_ = frame->trackingOrigin;
         }
-        if (!xr_.PrepareStereoSubmission() || !RequestKatanaNativeViews(*frame, *anchor_, nativeScene_)) {
+        if (!xr_.PrepareStereoSubmission()) {
+            xr_.EndStereoFrame(*frame, {});
+            return;
+        }
+        stereoActive_ = true;
+        if (!IssueNativeRequestLocked(*frame)) {
             xr_.EndStereoFrame(*frame, {});
             return;
         }
@@ -413,10 +541,12 @@ private:
     }
 
     void CancelNativeCapture() noexcept {
+        stereoActive_ = false;
         FinishKatanaNativeFrame(true);
-        ResetKatanaEyeCapture(nativeFrame_ ? nativeFrame_->serial : 0);
-        claimedViews_.reset();
-        nativeEyes_ = {};
+        ResetKatanaEyeCapture(0);
+        issuedRequests_ = {};
+        claimedPairs_ = {};
+        readyOutputs_ = {};
     }
 #endif
 
@@ -448,11 +578,15 @@ private:
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     HMODULE game_{};
     bool stereoReady_{};
+    bool stereoActive_{};
     const void* nativeScene_ = nullptr;
     std::optional<StereoFrame> nativeFrame_;
     Clock::time_point nativeFrameDeadline_{};
-    std::optional<KatanaNativeViewPair> claimedViews_;
-    std::array<NativeEye, 2> nativeEyes_;
+    std::array<std::optional<StereoFrame>, 8> issuedRequests_{};
+    std::size_t nextIssuedRequest_{};
+    std::array<std::optional<ClaimedNativePair>, 8> claimedPairs_{};
+    std::size_t nextClaimedPair_{};
+    std::array<std::optional<ReadyNativeOutput>, 2> readyOutputs_{};
     bool loggedNativeClaim_{};
     bool loggedNativeOutput_{};
     bool loggedNativeDeadline_{};
@@ -558,6 +692,17 @@ void SetKatanaStereoScene(const void* scene) noexcept {
             Log("Unable to switch the native stereo scene.");
         }
     }
+}
+
+bool TrySupplyKatanaNativeViews(const void* scene) noexcept {
+    if (auto* session = gameSession.load(std::memory_order_acquire)) {
+        try {
+            return session->TrySupplyNativeViews(scene);
+        } catch (...) {
+            Log("Unable to sample the next pipelined stereo view frame.");
+        }
+    }
+    return false;
 }
 
 std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePackage& frame) noexcept {

@@ -42,6 +42,7 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept;
 void PrepareKatanaNativeScene(const void* scene) noexcept;
 bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor,
                               const void* scene) noexcept;
+bool HasPendingKatanaNativeViews() noexcept;
 // Keep the last optical pose across game frames between OpenXR captures.
 void FinishKatanaNativeFrame(bool clearTracking) noexcept;
 
@@ -55,11 +56,15 @@ std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager,
 std::optional<KatanaNativeViewPair> TakeKatanaNativeViews(std::uint64_t frameSerial,
                                                         const void* package) noexcept;
 
+// Claim the newest completed native stereo pair produced for this package.
+std::optional<KatanaNativeViewPair> TakeKatanaNativeViewsForPackage(const void* package) noexcept;
+
 struct KatanaNativeViewStats {
     std::uint64_t pairsReady{};
     std::uint64_t pairsUnculled{};
     std::uint64_t pairsMissedHandoff{};
     std::uint64_t packagesMissing{};
+    std::uint64_t monoSkippedRight{};
 };
 
 KatanaNativeViewStats GetKatanaNativeViewStats() noexcept;

@@ -5,8 +5,10 @@
 #include <d3dcompiler.h>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 
 namespace dwvr {
 namespace {
@@ -16,6 +18,10 @@ using Microsoft::WRL::ComPtr;
 constexpr char shaderSource[] = R"hlsl(
 Texture2D<float4> sourceImage : register(t0);
 SamplerState linearClamp : register(s0);
+
+cbuffer CropConstants : register(b0) {
+    float4 uvRect;  // xy = offset, zw = scale
+};
 
 struct VertexOutput {
     float4 position : SV_Position;
@@ -30,7 +36,7 @@ VertexOutput vertexMain(uint vertex : SV_VertexID) {
 }
 
 float4 pixelMain(VertexOutput input) : SV_Target {
-    return sourceImage.SampleLevel(linearClamp, input.uv, 0);
+    return sourceImage.SampleLevel(linearClamp, uvRect.xy + input.uv * uvRect.zw, 0);
 }
 )hlsl";
 
@@ -70,10 +76,14 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = 1;
 
-    D3D12_ROOT_PARAMETER parameter{};
-    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameter.DescriptorTable = {1, &range};
-    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[0].DescriptorTable = {1, &range};
+    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[1].Constants = {0, 0, 4};
+    parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -87,8 +97,8 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_ROOT_SIGNATURE_DESC signature{};
-    signature.NumParameters = 1;
-    signature.pParameters = &parameter;
+    signature.NumParameters = static_cast<UINT>(parameters.size());
+    signature.pParameters = parameters.data();
     signature.NumStaticSamplers = 1;
     signature.pStaticSamplers = &sampler;
     ComPtr<ID3DBlob> serialized;
@@ -152,6 +162,47 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATE
 
 }  // namespace
 
+bool IsIdentityUvRect(const XrBlitUvRect& rect) noexcept {
+    constexpr float kEpsilon = 1.0e-5f;
+    return std::fabs(rect.uOffset) <= kEpsilon && std::fabs(rect.vOffset) <= kEpsilon &&
+           std::fabs(rect.uScale - 1.0f) <= kEpsilon && std::fabs(rect.vScale - 1.0f) <= kEpsilon;
+}
+
+XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept {
+    constexpr float kRightAngle = std::numbers::pi_v<float> / 2.0f;
+    const auto validAngle = [](float value) {
+        return std::isfinite(value) && std::fabs(value) < kRightAngle;
+    };
+    if (!validAngle(fov.angleLeft) || !validAngle(fov.angleRight) ||
+        !validAngle(fov.angleDown) || !validAngle(fov.angleUp)) {
+        return {};
+    }
+    const float left = std::tan(fov.angleLeft);
+    const float right = std::tan(fov.angleRight);
+    const float bottom = std::tan(fov.angleDown);
+    const float top = std::tan(fov.angleUp);
+    if (right <= left || top <= bottom) {
+        return {};
+    }
+    const float tanHalfX = std::fmax(std::fabs(left), std::fabs(right));
+    const float tanHalfY = std::fmax(std::fabs(bottom), std::fabs(top));
+    if (!std::isfinite(tanHalfX) || !std::isfinite(tanHalfY) || tanHalfX <= 0.0f || tanHalfY <= 0.0f) {
+        return {};
+    }
+    // D3D texture space has u=0 at ndcX=-1, u=1 at ndcX=+1, v=0 at ndcY=+1 (top), v=1 at ndcY=-1 (bottom).
+    const float u0 = 0.5f + 0.5f * (left / tanHalfX);
+    const float u1 = 0.5f + 0.5f * (right / tanHalfX);
+    const float v0 = 0.5f - 0.5f * (top / tanHalfY);
+    const float v1 = 0.5f - 0.5f * (bottom / tanHalfY);
+    const XrBlitUvRect rect{u0, v0, u1 - u0, v1 - v0};
+    if (!std::isfinite(rect.uOffset) || !std::isfinite(rect.vOffset) ||
+        !std::isfinite(rect.uScale) || !std::isfinite(rect.vScale) ||
+        rect.uScale <= 0.0f || rect.vScale <= 0.0f) {
+        return {};
+    }
+    return rect;
+}
+
 bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceStorage,
                         DXGI_FORMAT sourceView, DXGI_FORMAT target, UINT width, UINT height,
                         UINT commandSlots) {
@@ -205,7 +256,9 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
 
 void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                     ID3D12Resource* destination, ID3D12Resource* source,
-                    D3D12_RESOURCE_STATES sourceState) const {
+                    D3D12_RESOURCE_STATES sourceState,
+                    const XrBlitUvRect& uvRect) const {
+    static_assert(sizeof(XrBlitUvRect) == 4 * sizeof(UINT));
     if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         const auto beforeCopy = Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         commands->ResourceBarrier(1, &beforeCopy);
@@ -231,6 +284,7 @@ void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     ID3D12DescriptorHeap* srvHeap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &srvHeap);
     commands->SetGraphicsRootDescriptorTable(0, srvHeap_->GetGPUDescriptorHandleForHeapStart());
+    commands->SetGraphicsRoot32BitConstants(1, 4, &uvRect, 0);
     const auto desc = destination->GetDesc();
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(desc.Width),
                                   static_cast<float>(desc.Height), 0.0f, 1.0f};

@@ -238,6 +238,7 @@ struct XrSession::Impl {
     bool stereoAllocationFailed{};
     bool copyCommandsReady{};
     bool loggedStereo{};
+    bool loggedSymmetricCrop{};
     bool loggedMenu{};
     std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
@@ -279,25 +280,28 @@ struct XrSession::Impl {
     std::optional<StereoFrame> BeginTrackedFrame();
     std::optional<EyeFrame> BeginFrame();
     std::optional<StereoFrame> BeginStereoFrame(std::uint64_t serial);
+    std::optional<StereoFrame> SampleNextStereoViews(std::uint64_t serial);
     bool PrepareTransfer();
     bool PrepareStereoSubmission();
     std::optional<XrExtent2Di> GetMenuExtent();
     bool PrepareMenuSubmission();
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
-    bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
-                        bool repeatOnMissing);
+    bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
+                        const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing);
     bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu);
     bool MatchesPendingStereoFrame(const StereoFrame& frame) const;
     bool HasUnchangedStereoFrame(const StereoFrame& frame) const;
     bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
     bool FinishFrame(const StereoPair* pair = nullptr, const XrCompositionLayerQuad* menu = nullptr);
     bool CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
-                 D3D12_RESOURCE_STATES sourceState);
+                 D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect = {});
     bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                            D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime);
+                            D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                            const XrBlitUvRect& uvRect = {});
     std::array<CopyCommands*, 2> GetReadyCopies();
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
-                   D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime);
+                   D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                   const XrBlitUvRect& uvRect = {});
     void ClearHistory();
     const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };
@@ -590,6 +594,7 @@ void XrSession::Impl::ReleaseCopyCommands() {
     signalFailed = false;
     copyCommandsReady = false;
     loggedStereo = false;
+    loggedSymmetricCrop = false;
     loggedMenu = false;
     loggedCopiedEyes = 0;
     warnedSource = false;
@@ -726,6 +731,7 @@ void XrSession::Impl::SetMode(Mode requested) {
         FinishFrame();
         ClearHistory();
         loggedStereo = false;
+        loggedSymmetricCrop = false;
         mode = requested;
     }
 }
@@ -823,6 +829,41 @@ std::optional<StereoFrame> XrSession::Impl::BeginStereoFrame(std::uint64_t seria
     return sample;
 }
 
+std::optional<StereoFrame> XrSession::Impl::SampleNextStereoViews(std::uint64_t serial) {
+    if (session == XR_NULL_HANDLE || !running || reopen || exiting ||
+        frameState.shouldRender == XR_FALSE || frameState.predictedDisplayTime <= 0) {
+        return std::nullopt;
+    }
+    const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
+    const auto targetTime = frameState.predictedDisplayTime + period;
+
+    XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+    locate.viewConfigurationType = kViewConfiguration;
+    locate.displayTime = targetTime;
+    locate.space = localSpace;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    StereoFrame result{};
+    result.serial = serial;
+    result.predictedDisplayTime = targetTime;
+    result.trackingOrigin = trackingOrigin;
+    result.renderExtents = eyeExtents;
+    result.views.fill(XrView{XR_TYPE_VIEW});
+    std::uint32_t count{};
+    if (!CheckSession(xrLocateViews(session, &locate, &state, static_cast<std::uint32_t>(result.views.size()),
+                                    &count, result.views.data()),
+                      "xrLocateViews(next)") ||
+        count != result.views.size() || (state.viewStateFlags & kValidViews) != kValidViews) {
+        return std::nullopt;
+    }
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    if (!CheckSession(xrLocateSpace(viewSpace, localSpace, targetTime, &head), "xrLocateSpace(VIEW, next)") ||
+        (head.locationFlags & kValidLocation) != kValidLocation) {
+        return std::nullopt;
+    }
+    result.head = head.pose;
+    return result;
+}
+
 std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() {
     const auto completed = fence->GetCompletedValue();
     if (completed == std::numeric_limits<std::uint64_t>::max()) {
@@ -862,7 +903,8 @@ void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
 }
 
 bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
-                               D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime) {
+                               D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                               const XrBlitUvRect& uvRect) {
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
@@ -870,12 +912,14 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
 
     const auto sourceDesc = source->GetDesc();
-    if (directCopyCompatible &&
+    const bool needsCrop = !IsIdentityUvRect(uvRect);
+    const bool matchesStaging = HasCopyDimensions(sourceDesc, width, height);
+    if (directCopyCompatible && (!needsCrop || !matchesStaging) &&
         HasCopyDimensions(destination->GetDesc(), static_cast<std::uint32_t>(sourceDesc.Width), sourceDesc.Height)) {
         RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
         const auto commandSlot = static_cast<UINT>(&commands - copies.data());
-        blit.Record(commands.list.Get(), commandSlot, destination, source, sourceState);
+        blit.Record(commands.list.Get(), commandSlot, destination, source, sourceState, uvRect);
     }
 
     if (!CheckD3D(commands.list->Close(), "ID3D12GraphicsCommandList::Close")) {
@@ -908,7 +952,7 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
 }
 
 bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
-                             D3D12_RESOURCE_STATES sourceState) {
+                             D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect) {
     const auto desc = source->GetDesc();
     const bool nativeExtent = mode == Mode::SameFrame && directCopyCompatible && HasEyeDimensions(desc, eye.extent);
     if ((!nativeExtent && !HasCopyDimensions(desc, width, height)) || desc.Format != format) {
@@ -918,11 +962,12 @@ bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Reso
         }
         return false;
     }
-    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained);
+    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained, uvRect);
 }
 
 bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                                        D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime) {
+                                        D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                                        const XrBlitUvRect& uvRect) {
     if (!swapchain.acquired) {
         XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         std::uint32_t index{};
@@ -949,7 +994,7 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
         reopen = true;
     }
     const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, source, sourceState,
-                                                lifetime);
+                                                lifetime, uvRect);
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (!CheckSession(xrReleaseSwapchainImage(swapchain.handle, &release), "xrReleaseSwapchainImage")) {
         reopen = true;
@@ -1065,7 +1110,8 @@ void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t presen
         const auto eyeIndex = pendingEye->eye;
         const bool followsLeft = incompletePair && present == incompletePair->present + 1;
         auto* commands = eyeIndex == 0 || followsLeft ? GetReadyCopies()[0] : nullptr;
-        if (commands && CopyEye(*commands, pair.eyes[eyeIndex], renderedEye, D3D12_RESOURCE_STATE_PRESENT)) {
+        const auto uvRect = ComputeSymmetricFovUvRect(pendingEye->views[eyeIndex].fov);
+        if (commands && CopyEye(*commands, pair.eyes[eyeIndex], renderedEye, D3D12_RESOURCE_STATE_PRESENT, uvRect)) {
             const auto eyeBit = 1U << eyeIndex;
             if ((loggedCopiedEyes & eyeBit) == 0) {
                 loggedCopiedEyes |= eyeBit;
@@ -1142,8 +1188,8 @@ bool XrSession::Impl::HasUnchangedStereoFrame(const StereoFrame& frame) const {
                    });
 }
 
-bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
-                                     bool repeatOnMissing) {
+bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
+                                     const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
     if (!MatchesPendingStereoFrame(frame)) {
         return false;
     }
@@ -1158,10 +1204,24 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<
     auto& pair = stereoPairs[writePair];
     bool copied = false;
     try {
-        if (unchanged && ValidateStereoSources(*pendingStereo, sources) && PrepareStereoSubmission()) {
+        const bool validRendered = rendered.serial != 0 &&
+                                   rendered.trackingOrigin == pendingStereo->trackingOrigin;
+        if (unchanged && validRendered && ValidateStereoSources(rendered, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
-            copied = commands[1] && CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState) &&
-                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState);
+            const auto uv0 = ComputeSymmetricFovUvRect(rendered.views[0].fov);
+            const auto uv1 = ComputeSymmetricFovUvRect(rendered.views[1].fov);
+            copied = commands[1] &&
+                     CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState, uv0) &&
+                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState, uv1);
+            if (copied && !loggedSymmetricCrop) {
+                loggedSymmetricCrop = true;
+                char message[192]{};
+                std::snprintf(message, sizeof(message),
+                              "OpenXR symmetric-frustum UV crop L=(%.4f,%.4f)+(%.4f,%.4f) R=(%.4f,%.4f)+(%.4f,%.4f).",
+                              uv0.uOffset, uv0.vOffset, uv0.uScale, uv0.vScale,
+                              uv1.uOffset, uv1.vOffset, uv1.uScale, uv1.vScale);
+                Log(message);
+            }
         }
     } catch (...) {
         FinishFrame();
@@ -1172,7 +1232,7 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const std::array<
         return false;
     }
 
-    pair.views = pendingStereo->views;
+    pair.views = rendered.views;
     pair.displayTime = pendingStereo->predictedDisplayTime;
     if (!FinishFrame(&pair)) {
         return false;
@@ -1354,9 +1414,18 @@ std::optional<StereoFrame> XrSession::BeginStereoFrame() {
     return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->BeginStereoFrame(++stereoSerial_) : std::nullopt;
 }
 
+std::optional<StereoFrame> XrSession::SampleNextStereoViews() {
+    return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->SampleNextStereoViews(++stereoSerial_) : std::nullopt;
+}
+
 bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
                                bool repeatOnMissing) {
-    return impl_ && impl_->EndStereoFrame(frame, sources, repeatOnMissing);
+    return impl_ && impl_->EndStereoFrame(frame, frame, sources, repeatOnMissing);
+}
+
+bool XrSession::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
+                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
+    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing);
 }
 
 bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu) {

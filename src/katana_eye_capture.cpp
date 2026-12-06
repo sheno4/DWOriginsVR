@@ -18,7 +18,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr std::uint64_t kCaptureFenceValue = 1;
-constexpr std::size_t kCaptureSlots = 4;
+constexpr std::size_t kCaptureSlots = 6;
 constexpr std::size_t kMarkerTickets = std::numeric_limits<std::uint8_t>::max();
 
 struct EyeCopy {
@@ -41,6 +41,8 @@ struct Capture {
     std::array<EyeCopy, 2> eyes;
     std::uint32_t markedEyes{};
     std::uint32_t decodedEyes{};
+    bool published{};
+    bool abandoned{};
 };
 
 struct PendingMarker {
@@ -109,9 +111,21 @@ bool SignalCopy(CaptureState& state, EyeCopy& eye) noexcept {
     return eye.fenced;
 }
 
+Capture* FindCaptureBySerial(CaptureState& state, std::uint64_t frameSerial) noexcept {
+    if (frameSerial == 0) {
+        return nullptr;
+    }
+    for (auto& capture : state.captures) {
+        if (capture.pair.frameSerial == frameSerial) {
+            return &capture;
+        }
+    }
+    return nullptr;
+}
+
 void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
     for (auto& capture : state.captures) {
-        if (&capture == state.active || capture.pair.frameSerial == 0) {
+        if (capture.pair.frameSerial == 0) {
             continue;
         }
         for (auto& eye : capture.eyes) {
@@ -125,7 +139,15 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
                 SignalCopy(state, eye);
             }
         }
-        if (!capture.eyes[0].fence && !capture.eyes[1].fence) {
+        if (&capture == state.active && !capture.abandoned) {
+            continue;
+        }
+        const bool stale = state.newestSerial > capture.pair.frameSerial + 3;
+        if (!capture.eyes[0].fence && !capture.eyes[1].fence &&
+            (capture.published || capture.abandoned || stale)) {
+            if (&capture == state.active) {
+                state.active = nullptr;
+            }
             capture = {};
         }
     }
@@ -225,12 +247,15 @@ void OnMarker(const void* command, std::uint8_t ticket, const void* decoder,
         return;
     }
     const auto marker = std::exchange(entry, {});
-    auto* capture = installed->active;
-    if (capture == nullptr || capture->pair.frameSerial != marker.frameSerial) {
+    auto* capture = FindCaptureBySerial(*installed, marker.frameSerial);
+    if (capture == nullptr || capture->abandoned || capture->published) {
         return;
     }
     if (marker.eye != capture->decodedEyes || !RecordEye(*installed, *capture, marker, decoder, list)) {
-        installed->active = nullptr;
+        capture->abandoned = true;
+        if (installed->active == capture) {
+            installed->active = nullptr;
+        }
         ReportOnce(*installed, Report::DecodeFailure, "Katana could not record the expected eye color at its marker.");
     }
 }
@@ -281,7 +306,12 @@ bool BeginKatanaEyeCapture(const KatanaNativeViewPair& pair) noexcept {
     if (pair.frameSerial <= installed->newestSerial) {
         return false;
     }
-    installed->active = nullptr;
+    if (installed->active != nullptr) {
+        if (installed->active->markedEyes < 2) {
+            installed->active->abandoned = true;
+        }
+        installed->active = nullptr;
+    }
     ReclaimCaptures(*installed, true);
     for (auto& capture : installed->captures) {
         if (capture.pair.frameSerial == 0) {
@@ -307,12 +337,14 @@ bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, v
         return false;
     }
     if (eye >= capture->eyes.size() || eye != capture->markedEyes || writer == nullptr || surface == nullptr) {
+        capture->abandoned = true;
         installed->active = nullptr;
         return false;
     }
     const auto ticket = ReserveTicket(*installed);
     const auto* command = AppendKatanaEyeOutputMarker(writer, ticket);
     if (command == nullptr) {
+        capture->abandoned = true;
         installed->active = nullptr;
         return false;
     }
@@ -327,11 +359,15 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
         return;
     }
 
-    ReadyEyes ready{};
+    std::array<ReadyEyes, kCaptureSlots> readyList{};
+    std::size_t readyCount{};
     {
         ScopeLock lock(installed->lock);
         ComPtr<IUnknown> identity;
         for (auto& capture : installed->captures) {
+            if (capture.pair.frameSerial == 0) {
+                continue;
+            }
             for (std::size_t index = 0; index < capture.eyes.size(); ++index) {
                 auto& eye = capture.eyes[index];
                 if (!eye.listIdentity || eye.submittedQueue) {
@@ -350,24 +386,34 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     fenced = SignalCopy(*installed, eye);
                 }
                 const bool ordered = capture.queue.Get() == queue && (index == 0 || capture.eyes[0].fenced);
-                if (&capture == installed->active && (!fenced || !ordered)) {
-                    installed->active = nullptr;
+                if (!capture.abandoned && !capture.published && (!fenced || !ordered)) {
+                    capture.abandoned = true;
+                    if (&capture == installed->active) {
+                        installed->active = nullptr;
+                    }
                     if (!sameDevice || !ordered) {
                         ReportOnce(*installed, Report::SubmissionMismatch,
                                    "Katana eye copies did not submit in order on the OpenXR queue.");
                     }
                 }
             }
-        }
-        auto* capture = installed->active;
-        if (capture != nullptr && capture->eyes[0].fenced && capture->eyes[1].fenced) {
-            ready = {capture->pair, {capture->eyes[0].destination, capture->eyes[1].destination}, capture->queue};
-            installed->active = nullptr;
+            if (!capture.abandoned && !capture.published && capture.eyes[0].fenced && capture.eyes[1].fenced) {
+                capture.published = true;
+                if (&capture == installed->active) {
+                    installed->active = nullptr;
+                }
+                readyList[readyCount++] = {
+                    capture.pair,
+                    {capture.eyes[0].destination, capture.eyes[1].destination},
+                    capture.queue,
+                };
+            }
         }
         ReclaimCaptures(*installed, false);
     }
 
-    if (ready.queue) {
+    for (std::size_t index = 0; index < readyCount; ++index) {
+        const auto& ready = readyList[index];
         const std::array<KatanaEyeOutput, 2> outputs{{
             {ready.textures[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
             {ready.textures[1].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
@@ -384,9 +430,20 @@ void ResetKatanaEyeCapture(std::uint64_t frameSerial) noexcept {
         return;
     }
     ScopeLock lock(installed->lock);
-    if (installed->active != nullptr &&
-        (frameSerial == 0 || installed->active->pair.frameSerial == frameSerial)) {
+    if (frameSerial == 0) {
+        for (auto& capture : installed->captures) {
+            if (capture.pair.frameSerial != 0 && !capture.published) {
+                capture.abandoned = true;
+            }
+        }
         installed->active = nullptr;
+    } else if (auto* capture = FindCaptureBySerial(*installed, frameSerial)) {
+        if (!capture->published) {
+            capture->abandoned = true;
+        }
+        if (installed->active == capture) {
+            installed->active = nullptr;
+        }
     }
     // Close this serial even if Present raced with a Begin whose session
     // validation completed before this reset acquired the capture lock.

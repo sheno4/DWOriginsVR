@@ -1,9 +1,24 @@
 #pragma once
 
 #include <d3d12.h>
+#include <openxr/openxr.h>
 #include <wrl/client.h>
 
 namespace dwvr {
+
+struct XrBlitUvRect {
+    float uOffset{0.0f};
+    float vOffset{0.0f};
+    float uScale{1.0f};
+    float vScale{1.0f};
+};
+
+bool IsIdentityUvRect(const XrBlitUvRect& rect) noexcept;
+
+// Computes the exact UV sub-rectangle of a symmetric bounding projection
+// [-max(|tanL|,|tanR|), +max(|tanL|,|tanR|)] x [-max(|tanD|,|tanU|), +max(|tanD|,|tanU|)]
+// that samples the exact asymmetric OpenXR eye frustum [tanL, tanR] x [tanD, tanU].
+XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept;
 
 class XrBlit {
 public:
@@ -16,7 +31,8 @@ public:
     // source's actual state on that queue; it is restored after the copy.
     void Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                 ID3D12Resource* destination, ID3D12Resource* source,
-                D3D12_RESOURCE_STATES sourceState) const;
+                D3D12_RESOURCE_STATES sourceState,
+                const XrBlitUvRect& uvRect = {}) const;
 
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;

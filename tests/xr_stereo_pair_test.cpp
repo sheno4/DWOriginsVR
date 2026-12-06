@@ -443,7 +443,9 @@ XRAPI_ATTR XrResult XRAPI_CALL xrBeginFrame(XrSession, const XrFrameBeginInfo*) 
 
 XRAPI_ATTR XrResult XRAPI_CALL xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state,
                                            std::uint32_t capacity, std::uint32_t* count, XrView* views) {
-    if (info->displayTime != runtime.displayTime || info->space != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL)) {
+    const bool validTime = info->displayTime == runtime.displayTime ||
+                           info->displayTime == runtime.displayTime + runtime.period;
+    if (!validTime || info->space != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL)) {
         return OrderingError();
     }
     ++runtime.locateViews;
@@ -461,8 +463,9 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateViews(XrSession, const XrViewLocateInfo* 
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* location) {
+    const bool validTime = time == runtime.displayTime || time == runtime.displayTime + runtime.period;
     if (space != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_VIEW) ||
-        base != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) || time != runtime.displayTime) {
+        base != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) || !validTime) {
         return OrderingError();
     }
     ++runtime.locateHead;
@@ -986,6 +989,31 @@ void TestMissingStereoPair(const Gpu& gpu) {
     std::puts("PASS: transient missing pairs reproject only fresh complete stereo within the scene");
 }
 
+void TestPipelinedStereo(const Gpu& gpu) {
+    StartRuntime(gpu);
+    const Sources sources(gpu);
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "pipelined stereo configuration failed");
+
+    const auto frame1 = BeginStereo(session);
+    const auto pipelined = session.SampleNextStereoViews();
+    Require(pipelined && pipelined->serial == frame1.serial + 1 &&
+            pipelined->predictedDisplayTime == frame1.predictedDisplayTime + runtime.period,
+            "SampleNextStereoViews did not sample the next display period");
+    Require(session.EndStereoFrame(frame1, frame1, sources.For(frame1)), "first stereo frame failed");
+    CheckLayer(frame1.views, frame1.predictedDisplayTime);
+
+    const auto frame2 = BeginStereo(session);
+    Require(session.EndStereoFrame(frame2, *pipelined, sources.For(*pipelined)),
+            "pipelined stereo submission with earlier rendered pose failed");
+    CheckLayer(pipelined->views, frame2.predictedDisplayTime);
+    gpu.Wait();
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: pipelined stereo pose sampling and exact rendered-pose submission");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1003,6 +1031,7 @@ int main(int argc, char** argv) {
         TestSourceReplacement(gpu);
         TestNativeEyeExtents(gpu);
         TestMissingStereoPair(gpu);
+        TestPipelinedStereo(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {

@@ -143,17 +143,27 @@ bool SetProjection(CameraFields& camera, const XrFovf& fov) noexcept {
         return false;
     }
 
+    const float tanHalfX = std::fmax(std::fabs(left), std::fabs(right));
+    const float tanHalfY = std::fmax(std::fabs(bottom), std::fabs(top));
+    if (!std::isfinite(tanHalfX) || !std::isfinite(tanHalfY) ||
+        tanHalfX <= 0.0f || tanHalfY <= 0.0f) {
+        return false;
+    }
+
     auto& p = camera.projection;
     const float clipWScale = -p._34;
-    p._11 = 2.0f * clipWScale / horizontalSpan;
-    p._22 = 2.0f * clipWScale / verticalSpan;
-    p._31 = clipWScale * ((right + left) / horizontalSpan);
-    p._32 = clipWScale * ((top + bottom) / verticalSpan);
+    // Render Katana with a strictly symmetric bounding projection so every
+    // engine shader and frustum builder that assumes _31 == 0 and _32 == 0
+    // (deferred lighting, shadows, sky, volumetric fog, SSAO, post-effects)
+    // matches the geometry pass pixel-for-pixel. XrBlit crops the exact
+    // asymmetric OpenXR sub-rectangle when transferring to the headset.
+    p._11 = clipWScale / tanHalfX;
+    p._22 = clipWScale / tanHalfY;
+    p._31 = 0.0f;
+    p._32 = 0.0f;
 
-    // The engine stores a scalar FOV and an aspect. Match the new focal
-    // scales while the projection matrix carries the off-center shift.
-    camera.verticalFov = 2.0f * std::atan(verticalSpan / 2.0f);
-    camera.aspect = horizontalSpan / verticalSpan;
+    camera.verticalFov = 2.0f * std::atan(tanHalfY);
+    camera.aspect = tanHalfX / tanHalfY;
     return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f &&
            std::isfinite(camera.verticalFov) && camera.verticalFov > 0.0f &&
            std::isfinite(camera.aspect) && camera.aspect > 0.0f;
@@ -243,6 +253,13 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
     std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
     std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
                 sizeof(fields.verticalFov) + sizeof(fields.aspect));
+    // Zero camera->roll (+0x150) when present so Camera::BuildView (0x23bfc70)
+    // reproduces fields.view from (eye, at, up) without double-applying roll.
+    constexpr std::size_t kCameraRollOffset = 0x150;
+    if (camera.size() >= kCameraRollOffset + sizeof(float)) {
+        constexpr float zeroRoll = 0.0f;
+        std::memcpy(camera.data() + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
+    }
     return true;
 }
 
@@ -310,8 +327,7 @@ bool PreserveKatanaShiftedSkyView(std::span<std::byte> localCamera,
         !IsFinite(source.baseView) || !IsFinite(source.view) || !IsFinite(source.projection) ||
         !IsRigid(source.view, XMLoadFloat4x4(&source.view)) ||
         local.projection._34 != -1.0f || source.projection._34 != -1.0f ||
-        source.projection._11 <= 0.0f || source.projection._22 <= 0.0f ||
-        (source.projection._31 == 0.0f && source.projection._32 == 0.0f)) {
+        source.projection._11 <= 0.0f || source.projection._22 <= 0.0f) {
         return false;
     }
     const float shift = local.eye.y - source.eye.y;

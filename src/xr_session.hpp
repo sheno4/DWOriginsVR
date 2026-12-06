@@ -61,6 +61,10 @@ public:
     // frame must be ended unchanged, even when the producer has no eyes.
     std::optional<StereoFrame> BeginStereoFrame();
 
+    // Non-blocking pose prediction for the next pipelined engine frame while
+    // the current frame is still being rendered or presented.
+    std::optional<StereoFrame> SampleNextStereoViews();
+
     // The engine producer supplies one nonzero sceneEpoch from the snapshot
     // used to render both views and enqueues both writes on the bound queue
     // before ending the frame. Pass the left and right sources in that order,
@@ -76,6 +80,12 @@ public:
     // An outdated token leaves the current frame open. True means OpenXR
     // accepted the newly rendered pair.
     bool EndStereoFrame(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources,
+                        bool repeatOnMissing = false);
+
+    // Ends the active OpenXR frame using sources rendered for a pipelined
+    // StereoFrame sample (supplying its exact rendered eye poses and FOVs).
+    bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
+                        const std::array<EyeRenderSource, 2>& sources,
                         bool repeatOnMissing = false);
 
     // End the tracked frame with a head-locked menu using the final game
