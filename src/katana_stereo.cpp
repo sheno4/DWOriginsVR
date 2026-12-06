@@ -353,6 +353,44 @@ bool PreserveKatanaShiftedSkyView(std::span<std::byte> localCamera,
     return true;
 }
 
+bool PreserveKatanaZeroOriginSkyView(std::span<std::byte> localCamera,
+                                     std::span<const std::byte> sourceCamera) noexcept {
+    if (localCamera.size() < KatanaCameraBasis{}.size() || sourceCamera.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    auto* bytes = localCamera.data() + cameraFieldsOffset;
+    CameraFields local{};
+    CameraFields source{};
+    std::memcpy(&local, bytes, sizeof(local));
+    std::memcpy(&source, sourceCamera.data() + cameraFieldsOffset, sizeof(source));
+    if (!IsFinite(local.projection) || !IsFinite(source.view) || !IsFinite(source.projection) ||
+        !IsRigid(source.view, XMLoadFloat4x4(&source.view)) ||
+        local.projection._34 != -1.0f || source.projection._34 != -1.0f ||
+        source.projection._11 <= 0.0f || source.projection._22 <= 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 zeroView = source.view;
+    zeroView._41 = 0.0f;
+    zeroView._42 = 0.0f;
+    zeroView._43 = 0.0f;
+    zeroView._44 = 1.0f;
+    local.baseView = zeroView;
+    local.view = zeroView;
+    local.projection._11 = source.projection._11;
+    local.projection._22 = source.projection._22;
+    local.projection._31 = source.projection._31;
+    local.projection._32 = source.projection._32;
+    XMStoreFloat4x4(&local.viewProjection, XMLoadFloat4x4(&local.view) * XMLoadFloat4x4(&local.projection));
+    if (!IsFinite(local.baseView) || !IsFinite(local.view) || !IsFinite(local.projection) ||
+        !IsFinite(local.viewProjection)) {
+        return false;
+    }
+    constexpr auto start = offsetof(CameraFields, baseView);
+    constexpr auto end = offsetof(CameraFields, nearPlane);
+    std::memcpy(bytes + start, reinterpret_cast<const std::byte*>(&local) + start, end - start);
+    return true;
+}
+
 bool ComputeKatanaAsymmetricUvToViewRay(std::span<const std::byte> projection,
                                         std::array<float, 4>& outRay) noexcept {
     if (projection.size() < sizeof(XMFLOAT4X4)) {

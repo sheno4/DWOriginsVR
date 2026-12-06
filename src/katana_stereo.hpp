@@ -50,6 +50,11 @@ bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
 bool PreserveKatanaShiftedSkyView(std::span<std::byte> localCamera,
                                   std::span<const std::byte> sourceCamera) noexcept;
 
+// Preserve sourceCamera's stereo orientation and lens on a zero-origin sky
+// dome camera (eye == 0, at == source.at - source.eye, keeping local depth).
+bool PreserveKatanaZeroOriginSkyView(std::span<std::byte> localCamera,
+                                     std::span<const std::byte> sourceCamera) noexcept;
+
 // Compute the exact UV-to-view-ray mapping (scaleX, scaleY, biasX, biasY)
 // for a reverse-depth asymmetric perspective projection (_34 == -1).
 // Returns false when the projection is symmetric or invalid.

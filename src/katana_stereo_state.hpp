@@ -1,0 +1,154 @@
+#pragma once
+
+#include "katana_native_views.hpp"
+
+#include <safetyhook.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+
+namespace dwvr::stock_stereo_detail {
+
+inline constexpr std::uint32_t kNestedView = 0x80000000;
+inline constexpr std::size_t kWorldShadowRendererVtable = 0x33ef168;
+inline constexpr std::size_t kSlotArray = 0x158;
+inline constexpr std::size_t kSkyLight = 0x3c70;
+inline constexpr std::size_t kWriter = 0x20;
+inline constexpr std::size_t kTargetEntrySize = 0x268;
+inline constexpr std::size_t kWriterTargets = 0x2990;
+inline constexpr std::size_t kWriterTargetCount = 0x2998;
+inline constexpr std::size_t kWriterTargetIndex = 0x299c;
+inline constexpr std::size_t kSkyCameraPayloadOffset = 0x10;
+inline constexpr std::size_t kSkyDrawReturnOffset = 0x9238;
+inline constexpr std::size_t kSkyDrawResultRva = 0x1fc95ba;
+inline constexpr std::size_t kExposurePublishRva = 0x1ca3728;
+inline constexpr std::size_t kExposureTextureVtable = 0x35629d8;
+inline constexpr std::size_t kExposureTextureSurface = 0x68;
+inline constexpr std::size_t kViewSettingEyeTextures = 0x468;
+inline constexpr std::size_t kPublishedExposureTexture = 0x50;
+inline constexpr std::size_t kSurfaceVtable = 0x355eb78;
+inline constexpr std::size_t kPushColorBinding = 0x9d8b90;
+inline constexpr std::size_t kCopyColorBinding = 0x220c040;
+inline constexpr std::size_t kPopColorBinding = 0x9d8060;
+
+struct ColorBinding {
+    std::int32_t depth{};
+    const void* surface{};
+};
+
+struct Recording {
+    KatanaScenePackage scene;
+    std::optional<KatanaNativeViewPair> pair;
+    std::uintptr_t stack{};
+    const void* context{};
+    const void* package{};
+    const void* graph{};
+    const void* rightGraphOwner{};
+    void* writer{};
+    ColorBinding base;
+    const void* primarySceneColor{};
+    const void* primaryExposureTexture{};
+    std::optional<float> primaryLuminance;
+    std::optional<float> primaryExposureScale;
+    std::optional<float> primaryApplyExposure;
+    std::optional<float> primaryToneMapScale;
+    std::uint32_t slot{};
+    std::uint32_t viewEyes{};
+    std::uint32_t applyEyes{};
+    std::uint32_t colorEyes{};
+    const std::byte* skyCameraPayload{};
+    std::uintptr_t skyDrawCallerStack{};
+    std::uint32_t skyProjectionEyes{};
+    std::uint32_t skyRayOpticsEyes{};
+    std::uint32_t skyDomeOpticsEyes{};
+    std::uint32_t skyCallEyes{};
+    std::uint32_t skyCompositeEyes{};
+    std::array<std::uint32_t, 2> skyResults{};
+    std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
+    bool worldPackage{};
+    bool rightReflectionBindings{};
+};
+
+enum class Stage : std::uint64_t {
+    Graph = 1ull << 0,
+    Scene = 1ull << 1,
+    ColorTarget = 1ull << 2,
+    Draw = 1ull << 3,
+    RightOwner = 1ull << 4,
+    StereoColors = 1ull << 5,
+    StereoWorldBindingsMissing = 1ull << 7,
+    ShadowBounds = 1ull << 8,
+    BattleChildren = 1ull << 9,
+    MissingBattleChild = 1ull << 10,
+    StereoWorldBindingsReady = 1ull << 11,
+    SharedSkyLight = 1ull << 12,
+    SceneLighting = 1ull << 13,
+    StereoExposure = 1ull << 14,
+    RightReflectionHistory = 1ull << 15,
+    RightSceneClear = 1ull << 17,
+    DlssViewports = 1ull << 18,
+    RightNativeSceneClear = 1ull << 19,
+    EyeExposureCopied = 1ull << 20,
+    EyeExposureUnavailable = 1ull << 21,
+    StereoToneMap = 1ull << 22,
+    WorldExposureCopied = 1ull << 23,
+    WorldExposureUnavailable = 1ull << 24,
+    RightShadowCacheFixed = 1ull << 25,
+    RightSubLightShadows = 1ull << 26,
+    NatureSkyUpdateOptics = 1ull << 27,
+    WorldShadowStaticCacheReset = 1ull << 28,
+    VolumetricFogStereoFresh = 1ull << 29,
+    MeshletDualViewSlotFixed = 1ull << 30,
+    BattleSkyDomeOptics = 1ull << 31,
+};
+
+struct Site {
+    std::size_t rva;
+    std::span<const std::uint8_t> expected;
+    void (*callback)(SafetyHookContext&) noexcept;
+};
+
+extern thread_local Recording recording;
+extern std::atomic<bool> ready;
+extern const std::byte* gameImage;
+
+bool FirstReport(Stage stage) noexcept;
+std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept;
+
+template <typename T>
+inline T Read(const void* address, std::size_t offset = 0) noexcept {
+    T result{};
+    std::memcpy(&result, static_cast<const std::byte*>(address) + offset, sizeof(result));
+    return result;
+}
+
+template <typename T>
+inline T ReadAt(std::uintptr_t address) noexcept {
+    return Read<T>(reinterpret_cast<const void*>(address));
+}
+
+inline const void* View(const void* package, std::uint32_t slot) noexcept {
+    return Read<const void*>(package, kSlotArray + slot * sizeof(void*));
+}
+
+inline bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t slot) noexcept {
+    const auto& work = recording;
+    return work.pair && reinterpret_cast<const void*>(context) == work.context &&
+           reinterpret_cast<const void*>(package) == work.scene.package && slot == work.slot &&
+           work.colorEyes == (slot == 0 ? 0u : 1u) &&
+           Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
+}
+
+inline bool HasSkyLight(const void* record) noexcept {
+    return record && Read<const void*>(record, 8);
+}
+
+std::span<const Site> GetKatanaStereoSkySites() noexcept;
+std::span<const Site> GetKatanaStereoShadowFxSites() noexcept;
+
+}  // namespace dwvr::stock_stereo_detail

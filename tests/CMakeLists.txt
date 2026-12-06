@@ -10,6 +10,7 @@ find_path(OPENXR_INCLUDE_DIR openxr/openxr.h REQUIRED)
 add_executable(xr_stereo_pair_test
     xr_stereo_pair_test.cpp
     ../src/xr_session.cpp
+    ../src/xr_session_transfer.cpp
     ../src/xr_blit.cpp
 )
 set_property(TARGET xr_stereo_pair_test PROPERTY CXX_SCAN_FOR_MODULES OFF)

@@ -324,12 +324,68 @@ bool TestShiftedSkyView() {
     return true;
 }
 
+bool TestZeroOriginSkyView() {
+    auto native = MakeNativeReverseDepthCamera();
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const auto rollQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), -18.0f * kDeg);
+    XMFLOAT4 q{};
+    XMStoreFloat4(&q, rollQ);
+    const XrView rolledEye{XR_TYPE_VIEW, nullptr, {{q.x, q.y, q.z, q.w}, {+0.032f, -0.04f, 0.0f}},
+                           {-40.0f * kDeg, 50.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}};
+    auto source = native;
+    if (!ApplyKatanaEye(source, anchor, rolledEye, 100.0f)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaEye (zero-origin sky) failed\n");
+        return false;
+    }
+    auto local = source;
+    const XMFLOAT4 zeroEye{0.0f, 0.0f, 0.0f, 1.0f};
+    std::memcpy(local.data() + 0x10, &zeroEye, sizeof(zeroEye));
+    if (!PreserveKatanaZeroOriginSkyView(local, source)) {
+        std::fprintf(stderr, "FAIL: PreserveKatanaZeroOriginSkyView failed\n");
+        return false;
+    }
+    XMFLOAT4X4 srcView{}, dstView{}, dstBase{}, srcProj{}, dstProj{}, dstVp{};
+    std::memcpy(&srcView, source.data() + 0x80, sizeof(srcView));
+    std::memcpy(&dstBase, local.data() + 0x40, sizeof(dstBase));
+    std::memcpy(&dstView, local.data() + 0x80, sizeof(dstView));
+    std::memcpy(&srcProj, source.data() + 0xc0, sizeof(srcProj));
+    std::memcpy(&dstProj, local.data() + 0xc0, sizeof(dstProj));
+    std::memcpy(&dstVp, local.data() + 0x100, sizeof(dstVp));
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!Near(srcView.m[r][c], dstView.m[r][c], 1.0e-5f) ||
+                !Near(dstBase.m[r][c], dstView.m[r][c], 1.0e-5f)) {
+                std::fprintf(stderr, "FAIL: zero-origin sky rotation mismatch at (%d,%d)\n", r, c);
+                return false;
+            }
+        }
+    }
+    if (dstView._41 != 0.0f || dstView._42 != 0.0f || dstView._43 != 0.0f || dstView._44 != 1.0f ||
+        dstProj._11 != srcProj._11 || dstProj._22 != srcProj._22 ||
+        dstProj._31 != srcProj._31 || dstProj._32 != srcProj._32) {
+        std::fprintf(stderr, "FAIL: zero-origin sky translation or lens mismatch\n");
+        return false;
+    }
+    XMFLOAT4X4 expectedVp{};
+    XMStoreFloat4x4(&expectedVp, XMLoadFloat4x4(&dstView) * XMLoadFloat4x4(&dstProj));
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!Near(dstVp.m[r][c], expectedVp.m[r][c], 1.0e-4f)) {
+                std::fprintf(stderr, "FAIL: zero-origin sky ViewProjection mismatch at (%d,%d)\n", r, c);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
     if (!TestSymmetricBoundingFrustumAndCropEquivalence()) return 1;
     if (!TestExplicitAsymmetricHelpers()) return 1;
     if (!TestShiftedSkyView()) return 1;
+    if (!TestZeroOriginSkyView()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

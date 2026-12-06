@@ -1,0 +1,253 @@
+#include "katana_stereo_state.hpp"
+
+#include "katana_stereo.hpp"
+#include "log.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace dwvr::stock_stereo_detail {
+namespace {
+
+void SupplyRightSkyLight(std::uintptr_t package, std::uintptr_t& lightRegister) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || work.colorEyes != 1 ||
+        reinterpret_cast<const void*>(package) != work.scene.package ||
+        HasSkyLight(reinterpret_cast<const void*>(lightRegister))) {
+        return;
+    }
+    const auto* sun = Read<const void*>(work.pair->views[0], kSkyLight);
+    if (HasSkyLight(sun)) {
+        // These consumers read the world light's direction and radiance. The
+        // right view, render context and writable texture bindings stay intact.
+        lightRegister = reinterpret_cast<std::uintptr_t>(sun);
+        if (FirstReport(Stage::SharedSkyLight)) {
+            Log("Katana supplied the same-frame directional light to a right-eye sky or exposure pass.");
+        }
+    }
+}
+
+void ResolveRightSkyUpdate(SafetyHookContext& ctx) noexcept {
+    if (ctx.rsi == kKatanaStereoRightSlot && reinterpret_cast<const void*>(ctx.r15) == recording.context) {
+        SupplyRightSkyLight(ctx.r13, ctx.rax);
+    }
+}
+
+void ResolveRightSkyDraw(SafetyHookContext& ctx) noexcept {
+    if (ctx.rdi == kKatanaStereoRightSlot && reinterpret_cast<const void*>(ctx.r15) == recording.context) {
+        SupplyRightSkyLight(ctx.rsi, ctx.rcx);
+    }
+}
+
+void ResolveRightSkyAmbient(SafetyHookContext& ctx) noexcept {
+    if (recording.pair && reinterpret_cast<const void*>(ctx.rax) == recording.pair->views[1]) {
+        SupplyRightSkyLight(ctx.rdi, ctx.r14);
+    }
+}
+
+void ResolveRightLightingInput(SafetyHookContext& ctx) noexcept {
+    if (static_cast<std::uint32_t>(ctx.rdx) != kKatanaStereoRightSlot || !recording.pair) {
+        return;
+    }
+    // Get the input for the two ViewSetting exposure calls and NatureSky draw.
+    // Other routines using this accessor keep their native per-view result.
+    const auto* caller = ReadAt<const void*>(ctx.rsp);
+    if (caller == gameImage + 0x1ca3113 || caller == gameImage + 0x1ca3984 || caller == gameImage + 0x1ee1f16) {
+        SupplyRightSkyLight(ctx.rcx, ctx.rax);
+    }
+}
+
+void PreserveSkyProjection(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x7c);
+    if (!work.scene.package || slot != work.slot ||
+        reinterpret_cast<const void*>(ctx.r12) != work.context ||
+        ReadAt<const void*>(ctx.rbp - 0x70) != work.scene.package ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | slot) ||
+        ctx.rcx != ctx.rbp + 0x1d40 || (ctx.rdx & 0xff) != 1 || (ctx.r8 & 0xff) != 1) {
+        return;
+    }
+    const auto* view = slot == 0 ? work.scene.trackedPrimaryView
+                                 : (work.pair ? work.pair->views[1] : nullptr);
+    constexpr std::size_t projection = 0xc0;
+    constexpr std::size_t projectionSize = 16 * sizeof(float);
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rcx);
+    if (!view || view != View(work.scene.package, slot) ||
+        std::memcmp(localCamera + projection, view + projection, projectionSize) != 0) {
+        return;
+    }
+    // Keep the eye's basis and frustum. The camera update can reconstruct
+    // the look-at basis and apply the authored view angle a second time.
+    constexpr std::size_t eyeHeight = 0x14;
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x1eb0);
+    if (!PreserveKatanaSkyView({localCamera, KatanaCameraBasis{}.size()}, Read<float>(sourceCamera, eyeHeight))) {
+        return;
+    }
+    // The original update still runs and sees both matrices up to date.
+    localCamera[0x160] = std::byte{0};
+    localCamera[0x161] = std::byte{0};
+    ctx.rdx &= ~std::uintptr_t{0xff};
+    ctx.r8 &= ~std::uintptr_t{0xff};
+    const auto returnSlot = ctx.rbp + kSkyDrawReturnOffset;
+    if (!work.skyCameraPayload && ReadAt<const void*>(returnSlot) == gameImage + kSkyDrawResultRva) {
+        work.skyCameraPayload = localCamera + kSkyCameraPayloadOffset;
+        work.skyDrawCallerStack = returnSlot + sizeof(std::uintptr_t);
+    }
+    work.skyProjectionEyes |= slot == 0 ? 1u : 2u;
+}
+
+void PreserveSkyRayOptics(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.skyCameraPayload || ctx.rsp >= work.skyDrawCallerStack ||
+        reinterpret_cast<const std::byte*>(ctx.r14) != work.skyCameraPayload ||
+        !IsStereoPass(reinterpret_cast<std::uintptr_t>(work.context),
+                      reinterpret_cast<std::uintptr_t>(work.scene.package), work.slot)) {
+        return;
+    }
+    // The sky material holds the first camera's payload. The native cloud
+    // branch has just built a second camera with a zero origin and its own
+    // depth range. Restore this eye's orientation and lens before it unprojects
+    // the four cloud rays from that second camera.
+    constexpr auto cameraSize = KatanaCameraBasis{}.size();
+    auto* rayCamera = reinterpret_cast<std::byte*>(ctx.rbp + 0x1b0);
+    const auto* skyCamera = work.skyCameraPayload - kSkyCameraPayloadOffset;
+    if (PreserveKatanaSkyRayOptics({rayCamera, cameraSize}, {skyCamera, cameraSize})) {
+        work.skyRayOpticsEyes |= work.slot == 0 ? 1u : 2u;
+    }
+}
+
+void PreserveNatureSkyUpdateProjection(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !recording.scene.package ||
+        (!recording.pair && !recording.scene.trackedPrimaryView)) {
+        return;
+    }
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rbp + 0x1c70);
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x1de0);
+    if (PreserveKatanaShiftedSkyView({localCamera, KatanaCameraBasis{}.size()},
+                                     {sourceCamera, KatanaCameraBasis{}.size()}) &&
+        FirstReport(Stage::NatureSkyUpdateOptics)) {
+        Log("Katana preserved stereo VR optics in NatureSky aerial-perspective update.");
+    }
+}
+
+void PreserveBattleSkyDomeZeroOrigin(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x50);
+    if (!work.scene.package || slot != work.slot ||
+        ReadAt<const void*>(ctx.rbp - 0x60) != work.context ||
+        ReadAt<const void*>(ctx.rbp - 0x68) != work.scene.package ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | slot) ||
+        ctx.rcx != ctx.rbp + 0x2ea0 || (ctx.rdx & 0xff) != 1 || (ctx.r8 & 0xff) != 1) {
+        return;
+    }
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rcx);
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x3280);
+    if (!PreserveKatanaZeroOriginSkyView({localCamera, KatanaCameraBasis{}.size()},
+                                         {sourceCamera, KatanaCameraBasis{}.size()})) {
+        return;
+    }
+    localCamera[0x160] = std::byte{0};
+    localCamera[0x161] = std::byte{0};
+    ctx.rdx &= ~std::uintptr_t{0xff};
+    ctx.r8 &= ~std::uintptr_t{0xff};
+    work.skyDomeOpticsEyes |= slot == 0 ? 1u : 2u;
+    if (FirstReport(Stage::BattleSkyDomeOptics)) {
+        Log("Katana preserved stereo VR optics in battle sky dome passes.");
+    }
+}
+
+void PreserveBattleSkyDomeShifted(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x50);
+    if (!work.scene.package || slot != work.slot ||
+        ReadAt<const void*>(ctx.rbp - 0x60) != work.context ||
+        ReadAt<const void*>(ctx.rbp - 0x68) != work.scene.package ||
+        Read<std::uint32_t>(work.context, 0x788) != (kNestedView | slot) ||
+        ctx.rcx != ctx.rbp + 0x3010 || (ctx.rdx & 0xff) != 1 || (ctx.r8 & 0xff) != 1) {
+        return;
+    }
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rcx);
+    const auto* sourceCamera = reinterpret_cast<const std::byte*>(ctx.rbp + 0x3280);
+    if (!PreserveKatanaShiftedSkyView({localCamera, KatanaCameraBasis{}.size()},
+                                      {sourceCamera, KatanaCameraBasis{}.size()})) {
+        return;
+    }
+    localCamera[0x160] = std::byte{0};
+    localCamera[0x161] = std::byte{0};
+    ctx.rdx &= ~std::uintptr_t{0xff};
+    ctx.r8 &= ~std::uintptr_t{0xff};
+    work.skyDomeOpticsEyes |= slot == 0 ? 4u : 8u;
+    if (FirstReport(Stage::BattleSkyDomeOptics)) {
+        Log("Katana preserved stereo VR optics in battle sky dome passes.");
+    }
+}
+
+void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
+    if (recording.skyDrawCallerStack == ctx.rsp) {
+        recording.skyCameraPayload = nullptr;
+        recording.skyDrawCallerStack = 0;
+    }
+    if (!recording.pair || reinterpret_cast<const void*>(ctx.rsi) != recording.scene.package) {
+        return;
+    }
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x78);
+    const auto arg = ReadAt<std::uintptr_t>(ctx.rbp - 0x60);
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) && arg &&
+        IsStereoPass(ReadAt<std::uintptr_t>(arg + 0xf0), ctx.rsi, slot)) {
+        const auto eye = slot == 0 ? 0u : 1u;
+        recording.skyCallEyes |= 1u << eye;
+        recording.skyResults[eye] = static_cast<std::uint32_t>(ctx.rax);
+    }
+}
+
+void ObserveSkyComposite(SafetyHookContext& ctx) noexcept {
+    const auto slot = ReadAt<std::uint32_t>(ctx.rbp - 0x7c);
+    if ((slot == 0 || slot == kKatanaStereoRightSlot) &&
+        IsStereoPass(ReadAt<std::uintptr_t>(ctx.rbp + 0x1d30), ReadAt<std::uintptr_t>(ctx.rbp - 0x70), slot)) {
+        recording.skyCompositeEyes |= slot == 0 ? 1u : 2u;
+    }
+}
+
+constexpr std::uint8_t kSkyUpdate[]{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5a, 0x0f, 0x00, 0x00};
+constexpr std::uint8_t kSkyDraw[]{0x48, 0x85, 0xc9, 0x0f, 0x84, 0xca, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kSkyAmbient[]{0x4d, 0x85, 0xf6, 0x74, 0x06, 0x4d, 0x8b, 0x76, 0x08};
+constexpr std::uint8_t kSkyProjection[]{0xe8, 0x77, 0xd0, 0x4d, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00};
+constexpr std::uint8_t kSkyRayOptics[]{0x0f, 0x28, 0x85, 0x30, 0x02, 0x00, 0x00,
+                                       0x48, 0x8d, 0x95, 0x70, 0x02, 0x00, 0x00};
+constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c, 0x8b, 0x7d, 0xb0};
+constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
+constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
+constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
+constexpr std::uint8_t kNatureSkyUpdateProj[]{
+    0x0f, 0x28, 0x85, 0xf0, 0x1c, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x30, 0x1d, 0x00, 0x00,
+};
+constexpr std::uint8_t kBattleSkyDomeZeroBytes[]{
+    0xe8, 0xeb, 0x2e, 0x4e, 0x00, 0x48, 0x8d, 0x85, 0x30, 0x09, 0x00, 0x00,
+};
+constexpr std::uint8_t kBattleSkyDomeShiftBytes[]{
+    0xe8, 0x82, 0x2b, 0x4e, 0x00, 0x41, 0x0f, 0x28, 0x45, 0x00, 0x48, 0x8d,
+};
+
+constexpr std::array kSkySites{
+    Site{0x1ee00bb, kSkyUpdate, &ResolveRightSkyUpdate},
+    Site{0x1ee04a7, kNatureSkyUpdateProj, &PreserveNatureSkyUpdateProjection},
+    Site{0x1fc941a, kSkyDraw, &ResolveRightSkyDraw},
+    Site{0x1ee119b, kSkyAmbient, &ResolveRightSkyAmbient},
+    Site{0x1ee1fb4, kSkyProjection, &PreserveSkyProjection},
+    Site{0x1edc140, kBattleSkyDomeZeroBytes, &PreserveBattleSkyDomeZeroOrigin},
+    Site{0x1edc4a9, kBattleSkyDomeShiftBytes, &PreserveBattleSkyDomeShifted},
+    Site{0x2616bbc, kSkyRayOptics, &PreserveSkyRayOptics},
+    Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
+    Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
+    Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
+    Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
+};
+
+}  // namespace
+
+std::span<const Site> GetKatanaStereoSkySites() noexcept {
+    return kSkySites;
+}
+
+}  // namespace dwvr::stock_stereo_detail

@@ -50,6 +50,7 @@ add_library(DWOriginsVR MODULE
     src/mod.cpp
     src/xr_blit.cpp
     src/xr_session.cpp
+    src/xr_session_transfer.cpp
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")
 target_compile_definitions(DWOriginsVR PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -91,9 +92,15 @@ if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
         src/katana_eye_output.cpp
         src/katana_eye_resources.cpp
         src/katana_eye_bindings.cpp
+        src/katana_menu_state.cpp
         src/katana_native_views.cpp
         src/katana_right_slot.cpp
+        src/katana_scene_registration.cpp
+        src/katana_stereo_shadows_fx.cpp
+        src/katana_stereo_sky.cpp
         src/katana_stock_stereo.cpp
+        src/katana_view_handoff.cpp
+        src/native_stereo_session.cpp
     )
 endif()
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
