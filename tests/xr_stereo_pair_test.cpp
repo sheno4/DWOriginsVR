@@ -953,9 +953,26 @@ void TestNativeEyeExtents(const Gpu& gpu) {
     Require(session.EndStereoFrame(frame, pair) && runtime.releases == 2, "asymmetric native eye copy failed");
     CheckLayer(frame.views, frame.predictedDisplayTime);
     gpu.VerifyRestoredStates(pair);
+
+    // Katana's offscreen HdrOutput RT is allocated as *_TYPELESS (e.g. B8G8R8A8_TYPELESS = 90)
+    // while the DXGI swapchain is UNORM. Verify typeless eye sources validate and blit cleanly.
+    const auto typelessFrame = BeginStereo(session);
+    std::array<ComPtr<ID3D12Resource>, 2> typelessTextures;
+    std::array<dwvr::EyeRenderSource, 2> typelessPair;
+    for (std::uint32_t eye = 0; eye < typelessPair.size(); ++eye) {
+        typelessTextures[eye] = MakeTexture(gpu.device.Get(), runtime.eyeWidth[eye], runtime.eyeHeight[eye],
+                                            DXGI_FORMAT_B8G8R8A8_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        typelessPair[eye] = {typelessTextures[eye].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, gpu.queue.Get(),
+                             1, typelessFrame.serial, eye};
+    }
+    Require(session.EndStereoFrame(typelessFrame, typelessPair) && runtime.releases == 4,
+            "typeless offscreen eye source was rejected or failed to blit");
+    CheckLayer(typelessFrame.views, typelessFrame.predictedDisplayTime);
+    gpu.Wait();
+
     session.Reset();
     CheckBalanced();
-    std::puts("PASS: same-frame textures at two distinct OpenXR eye sizes");
+    std::puts("PASS: same-frame textures at two distinct OpenXR eye sizes (including TYPELESS)");
 }
 
 void TestMissingStereoPair(const Gpu& gpu) {
