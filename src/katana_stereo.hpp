@@ -125,24 +125,44 @@ bool DeriveKatanaHeadToWorld(std::span<const std::byte, 64> anchorViewBytes,
                              std::span<std::byte, 64> outHeadToWorldBytes) noexcept;
 
 // Builds a row-vector 4x4 affine matrix mapping Katana StaticScreenLayout canvas
-// space (via its original ortho VP_orig) onto a 3D plane anchored straight ahead
-// inside the 3D scene in gameplay/anchor forward space.
+// space (supporting both Mode 1 Ortho and Mode 0 Perspective VP_orig by dividing
+// by vp._44) onto a strictly upright, horizontal 3D plane floating straight ahead
+// of headPos in gameplay/anchor forward yaw (zero pitch, zero roll, never follows HMD rotation).
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<const std::byte, 64> anchorViewBytes,
+                                    std::span<const std::byte, 64> headToWorldBytes,
                                     float unitsPerMeter, float distanceMeters,
                                     float widthMeters, float heightMeters,
-                                    std::span<std::byte, 64> outAffineBytes) noexcept;
+                                    std::span<std::byte, 64> outAffineBytes,
+                                    std::array<float, 3>* outPlaneCenter = nullptr) noexcept;
 
 // Builds a row-vector 4x4 affine matrix mapping a unit's overhead UI cluster
 // (centered at canvas NDC pivotNdcX/Y) directly into 3D world space at worldPos
-// facing the VR head camera, preserving 16:9 glyph/bar proportions.
+// using a roll-free upright head-facing basis, preserving 16:9 glyph/bar proportions
+// for both Mode 1 Ortho and Mode 0 Perspective VP_orig.
 bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigBytes,
                                         float pivotNdcX, float pivotNdcY,
                                         const std::array<float, 3>& worldPos,
                                         std::span<const std::byte, 64> headToWorldBytes,
                                         float unitsPerMeter,
                                         float nudgeTowardHeadMeters,
-                                        std::span<std::byte, 64> outAffineBytes) noexcept;
+                                        std::span<std::byte, 64> outAffineBytes,
+                                        std::array<float, 3>* outPivotOrigin = nullptr) noexcept;
+
+// Evaluates a Katana SSL element matrix's origin clip-W (w0) and perspective-divided
+// canvas NDC coordinates (ndcX, ndcY) through VP_orig (works for both Mode 1 Ortho
+// and Mode 0 Perspective).
+bool EvaluateKatanaUiElementWAndNdc(std::span<const std::byte, 64> elemMatBytes,
+                                   std::span<const std::byte, 64> vpOrigBytes,
+                                   float& outW, float& outNdcX, float& outNdcY) noexcept;
+
+// Scales a reference-plane UI affine matrix (built at refW == vp._44 around
+// pivotOrigin) to exact element clip-W (elementW) so elements with non-zero
+// canvas Z in perspective SSL mode project with zero scale/pivot error.
+bool AdjustKatanaUiAffineForW(std::span<const std::byte, 64> baseAffineBytes,
+                              const std::array<float, 3>& pivotOrigin,
+                              float refW, float elementW,
+                              std::span<std::byte, 64> outAffineBytes) noexcept;
 
 // Projects a 3D world point through a row-vector ViewProjection matrix into NDC.
 // Returns false if the point is behind the camera (clip.w <= 0) or non-finite.

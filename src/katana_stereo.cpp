@@ -468,11 +468,29 @@ bool DeriveKatanaHeadToWorld(std::span<const std::byte, 64> anchorViewBytes,
     return true;
 }
 
+namespace {
+
+bool IsValidKatanaUiViewProj(const XMFLOAT4X4& vp) noexcept {
+    // Accepts both Katana SSL Mode 1 (Ortho: _14=_24=_34=0, _44=1) and Mode 0
+    // (Perspective: _14=_24=0, _34=-1, _44=+eyeZ), while rejecting arbitrary
+    // rotated/world 3D perspective cameras whose _14/_24 are non-zero.
+    return IsFinite(vp) &&
+           std::fabs(vp._11) >= 1.0e-6f &&
+           std::fabs(vp._22) >= 1.0e-6f &&
+           std::fabs(vp._14) <= 1.0e-4f &&
+           std::fabs(vp._24) <= 1.0e-4f &&
+           vp._44 > 0.5f;
+}
+
+}  // namespace
+
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<const std::byte, 64> anchorViewBytes,
+                                    std::span<const std::byte, 64> headToWorldBytes,
                                     float unitsPerMeter, float distanceMeters,
                                     float widthMeters, float heightMeters,
-                                    std::span<std::byte, 64> outAffineBytes) noexcept {
+                                    std::span<std::byte, 64> outAffineBytes,
+                                    std::array<float, 3>* outPlaneCenter) noexcept {
     if (!std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
         !std::isfinite(distanceMeters) || distanceMeters <= 0.1f ||
         !std::isfinite(widthMeters) || widthMeters <= 0.05f ||
@@ -481,38 +499,71 @@ bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
     }
     XMFLOAT4X4 vp{};
     XMFLOAT4X4 anchorView{};
+    XMFLOAT4X4 headToWorld{};
     std::memcpy(&vp, vpOrigBytes.data(), sizeof(vp));
     std::memcpy(&anchorView, anchorViewBytes.data(), sizeof(anchorView));
+    std::memcpy(&headToWorld, headToWorldBytes.data(), sizeof(headToWorld));
     const XMMATRIX anchorViewMat = XMLoadFloat4x4(&anchorView);
-    if (!IsFinite(vp) || std::fabs(vp._11) < 1.0e-6f || std::fabs(vp._22) < 1.0e-6f ||
-        !IsRigid(anchorView, anchorViewMat)) {
+    const XMMATRIX headMat = XMLoadFloat4x4(&headToWorld);
+    if (!IsValidKatanaUiViewProj(vp) ||
+        !IsRigid(anchorView, anchorViewMat) ||
+        !IsRigid(headToWorld, headMat)) {
         return false;
     }
+
     const XMMATRIX anchorToWorld = XMMatrixInverse(nullptr, anchorViewMat);
-    const XMVECTOR right = XMVector3Normalize(anchorToWorld.r[0]);
-    const XMVECTOR up = XMVector3Normalize(anchorToWorld.r[1]);
-    const XMVECTOR forward = XMVector3Normalize(XMVectorNegate(anchorToWorld.r[2]));
-    const XMVECTOR origin = anchorToWorld.r[3];
+    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    const XMVECTOR rawForward = XMVectorNegate(anchorToWorld.r[2]);
+    XMVECTOR horizForward = XMVectorSet(XMVectorGetX(rawForward), 0.0f, XMVectorGetZ(rawForward), 0.0f);
+    if (XMVectorGetX(XMVector3LengthSq(horizForward)) < 1.0e-6f) {
+        const XMVECTOR rawRight = anchorToWorld.r[0];
+        const XMVECTOR horizRight = XMVectorSet(XMVectorGetX(rawRight), 0.0f, XMVectorGetZ(rawRight), 0.0f);
+        if (XMVectorGetX(XMVector3LengthSq(horizRight)) >= 1.0e-6f) {
+            // Right-handed: cross(+Y, +X) = -Z (forward).
+            horizForward = XMVector3Cross(worldUp, horizRight);
+        } else {
+            const XMVECTOR rawUp = anchorToWorld.r[1];
+            horizForward = XMVectorSet(XMVectorGetX(rawUp), 0.0f, XMVectorGetZ(rawUp), 0.0f);
+        }
+        if (XMVectorGetX(XMVector3LengthSq(horizForward)) < 1.0e-6f) {
+            horizForward = XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+        }
+    }
+    // Strictly upright horizontal gameplay forward yaw: zero camera pitch,
+    // zero camera roll, and completely independent of HMD head rotation.
+    const XMVECTOR forward = XMVector3Normalize(horizForward);
+    const XMVECTOR up = worldUp;
+    // Right-handed: cross(-Z, +Y) = +X (right).
+    const XMVECTOR right = XMVector3Normalize(XMVector3Cross(forward, up));
+    const XMVECTOR headPos = headMat.r[3];
 
     const float halfW = 0.5f * widthMeters * unitsPerMeter;
     const float halfH = 0.5f * heightMeters * unitsPerMeter;
-    const XMVECTOR planeCenter = XMVectorAdd(origin, XMVectorScale(forward, distanceMeters * unitsPerMeter));
+    const XMVECTOR planeCenter = XMVectorAdd(headPos, XMVectorScale(forward, distanceMeters * unitsPerMeter));
+    if (outPlaneCenter != nullptr) {
+        XMFLOAT3 centerF{};
+        XMStoreFloat3(&centerF, planeCenter);
+        *outPlaneCenter = {centerF.x, centerF.y, centerF.z};
+    }
 
     const XMVECTOR axisX = XMVectorScale(right, halfW);
     const XMVECTOR axisY = XMVectorScale(up, halfH);
+    const float invW = 1.0f / vp._44;
 
-    // Row-vector mapping: (x, y, z, 1) * A -> planeCenter + ndcX * axisX + ndcY * axisY.
-    const XMVECTOR row0 = XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12));
-    const XMVECTOR row1 = XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22));
-    const XMVECTOR row2 = XMVectorZero();
+    // Row-vector mapping at reference plane w = vp._44:
+    // (x, y, z, 1) * A -> planeCenter + ndcX * axisX + ndcY * axisY.
+    const XMVECTOR row0 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12)), invW);
+    const XMVECTOR row1 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22)), invW);
+    const XMVECTOR row2 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._31), XMVectorScale(axisY, vp._32)), invW);
     const XMVECTOR row3 = XMVectorSetW(
-        XMVectorAdd(planeCenter, XMVectorAdd(XMVectorScale(axisX, vp._41), XMVectorScale(axisY, vp._42))),
+        XMVectorAdd(planeCenter,
+                    XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._41), XMVectorScale(axisY, vp._42)), invW)),
         1.0f);
 
     XMMATRIX affine{};
     affine.r[0] = XMVectorSetW(row0, 0.0f);
     affine.r[1] = XMVectorSetW(row1, 0.0f);
-    affine.r[2] = row2;
+    affine.r[2] = XMVectorSetW(row2, 0.0f);
     affine.r[3] = row3;
 
     XMFLOAT4X4 out{};
@@ -530,7 +581,8 @@ bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigByt
                                         std::span<const std::byte, 64> headToWorldBytes,
                                         float unitsPerMeter,
                                         float nudgeTowardHeadMeters,
-                                        std::span<std::byte, 64> outAffineBytes) noexcept {
+                                        std::span<std::byte, 64> outAffineBytes,
+                                        std::array<float, 3>* outPivotOrigin) noexcept {
     if (!std::isfinite(pivotNdcX) || !std::isfinite(pivotNdcY) ||
         !std::isfinite(worldPos[0]) || !std::isfinite(worldPos[1]) || !std::isfinite(worldPos[2]) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
@@ -542,12 +594,9 @@ bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigByt
     std::memcpy(&vp, vpOrigBytes.data(), sizeof(vp));
     std::memcpy(&headToWorld, headToWorldBytes.data(), sizeof(headToWorld));
     const XMMATRIX headMat = XMLoadFloat4x4(&headToWorld);
-    if (!IsFinite(vp) || std::fabs(vp._11) < 1.0e-6f || std::fabs(vp._22) < 1.0e-6f ||
-        !IsRigid(headToWorld, headMat)) {
+    if (!IsValidKatanaUiViewProj(vp) || !IsRigid(headToWorld, headMat)) {
         return false;
     }
-    const XMVECTOR headRight = XMVector3Normalize(headMat.r[0]);
-    const XMVECTOR headUp = XMVector3Normalize(headMat.r[1]);
     const XMVECTOR headPos = headMat.r[3];
     const XMVECTOR targetPos = XMVectorSet(worldPos[0], worldPos[1], worldPos[2], 0.0f);
 
@@ -561,34 +610,128 @@ bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigByt
     const float nudgeUnits = std::min(nudgeTowardHeadMeters * unitsPerMeter, distUnits * 0.25f);
     const XMVECTOR billboardOrigin = XMVectorAdd(targetPos, XMVectorScale(dirToHead, nudgeUnits));
 
-    // Preserve constant designed angular scale across normal combat distances,
+    // Roll-free spherical-upright basis facing the player's head so overhead
+    // nameplates and HP bars stay level even when the user tilts their head.
+    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    XMVECTOR horizToHead = XMVectorSet(XMVectorGetX(dirToHead), 0.0f, XMVectorGetZ(dirToHead), 0.0f);
+    XMVECTOR billboardRight{};
+    if (XMVectorGetX(XMVector3LengthSq(horizToHead)) >= 1.0e-6f) {
+        horizToHead = XMVector3Normalize(horizToHead);
+        // Right-handed: cross(+Y, +Z_toHead) = +X (viewer's right).
+        billboardRight = XMVector3Normalize(XMVector3Cross(worldUp, horizToHead));
+    } else {
+        billboardRight = XMVector3Normalize(headMat.r[0]);
+    }
+    // Right-handed: cross(+Z_toHead, +X_right) = +Y (viewer's upright up).
+    const XMVECTOR billboardUp = XMVector3Normalize(XMVector3Cross(dirToHead, billboardRight));
+
+    // Preserve clean VR angular scale across normal combat distances,
     // using a strict 16:9 canvas aspect so text and HP bars stay unstretched.
     const float effectiveDistMeters = std::clamp(distMeters, 1.8f, 35.0f);
-    constexpr float kHalfHeightPerMeter = 0.46f;
+    constexpr float kHalfHeightPerMeter = 0.36f;
     constexpr float kCanvasAspect = 16.0f / 9.0f;
     const float halfH = effectiveDistMeters * unitsPerMeter * kHalfHeightPerMeter;
     const float halfW = halfH * kCanvasAspect;
 
-    const XMVECTOR axisX = XMVectorScale(headRight, halfW);
-    const XMVECTOR axisY = XMVectorScale(headUp, halfH);
+    const XMVECTOR axisX = XMVectorScale(billboardRight, halfW);
+    const XMVECTOR axisY = XMVectorScale(billboardUp, halfH);
+    const XMVECTOR pivotOrigin = XMVectorSubtract(
+        billboardOrigin,
+        XMVectorAdd(XMVectorScale(axisX, pivotNdcX), XMVectorScale(axisY, pivotNdcY)));
+    if (outPivotOrigin != nullptr) {
+        XMFLOAT3 poF{};
+        XMStoreFloat3(&poF, pivotOrigin);
+        *outPivotOrigin = {poF.x, poF.y, poF.z};
+    }
 
-    const XMVECTOR row0 = XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12));
-    const XMVECTOR row1 = XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22));
-    const XMVECTOR row2 = XMVectorZero();
+    const float invW = 1.0f / vp._44;
+    const XMVECTOR row0 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12)), invW);
+    const XMVECTOR row1 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22)), invW);
+    const XMVECTOR row2 = XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._31), XMVectorScale(axisY, vp._32)), invW);
     const XMVECTOR row3 = XMVectorSetW(
-        XMVectorAdd(billboardOrigin,
-                    XMVectorAdd(XMVectorScale(axisX, vp._41 - pivotNdcX),
-                                XMVectorScale(axisY, vp._42 - pivotNdcY))),
+        XMVectorAdd(pivotOrigin,
+                    XMVectorScale(XMVectorAdd(XMVectorScale(axisX, vp._41), XMVectorScale(axisY, vp._42)), invW)),
         1.0f);
 
     XMMATRIX affine{};
     affine.r[0] = XMVectorSetW(row0, 0.0f);
     affine.r[1] = XMVectorSetW(row1, 0.0f);
-    affine.r[2] = row2;
+    affine.r[2] = XMVectorSetW(row2, 0.0f);
     affine.r[3] = row3;
 
     XMFLOAT4X4 out{};
     XMStoreFloat4x4(&out, affine);
+    if (!IsFinite(out)) {
+        return false;
+    }
+    std::memcpy(outAffineBytes.data(), &out, sizeof(out));
+    return true;
+}
+
+bool EvaluateKatanaUiElementWAndNdc(std::span<const std::byte, 64> elemMatBytes,
+                                   std::span<const std::byte, 64> vpOrigBytes,
+                                   float& outW, float& outNdcX, float& outNdcY) noexcept {
+    XMFLOAT4X4 m{};
+    XMFLOAT4X4 vp{};
+    std::memcpy(&m, elemMatBytes.data(), sizeof(m));
+    std::memcpy(&vp, vpOrigBytes.data(), sizeof(vp));
+    if (!IsFinite(m) || !IsValidKatanaUiViewProj(vp)) {
+        return false;
+    }
+    const float tx = m._41;
+    const float ty = m._42;
+    const float tz = m._43;
+    const float w0 = tx * vp._14 + ty * vp._24 + tz * vp._34 + vp._44;
+    if (!std::isfinite(w0) || w0 <= 1.0e-3f) {
+        return false;
+    }
+    const float invW = 1.0f / w0;
+    const float ndcX = (tx * vp._11 + ty * vp._21 + tz * vp._31 + vp._41) * invW;
+    const float ndcY = (tx * vp._12 + ty * vp._22 + tz * vp._32 + vp._42) * invW;
+    if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) {
+        return false;
+    }
+    outW = w0;
+    outNdcX = ndcX;
+    outNdcY = ndcY;
+    return true;
+}
+
+bool AdjustKatanaUiAffineForW(std::span<const std::byte, 64> baseAffineBytes,
+                              const std::array<float, 3>& pivotOrigin,
+                              float refW, float elementW,
+                              std::span<std::byte, 64> outAffineBytes) noexcept {
+    if (!std::isfinite(refW) || refW <= 0.5f ||
+        !std::isfinite(elementW) || elementW <= 1.0e-3f ||
+        !std::isfinite(pivotOrigin[0]) || !std::isfinite(pivotOrigin[1]) || !std::isfinite(pivotOrigin[2])) {
+        return false;
+    }
+    XMFLOAT4X4 base{};
+    std::memcpy(&base, baseAffineBytes.data(), sizeof(base));
+    if (!IsFinite(base)) {
+        return false;
+    }
+    const float scale = refW / elementW;
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return false;
+    }
+    if (std::fabs(scale - 1.0f) <= 1.0e-4f) {
+        if (outAffineBytes.data() != baseAffineBytes.data()) {
+            std::memcpy(outAffineBytes.data(), &base, sizeof(base));
+        }
+        return true;
+    }
+    XMFLOAT4X4 out = base;
+    for (int r = 0; r < 3; ++r) {
+        out.m[r][0] *= scale;
+        out.m[r][1] *= scale;
+        out.m[r][2] *= scale;
+        out.m[r][3] = 0.0f;
+    }
+    out._41 = pivotOrigin[0] + (base._41 - pivotOrigin[0]) * scale;
+    out._42 = pivotOrigin[1] + (base._42 - pivotOrigin[1]) * scale;
+    out._43 = pivotOrigin[2] + (base._43 - pivotOrigin[2]) * scale;
+    out._44 = 1.0f;
     if (!IsFinite(out)) {
         return false;
     }

@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 
@@ -18,20 +19,24 @@ namespace {
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
 
-constexpr float kHudDistanceMeters = 2.2f;
-constexpr float kHudWidthMeters = 2.4f;
-constexpr float kHudHeightMeters = 1.35f;
+constexpr float kHudDistanceMeters = 2.0f;
+constexpr float kHudWidthMeters = 1.36f;
+constexpr float kHudHeightMeters = 0.765f;
 constexpr float kOverheadNudgeTowardHeadMeters = 0.18f;
 constexpr ULONGLONG kOverheadMarkerTtlMs = 100;
 
+constexpr std::size_t kSslUploadWorldMatRva = 0x9040a0;
 constexpr std::size_t kHdrOutputExecRva = 0x1cadd40;
 constexpr std::size_t kHdrOutputMode3Rva = 0x1cadd8c;
 constexpr std::size_t kSslViewIdRva = 0x1fe3556;
 constexpr std::size_t kSslUploadVpRva = 0x2261983;
+constexpr std::size_t kSslDrawBatchMainRva = 0x27f6fec;
+constexpr std::size_t kSslBlurCompositeRva = 0x27f8350;
 constexpr std::size_t kSslDrawBatchRva = 0x27fa07c;
 constexpr std::size_t kSslUploadMat1Rva = 0x27fb802;
 constexpr std::size_t kWorldToScreenRva = 0x184fdf0;
 
+constexpr std::uintptr_t kSslSetRootCamReturnRva = 0x27f1f86;
 constexpr std::uintptr_t kSslRenderRootReturnRva = 0x27f2ea7;
 constexpr std::uintptr_t kSslDrawListReturnRva = 0x27f3b6f;
 constexpr std::uintptr_t kSslSubPopReturnRva = 0x27f5fb1;
@@ -50,6 +55,14 @@ constexpr std::uint8_t kSslViewIdBytes[]{
 constexpr std::uint8_t kSslUploadVpBytes[]{
     0xe8, 0x98, 0x11, 0x1e, 0xfe, 0x84, 0xc0, 0x75,
     0x26, 0x49, 0x83, 0x08, 0x02, 0x0f, 0x28, 0x02,
+};
+constexpr std::uint8_t kSslDrawBatchMainBytes[]{
+    0x48, 0x8b, 0x4f, 0x20, 0x8b, 0xd5, 0x48, 0x8b,
+    0x49, 0x28, 0xe8, 0xa5, 0xd0, 0x10, 0xfe, 0x48,
+};
+constexpr std::uint8_t kSslBlurCompositeBytes[]{
+    0x48, 0x8b, 0x83, 0x98, 0x04, 0x00, 0x00, 0x48,
+    0x8d, 0x15, 0x92, 0xd2, 0x38, 0x01, 0x48, 0x8b,
 };
 constexpr std::uint8_t kSslDrawBatchBytes[]{
     0x48, 0x8b, 0x4e, 0x20, 0x8b, 0xd7, 0x48, 0x8b,
@@ -75,18 +88,26 @@ struct PassOverheadMarker {
     float ndcX{};
     float ndcY{};
     std::array<std::byte, 64> billboardAffine{};
+    std::array<float, 3> pivotOrigin{};
     bool valid{};
 };
 
 struct StereoUiPass {
     bool active{};
     bool hasVpOrig{};
+    bool hasRootColor{};
+    bool isDepthTestedPass{};
+    bool hasBlurElemMat{};
     std::uint32_t eye{};
+    float vpOrigRefW{1.0f};
+    ColorBinding rootColor{};
     std::array<std::byte, 64> eyeViewProj{};
     std::array<std::byte, 64> anchorView{};
     std::array<std::byte, 64> headToWorld{};
     std::array<std::byte, 64> vpOrig{};
     std::array<std::byte, 64> hudAffine{};
+    std::array<float, 3> hudPlaneCenter{};
+    std::array<std::byte, 64> lastBlurElemMat{};
     std::array<OverheadMarker, 128> rawMarkers{};
     std::array<PassOverheadMarker, 128> markers{};
     std::size_t markerCount{};
@@ -99,6 +120,39 @@ std::size_t nextMarkerSlot{};
 thread_local StereoUiPass uiPass{};
 thread_local alignas(16) std::array<std::byte, 64> tlEyeViewProj{};
 thread_local alignas(16) std::array<std::byte, 64> tlWorldElemMat{};
+
+bool SameColorBinding(const ColorBinding& a, const ColorBinding& b) noexcept {
+    return a.depth == b.depth && a.surface == b.surface;
+}
+
+bool SyncSslGpuViewProj(std::uintptr_t sslCtx, std::span<const std::byte, 64> desiredVp) noexcept {
+    if (!sslCtx) {
+        return false;
+    }
+    const auto sslWrap = ReadAt<std::uintptr_t>(sslCtx + 0x20);
+    if (!sslWrap) {
+        return false;
+    }
+    const auto renderState = ReadAt<std::uintptr_t>(sslWrap + 0x28);
+    if (!renderState) {
+        return false;
+    }
+    const auto vpHolder = ReadAt<std::uintptr_t>(renderState + 0x78);
+    if (!vpHolder) {
+        return false;
+    }
+    const auto vpBuf = ReadAt<std::uintptr_t>(vpHolder + 0x190);
+    if (!vpBuf) {
+        return false;
+    }
+    auto* dst = reinterpret_cast<void*>(vpBuf);
+    if (std::memcmp(dst, desiredVp.data(), desiredVp.size()) != 0) {
+        std::memcpy(dst, desiredVp.data(), desiredVp.size());
+        const auto flags = ReadAt<std::uint64_t>(vpHolder) | 2ull;
+        std::memcpy(reinterpret_cast<void*>(vpHolder), &flags, sizeof(flags));
+    }
+    return true;
+}
 
 bool IsOverheadAnchorReturn(std::uintptr_t returnRva) noexcept {
     constexpr std::array<std::uintptr_t, 6> kAnchorReturns{
@@ -259,7 +313,11 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     }
     std::memcpy(uiPass.eyeViewProj.data(), eyeViewObj + 0x100, uiPass.eyeViewProj.size());
     uiPass.eye = eye;
-    uiPass.markerCount = SnapshotOverheadMarkers(uiPass.rawMarkers);
+    // Flag != 0 (#328 StaticScreenLayout) is the hardware depth-tested bucket
+    // populated exclusively by 3D-anchored overhead unit UI; Flag == 0 (#334)
+    // holds all regular 2D HUD and menus (must NEVER detach or hijack elements).
+    uiPass.isDepthTestedPass = ctx.rsi && (ReadAt<std::uint32_t>(ctx.rsi + 0x134) & 0x0Fu) != 0u;
+    uiPass.markerCount = uiPass.isDepthTestedPass ? SnapshotOverheadMarkers(uiPass.rawMarkers) : 0u;
     uiPass.active = true;
 }
 
@@ -273,19 +331,30 @@ void OverrideStaticScreenLayoutViewProj(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto returnRva = returnAddr - image;
-    const bool isRootSslCaller =
-        returnRva == kSslRenderRootReturnRva ||
-        returnRva == kSslSubPopReturnRva ||
-        (returnRva == kSslDrawListReturnRva && ctx.r15 && ReadAt<std::uint32_t>(ctx.r15 + 0x4a8) == 0u);
-    if (!isRootSslCaller) {
+    const bool isRootSetupCaller =
+        returnRva == kSslSetRootCamReturnRva || returnRva == kSslRenderRootReturnRva;
+    const bool isRootDrawListCaller =
+        returnRva == kSslDrawListReturnRva && ctx.r15 && ReadAt<std::uint32_t>(ctx.r15 + 0x4a8) == 0u;
+    // Verified at 0x27F5F8C: Katana only invokes 0x27F5FAC (ret 0x27F5FB1) when [ssl+0x4A8] == 0.
+    const bool isRootSubPopCaller = returnRva == kSslSubPopReturnRva;
+    if (!isRootSetupCaller && !isRootDrawListCaller && !isRootSubPopCaller) {
         return;
+    }
+    if (isRootSetupCaller || !uiPass.hasRootColor) {
+        if (const auto binding = GetColorBinding(recording.writer)) {
+            uiPass.rootColor = *binding;
+            uiPass.hasRootColor = true;
+        }
     }
     if (!uiPass.hasVpOrig ||
         std::memcmp(uiPass.vpOrig.data(), reinterpret_cast<const void*>(ctx.rdx), uiPass.vpOrig.size()) != 0) {
         std::memcpy(uiPass.vpOrig.data(), reinterpret_cast<const void*>(ctx.rdx), uiPass.vpOrig.size());
-        if (!BuildKatanaInSceneHudTransform(uiPass.vpOrig, uiPass.anchorView, kUnitsPerMeter,
-                                            kHudDistanceMeters, kHudWidthMeters, kHudHeightMeters,
-                                            uiPass.hudAffine)) {
+        std::array<float, 16> vpF{};
+        std::memcpy(vpF.data(), uiPass.vpOrig.data(), sizeof(vpF));
+        uiPass.vpOrigRefW = vpF[15];
+        if (!BuildKatanaInSceneHudTransform(uiPass.vpOrig, uiPass.anchorView, uiPass.headToWorld,
+                                            kUnitsPerMeter, kHudDistanceMeters, kHudWidthMeters,
+                                            kHudHeightMeters, uiPass.hudAffine, &uiPass.hudPlaneCenter)) {
             uiPass.hasVpOrig = false;
             return;
         }
@@ -296,48 +365,42 @@ void OverrideStaticScreenLayoutViewProj(SafetyHookContext& ctx) noexcept {
             baked.ndcY = raw.ndcY;
             baked.valid = BuildKatanaWorldBillboardTransform(
                 uiPass.vpOrig, raw.ndcX, raw.ndcY, raw.worldPos, uiPass.headToWorld,
-                kUnitsPerMeter, kOverheadNudgeTowardHeadMeters, baked.billboardAffine);
+                kUnitsPerMeter, kOverheadNudgeTowardHeadMeters, baked.billboardAffine, &baked.pivotOrigin);
         }
         uiPass.hasVpOrig = true;
     }
     tlEyeViewProj = uiPass.eyeViewProj;
     ctx.rdx = reinterpret_cast<std::uintptr_t>(tlEyeViewProj.data());
     if (FirstReport(Stage::StereoInSceneHudActive)) {
-        Log("Katana switched StaticScreenLayout root UI to native per-eye 3D ViewProjection.");
+        std::array<float, 16> vpF{};
+        std::memcpy(vpF.data(), uiPass.vpOrig.data(), sizeof(vpF));
+        char msg[256]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Katana switched StaticScreenLayout root UI to centered upright 3D HUD "
+                      "(dist=%.2fm size=%.2fx%.3fm vp11=%.5f vp22=%.5f vp34=%.2f vp44=%.2f).",
+                      static_cast<double>(kHudDistanceMeters), static_cast<double>(kHudWidthMeters),
+                      static_cast<double>(kHudHeightMeters), static_cast<double>(vpF[0]),
+                      static_cast<double>(vpF[5]), static_cast<double>(vpF[11]),
+                      static_cast<double>(vpF[15]));
+        Log(msg);
     }
 }
 
-void TransformSslElementMatrix(std::uintptr_t sslCtx, std::uintptr_t& elemMatReg) noexcept {
-    if (!uiPass.active || !uiPass.hasVpOrig || !sslCtx || !elemMatReg) {
-        return;
-    }
-    // Never transform offscreen UI sub-RTs ([ssl+0x4A8] > 0) so masked minimaps,
-    // gauges, cached text, and blur targets stay pixel-exact 2D.
-    if (ReadAt<std::uint32_t>(sslCtx + 0x4a8) != 0u) {
-        return;
-    }
-    std::array<std::byte, 64> elemMat{};
-    std::memcpy(elemMat.data(), reinterpret_cast<const void*>(elemMatReg), elemMat.size());
-
-    std::array<float, 16> m{};
-    std::array<float, 16> vp{};
-    std::memcpy(m.data(), elemMat.data(), sizeof(m));
-    std::memcpy(vp.data(), uiPass.vpOrig.data(), sizeof(vp));
-    const float tx = m[12];
-    const float ty = m[13];
-    const float eNdcX = tx * vp[0] + ty * vp[4] + vp[12];
-    const float eNdcY = tx * vp[1] + ty * vp[5] + vp[13];
+bool BuildWorldUiElementMatrix(std::span<const std::byte, 64> elemMat,
+                               std::span<std::byte, 64> outWorldMat) noexcept {
+    float elementW = uiPass.vpOrigRefW;
+    float eNdcX{};
+    float eNdcY{};
+    const bool validEval = EvaluateKatanaUiElementWAndNdc(elemMat, uiPass.vpOrig, elementW, eNdcX, eNdcY);
 
     const std::array<std::byte, 64>* chosenAffine = &uiPass.hudAffine;
-    if (uiPass.markerCount > 0 && std::isfinite(eNdcX) && std::isfinite(eNdcY)) {
-        const bool isScreenCenterQuad = std::fabs(eNdcX) < 0.002f && std::fabs(eNdcY) < 0.002f;
-        const bool isHudCornerZone =
-            (eNdcX > 0.56f && eNdcY > 0.44f) ||
-            (eNdcX < -0.46f && eNdcY < -0.54f) ||
-            (eNdcX > 0.46f && eNdcY < -0.54f);
-        const float radiusX = isScreenCenterQuad ? 0.025f : (isHudCornerZone ? 0.045f : 0.11f);
-        const float radiusY = isScreenCenterQuad ? 0.025f : (isHudCornerZone ? 0.035f : 0.08f);
+    const std::array<float, 3>* chosenPivot = &uiPass.hudPlaneCenter;
 
+    // Overhead 3D world-space billboards run ONLY in the depth-tested #328 pass.
+    // Regular #334 HUD/menus stay 100% locked to their exact original 16:9 layout.
+    if (validEval && uiPass.isDepthTestedPass && uiPass.markerCount > 0) {
+        constexpr float kMatchRadiusX = 0.16f;
+        constexpr float kMatchRadiusY = 0.14f;
         float bestScore = 1.0f;
         const PassOverheadMarker* bestMarker = nullptr;
         for (std::size_t i = 0; i < uiPass.markerCount; ++i) {
@@ -345,8 +408,8 @@ void TransformSslElementMatrix(std::uintptr_t sslCtx, std::uintptr_t& elemMatReg
             if (!marker.valid) {
                 continue;
             }
-            const float dx = (eNdcX - marker.ndcX) / radiusX;
-            const float dy = (eNdcY - marker.ndcY) / radiusY;
+            const float dx = (eNdcX - marker.ndcX) / kMatchRadiusX;
+            const float dy = (eNdcY - marker.ndcY) / kMatchRadiusY;
             const float score = dx * dx + dy * dy;
             if (score <= bestScore) {
                 bestScore = score;
@@ -355,15 +418,90 @@ void TransformSslElementMatrix(std::uintptr_t sslCtx, std::uintptr_t& elemMatReg
         }
         if (bestMarker != nullptr) {
             chosenAffine = &bestMarker->billboardAffine;
+            chosenPivot = &bestMarker->pivotOrigin;
             if (FirstReport(Stage::WorldSpaceOverheadUiActive)) {
-                Log("Katana projected unit overhead UI into true 3D world space.");
+                Log("Katana projected #328 depth-tested unit overhead UI into true 3D world space.");
             }
         }
     }
 
-    if (MultiplyKatanaMatrix4x4(elemMat, *chosenAffine, tlWorldElemMat)) {
+    std::array<std::byte, 64> effectiveAffine{};
+    const std::array<std::byte, 64>* affineToApply = chosenAffine;
+    if (validEval && std::fabs(elementW - uiPass.vpOrigRefW) > 1.0e-3f * uiPass.vpOrigRefW) {
+        if (AdjustKatanaUiAffineForW(*chosenAffine, *chosenPivot, uiPass.vpOrigRefW, elementW, effectiveAffine)) {
+            affineToApply = &effectiveAffine;
+        }
+    }
+    return MultiplyKatanaMatrix4x4(elemMat, *affineToApply, outWorldMat);
+}
+
+void TransformSslElementMatrix(std::uintptr_t sslCtx, std::uintptr_t& elemMatReg) noexcept {
+    if (!uiPass.active || !uiPass.hasVpOrig || !sslCtx || !elemMatReg) {
+        return;
+    }
+    // Never transform offscreen UI sub-RTs ([ssl+0x4A8] > 0) so masked minimaps,
+    // gauges, and cached text stay pixel-exact 2D under Katana's sub-RT ortho VP.
+    if (ReadAt<std::uint32_t>(sslCtx + 0x4a8) != 0u) {
+        return;
+    }
+    bool onRootRt = true;
+    if (uiPass.hasRootColor) {
+        const auto cur = GetColorBinding(recording.writer);
+        onRootRt = cur && SameColorBinding(*cur, uiPass.rootColor);
+    }
+    std::array<std::byte, 64> elemMat{};
+    std::memcpy(elemMat.data(), reinterpret_cast<const void*>(elemMatReg), elemMat.size());
+
+    if (!onRootRt) {
+        // SSL_BlurWidget pushes a temp screen-sized RT without bumping [ssl+0x4A8]
+        // or changing GPU VP. Temporarily restore 2D VP_orig and keep M_elem in 2D
+        // so the blur intermediate RT captures crisp pixels, and remember M_elem for
+        // the final composite onto the root RT at kSslBlurCompositeRva.
+        SyncSslGpuViewProj(sslCtx, uiPass.vpOrig);
+        uiPass.lastBlurElemMat = elemMat;
+        uiPass.hasBlurElemMat = true;
+        return;
+    }
+
+    uiPass.hasBlurElemMat = false;
+    SyncSslGpuViewProj(sslCtx, uiPass.eyeViewProj);
+    if (BuildWorldUiElementMatrix(elemMat, tlWorldElemMat)) {
         elemMatReg = reinterpret_cast<std::uintptr_t>(tlWorldElemMat.data());
     }
+}
+
+void RestoreSslBlurCompositeMatrix(SafetyHookContext& ctx) noexcept {
+    if (!uiPass.active || !uiPass.hasVpOrig || !uiPass.hasBlurElemMat || !ctx.rbx || !gameImage) {
+        return;
+    }
+    if (ReadAt<std::uint32_t>(ctx.rbx + 0x4a8) != 0u) {
+        return;
+    }
+    if (uiPass.hasRootColor) {
+        const auto cur = GetColorBinding(recording.writer);
+        if (!cur || !SameColorBinding(*cur, uiPass.rootColor)) {
+            return;
+        }
+    }
+    const auto sslWrap = ReadAt<std::uintptr_t>(ctx.rbx + 0x20);
+    if (!sslWrap) {
+        return;
+    }
+    const auto renderState = ReadAt<std::uintptr_t>(sslWrap + 0x28);
+    if (!renderState) {
+        return;
+    }
+    SyncSslGpuViewProj(ctx.rbx, uiPass.eyeViewProj);
+    if (BuildWorldUiElementMatrix(uiPass.lastBlurElemMat, tlWorldElemMat)) {
+        using UploadWorldMatFn = void (*)(std::uintptr_t, std::uint32_t, const void*);
+        reinterpret_cast<UploadWorldMatFn>(const_cast<std::byte*>(gameImage) + kSslUploadWorldMatRva)(
+            renderState, 0u, tlWorldElemMat.data());
+    }
+    uiPass.hasBlurElemMat = false;
+}
+
+void TransformSslDrawBatchMainMatrix(SafetyHookContext& ctx) noexcept {
+    TransformSslElementMatrix(ctx.rdi, ctx.r8);
 }
 
 void TransformSslDrawBatchMatrix(SafetyHookContext& ctx) noexcept {
@@ -379,6 +517,8 @@ constexpr std::array kStereoUiSites{
     Site{kHdrOutputMode3Rva, kHdrOutputMode3Bytes, &DeferHdrOutputMode3},
     Site{kSslViewIdRva, kSslViewIdBytes, &EnterStaticScreenLayout},
     Site{kSslUploadVpRva, kSslUploadVpBytes, &OverrideStaticScreenLayoutViewProj},
+    Site{kSslDrawBatchMainRva, kSslDrawBatchMainBytes, &TransformSslDrawBatchMainMatrix},
+    Site{kSslBlurCompositeRva, kSslBlurCompositeBytes, &RestoreSslBlurCompositeMatrix},
     Site{kSslDrawBatchRva, kSslDrawBatchBytes, &TransformSslDrawBatchMatrix},
     Site{kSslUploadMat1Rva, kSslUploadMat1Bytes, &TransformSslSingleMatrix},
 };

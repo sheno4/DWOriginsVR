@@ -780,52 +780,165 @@ bool TestNoHeaderCullingAndStereo3dUi() {
         }
     }
 
-    // 3) Verify BuildKatanaInSceneHudTransform maps 1920x1080 Y-down canvas onto anchored 3D plane.
-    XMFLOAT4X4 vpOrigF{};
-    vpOrigF._11 = 2.0f / 1920.0f;
-    vpOrigF._22 = -2.0f / 1080.0f;
-    vpOrigF._33 = 1.0f;
-    vpOrigF._41 = -1.0f;
-    vpOrigF._42 = 1.0f;
-    vpOrigF._44 = 1.0f;
-    std::array<std::byte, 64> vpOrigBytes{};
-    std::memcpy(vpOrigBytes.data(), &vpOrigF, sizeof(vpOrigBytes));
+    // 3) Verify BuildKatanaInSceneHudTransform for BOTH Mode 1 (Ortho) and Mode 0 (Perspective):
+    //    - Anchored at headPos (NOT anchorPos)
+    //    - Strictly upright horizontal gameplay forward yaw (invariant to camera pitch AND HMD yaw/pitch/roll)
+    //    - Exact compact 1.36m x 0.765m 16:9 sizing at 2.0m with NO 1300x scale explosion in Mode 0!
+    XMFLOAT4X4 vpOrthoF{};
+    vpOrthoF._11 = 2.0f / 1920.0f;
+    vpOrthoF._22 = -2.0f / 1080.0f;
+    vpOrthoF._33 = 1.0f;
+    vpOrthoF._41 = -1.0f;
+    vpOrthoF._42 = 1.0f;
+    vpOrthoF._44 = 1.0f;
+    std::array<std::byte, 64> vpOrthoBytes{};
+    std::memcpy(vpOrthoBytes.data(), &vpOrthoF, sizeof(vpOrthoBytes));
 
-    constexpr float kHudDistM = 2.2f;
-    constexpr float kHudWidthM = 2.4f;
-    constexpr float kHudHeightM = 1.35f;
-    std::array<std::byte, 64> hudAffineBytes{};
-    if (!BuildKatanaInSceneHudTransform(vpOrigBytes, derivedAnchorViews[0], kUnitsPerMeter,
-                                        kHudDistM, kHudWidthM, kHudHeightM, hudAffineBytes)) {
-        std::fprintf(stderr, "FAIL: BuildKatanaInSceneHudTransform failed\n");
+    // Katana SSL Mode 0 (default): 45 deg vertical FOV perspective from eye=(0,0,+eyeZ) looking at (0,0,0).
+    constexpr float kCanvasW = 1920.0f;
+    constexpr float kCanvasH = 1080.0f;
+    const float kEyeZ = (0.5f * kCanvasH) / std::tan(22.5f * kDeg);  // ~1303.68
+    XMFLOAT4X4 vpPerspF{};
+    vpPerspF._11 = (2.0f * kEyeZ) / kCanvasW;
+    vpPerspF._22 = (2.0f * kEyeZ) / kCanvasH;
+    vpPerspF._34 = -1.0f;
+    vpPerspF._44 = kEyeZ;
+    std::array<std::byte, 64> vpPerspBytes{};
+    std::memcpy(vpPerspBytes.data(), &vpPerspF, sizeof(vpPerspBytes));
+
+    // Also build a pitched-down 3rd-person gameplay anchor camera (-22 deg pitch around X, looking along -Z)
+    // to prove the HUD stays strictly vertical & horizontal instead of tilting into the floor!
+    XMFLOAT4X4 pitchedAnchorViewF{};
+    std::memcpy(&pitchedAnchorViewF, derivedAnchorViews[0].data(), sizeof(pitchedAnchorViewF));
+    const XMMATRIX anchorToWorldBase = XMMatrixInverse(nullptr, XMLoadFloat4x4(&pitchedAnchorViewF));
+    const XMMATRIX pitchedAnchorToWorld = XMMatrixRotationX(-22.0f * kDeg) * anchorToWorldBase;
+    XMFLOAT4X4 pitchedAnchorViewOut{};
+    XMStoreFloat4x4(&pitchedAnchorViewOut, XMMatrixInverse(nullptr, pitchedAnchorToWorld));
+    std::array<std::byte, 64> pitchedAnchorViewBytes{};
+    std::memcpy(pitchedAnchorViewBytes.data(), &pitchedAnchorViewOut, sizeof(pitchedAnchorViewBytes));
+
+    constexpr float kHudDistM = 2.0f;
+    constexpr float kHudWidthM = 1.36f;
+    constexpr float kHudHeightM = 0.765f;
+    std::array<std::byte, 64> hudOrthoAffineBytes{};
+    std::array<float, 3> hudOrthoCenter{};
+    if (!BuildKatanaInSceneHudTransform(vpOrthoBytes, pitchedAnchorViewBytes, derivedHeads[0],
+                                        kUnitsPerMeter, kHudDistM, kHudWidthM, kHudHeightM,
+                                        hudOrthoAffineBytes, &hudOrthoCenter)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaInSceneHudTransform (Mode 1 Ortho) failed\n");
         return false;
     }
-    XMFLOAT4X4 hudAffine{};
-    std::memcpy(&hudAffine, hudAffineBytes.data(), sizeof(hudAffine));
-    const XMMATRIX hudMat = XMLoadFloat4x4(&hudAffine);
-    // Native anchor camera sits at (100, 250, -500) looking along -Z (+X right, +Y up).
-    const auto centerWorld = XMVector4Transform(XMVectorSet(960.0f, 540.0f, 0.0f, 1.0f), hudMat);
-    const auto topRightWorld = XMVector4Transform(XMVectorSet(1920.0f, 0.0f, 0.0f, 1.0f), hudMat);
-    if (!Near(XMVectorGetX(centerWorld), 100.0f, 1.0e-2f) ||
-        !Near(XMVectorGetY(centerWorld), 250.0f, 1.0e-2f) ||
-        !Near(XMVectorGetZ(centerWorld), -500.0f - kHudDistM * kUnitsPerMeter, 1.0e-2f)) {
-        std::fprintf(stderr, "FAIL: HUD center not anchored 2.2m straight ahead: (%g, %g, %g)\n",
-                     XMVectorGetX(centerWorld), XMVectorGetY(centerWorld), XMVectorGetZ(centerWorld));
+    XMFLOAT4X4 hudOrthoAffine{};
+    std::memcpy(&hudOrthoAffine, hudOrthoAffineBytes.data(), sizeof(hudOrthoAffine));
+    const XMMATRIX hudOrthoMat = XMLoadFloat4x4(&hudOrthoAffine);
+
+    // Expected HUD center is headPos + (0, 0, -kHudDistM * kUnitsPerMeter) because gameplay
+    // horizontal forward is -Z regardless of the -22 deg camera pitch and HMD yaw/pitch/roll!
+    const float expCenterX = headL._41;
+    const float expCenterY = headL._42;
+    const float expCenterZ = headL._43 - kHudDistM * kUnitsPerMeter;
+    const auto centerWorld = XMVector4Transform(XMVectorSet(960.0f, 540.0f, 0.0f, 1.0f), hudOrthoMat);
+    const auto topRightWorld = XMVector4Transform(XMVectorSet(1920.0f, 0.0f, 0.0f, 1.0f), hudOrthoMat);
+    const auto bottomLeftWorld = XMVector4Transform(XMVectorSet(0.0f, 1080.0f, 0.0f, 1.0f), hudOrthoMat);
+    if (!Near(XMVectorGetX(centerWorld), expCenterX, 1.0e-2f) ||
+        !Near(XMVectorGetY(centerWorld), expCenterY, 1.0e-2f) ||
+        !Near(XMVectorGetZ(centerWorld), expCenterZ, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: HUD center not upright 2.0m ahead of headPos: (%g,%g,%g) expected (%g,%g,%g)\n",
+                     XMVectorGetX(centerWorld), XMVectorGetY(centerWorld), XMVectorGetZ(centerWorld),
+                     expCenterX, expCenterY, expCenterZ);
         return false;
     }
-    if (!Near(XMVectorGetX(topRightWorld), 100.0f + 0.5f * kHudWidthM * kUnitsPerMeter, 1.0e-2f) ||
-        !Near(XMVectorGetY(topRightWorld), 250.0f + 0.5f * kHudHeightM * kUnitsPerMeter, 1.0e-2f)) {
-        std::fprintf(stderr, "FAIL: HUD top-right corner scale mismatch: (%g, %g)\n",
-                     XMVectorGetX(topRightWorld), XMVectorGetY(topRightWorld));
+    if (!Near(XMVectorGetX(topRightWorld), expCenterX + 0.5f * kHudWidthM * kUnitsPerMeter, 1.0e-2f) ||
+        !Near(XMVectorGetY(topRightWorld), expCenterY + 0.5f * kHudHeightM * kUnitsPerMeter, 1.0e-2f) ||
+        !Near(XMVectorGetZ(topRightWorld), expCenterZ, 1.0e-2f) ||
+        !Near(XMVectorGetZ(bottomLeftWorld), expCenterZ, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: HUD corners tilted or mis-scaled: TR=(%g,%g,%g) BL.z=%g expZ=%g\n",
+                     XMVectorGetX(topRightWorld), XMVectorGetY(topRightWorld), XMVectorGetZ(topRightWorld),
+                     XMVectorGetZ(bottomLeftWorld), expCenterZ);
         return false;
     }
+
+    // Verify Katana SSL Mode 0 Perspective (vp._44 = eyeZ ~ 1303.68, vp._34 = -1) maps exact
+    // centered canvas (-960..+960, -540..+540, z=0) to the IDENTICAL 1.36m x 0.765m HUD plane!
+    std::array<std::byte, 64> hudPerspAffineBytes{};
+    std::array<float, 3> hudPerspCenter{};
+    if (!BuildKatanaInSceneHudTransform(vpPerspBytes, pitchedAnchorViewBytes, derivedHeads[0],
+                                        kUnitsPerMeter, kHudDistM, kHudWidthM, kHudHeightM,
+                                        hudPerspAffineBytes, &hudPerspCenter)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaInSceneHudTransform (Mode 0 Perspective) failed\n");
+        return false;
+    }
+    XMFLOAT4X4 hudPerspAffine{};
+    std::memcpy(&hudPerspAffine, hudPerspAffineBytes.data(), sizeof(hudPerspAffine));
+    const XMMATRIX hudPerspMat = XMLoadFloat4x4(&hudPerspAffine);
+    const auto perspCenterW = XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f), hudPerspMat);
+    const auto perspTopRightW = XMVector4Transform(XMVectorSet(960.0f, 540.0f, 0.0f, 1.0f), hudPerspMat);
+    if (!Near(XMVectorGetX(perspCenterW), expCenterX, 1.0e-2f) ||
+        !Near(XMVectorGetY(perspCenterW), expCenterY, 1.0e-2f) ||
+        !Near(XMVectorGetZ(perspCenterW), expCenterZ, 1.0e-2f) ||
+        !Near(XMVectorGetX(perspTopRightW), expCenterX + 0.5f * kHudWidthM * kUnitsPerMeter, 1.0e-2f) ||
+        !Near(XMVectorGetY(perspTopRightW), expCenterY + 0.5f * kHudHeightM * kUnitsPerMeter, 1.0e-2f) ||
+        !Near(XMVectorGetZ(perspTopRightW), expCenterZ, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: Mode 0 Perspective HUD scale/center mismatch: C=(%g,%g,%g) TR=(%g,%g,%g)\n",
+                     XMVectorGetX(perspCenterW), XMVectorGetY(perspCenterW), XMVectorGetZ(perspCenterW),
+                     XMVectorGetX(perspTopRightW), XMVectorGetY(perspTopRightW), XMVectorGetZ(perspTopRightW));
+        return false;
+    }
+
+    // Verify non-zero element canvas Z (tz = -500 in Mode 0 Perspective -> w0 = eyeZ + 500)
+    // evaluates exact perspective-divided NDC and adjusts affine without scale error!
+    XMFLOAT4X4 depthElemF{};
+    depthElemF._11 = 1.0f;
+    depthElemF._22 = 1.0f;
+    depthElemF._33 = 1.0f;
+    depthElemF._41 = 960.0f;
+    depthElemF._42 = 540.0f;
+    depthElemF._43 = -500.0f;
+    depthElemF._44 = 1.0f;
+    std::array<std::byte, 64> depthElemBytes{};
+    std::memcpy(depthElemBytes.data(), &depthElemF, sizeof(depthElemF));
+    float evalW{}, evalNdcX{}, evalNdcY{};
+    if (!EvaluateKatanaUiElementWAndNdc(depthElemBytes, vpPerspBytes, evalW, evalNdcX, evalNdcY) ||
+        !Near(evalW, kEyeZ + 500.0f, 1.0e-2f) ||
+        !Near(evalNdcX, kEyeZ / (kEyeZ + 500.0f), 1.0e-4f) ||
+        !Near(evalNdcY, kEyeZ / (kEyeZ + 500.0f), 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: EvaluateKatanaUiElementWAndNdc failed for Mode 0 tz=-500: w=%g ndc=(%g,%g)\n",
+                     evalW, evalNdcX, evalNdcY);
+        return false;
+    }
+    std::array<std::byte, 64> adjHudAffineBytes{};
+    std::array<std::byte, 64> adjDepthWorldBytes{};
+    if (!AdjustKatanaUiAffineForW(hudPerspAffineBytes, hudPerspCenter, kEyeZ, evalW, adjHudAffineBytes) ||
+        !MultiplyKatanaMatrix4x4(depthElemBytes, adjHudAffineBytes, adjDepthWorldBytes)) {
+        std::fprintf(stderr, "FAIL: AdjustKatanaUiAffineForW failed for Mode 0 tz=-500\n");
+        return false;
+    }
+    XMFLOAT4X4 adjDepthWorld{};
+    std::memcpy(&adjDepthWorld, adjDepthWorldBytes.data(), sizeof(adjDepthWorld));
+    const float expectedDepthScale = kEyeZ / (kEyeZ + 500.0f);
+    if (!Near(adjDepthWorld._41, expCenterX + 0.5f * kHudWidthM * kUnitsPerMeter * expectedDepthScale, 1.0e-2f) ||
+        !Near(adjDepthWorld._42, expCenterY + 0.5f * kHudHeightM * kUnitsPerMeter * expectedDepthScale, 1.0e-2f) ||
+        !Near(adjDepthWorld._43, expCenterZ, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: Mode 0 tz=-500 world pos mismatch: (%g,%g,%g)\n",
+                     adjDepthWorld._41, adjDepthWorld._42, adjDepthWorld._43);
+        return false;
+    }
+
+    // Verify arbitrary 3D world perspective VP (non-zero _14/_24) is cleanly rejected.
+    const std::span<const std::byte, 64> vpLeft{eyeCams[0].data() + 0x100, 64};
+    const std::span<const std::byte, 64> vpRight{eyeCams[1].data() + 0x100, 64};
+    std::array<std::byte, 64> dummyOut{};
+    if (BuildKatanaInSceneHudTransform(vpLeft, derivedAnchorViews[0], derivedHeads[0],
+                                       kUnitsPerMeter, kHudDistM, kHudWidthM, kHudHeightM, dummyOut)) {
+        std::fprintf(stderr, "FAIL: arbitrary rotated 3D world VP was erroneously accepted as SSL UI VP\n");
+        return false;
+    }
+
     // Check binocular stereo parallax on HUD center between left & right eye VPs.
     const std::array<float, 3> hudCenterArr{
         XMVectorGetX(centerWorld), XMVectorGetY(centerWorld), XMVectorGetZ(centerWorld),
     };
     float hudLeftX{}, hudLeftY{}, hudRightX{}, hudRightY{};
-    const std::span<const std::byte, 64> vpLeft{eyeCams[0].data() + 0x100, 64};
-    const std::span<const std::byte, 64> vpRight{eyeCams[1].data() + 0x100, 64};
     if (!ProjectKatanaWorldToNdc(hudCenterArr, vpLeft, hudLeftX, hudLeftY) ||
         !ProjectKatanaWorldToNdc(hudCenterArr, vpRight, hudRightX, hudRightY) ||
         !(hudLeftX > hudRightX + 0.005f) || !Near(hudLeftY, hudRightY, 1.0e-2f)) {
@@ -834,7 +947,8 @@ bool TestNoHeaderCullingAndStereo3dUi() {
         return false;
     }
 
-    // 4) Verify BuildKatanaWorldBillboardTransform pins unit overhead UI onto 3D unit head in both eyes.
+    // 4) Verify BuildKatanaWorldBillboardTransform pins unit overhead UI onto 3D unit head
+    //    in both eyes with roll-free upright basis, for BOTH Mode 1 Ortho AND Mode 0 Perspective!
     auto headW2s = native;
     if (!ApplyKatanaHeadCullingCamera(headW2s, anchor, eyes, kUnitsPerMeter, 1.0f)) {
         return false;
@@ -848,68 +962,111 @@ bool TestNoHeaderCullingAndStereo3dUi() {
         std::fprintf(stderr, "FAIL: unit head failed cyclopean projection\n");
         return false;
     }
-    std::array<std::byte, 64> billboardAffineBytes{};
-    if (!BuildKatanaWorldBillboardTransform(vpOrigBytes, pivotNdcX, pivotNdcY, unitHead,
-                                            derivedHeads[0], kUnitsPerMeter, 0.18f, billboardAffineBytes)) {
-        std::fprintf(stderr, "FAIL: BuildKatanaWorldBillboardTransform failed\n");
-        return false;
-    }
-    // Build a row-vector SSL element matrix M_elem placing the HP bar at canvas coords matching pivotNdc.
-    const float canvasPivotX = (pivotNdcX - vpOrigF._41) / vpOrigF._11;
-    const float canvasPivotY = (pivotNdcY - vpOrigF._42) / vpOrigF._22;
-    XMFLOAT4X4 elemMatF{};
-    elemMatF._11 = 1.0f;
-    elemMatF._22 = 1.0f;
-    elemMatF._33 = 1.0f;
-    elemMatF._41 = canvasPivotX;
-    elemMatF._42 = canvasPivotY;
-    elemMatF._44 = 1.0f;
-    std::array<std::byte, 64> elemMatBytes{};
-    std::memcpy(elemMatBytes.data(), &elemMatF, sizeof(elemMatF));
 
-    std::array<std::byte, 64> worldElemBytes{};
-    if (!MultiplyKatanaMatrix4x4(elemMatBytes, billboardAffineBytes, worldElemBytes)) {
-        std::fprintf(stderr, "FAIL: MultiplyKatanaMatrix4x4 failed\n");
-        return false;
-    }
-    XMFLOAT4X4 worldElem{};
-    std::memcpy(&worldElem, worldElemBytes.data(), sizeof(worldElem));
-    const std::array<float, 3> uiPivotWorld{worldElem._41, worldElem._42, worldElem._43};
-    const float pivotShiftUnits = std::hypot(
-        uiPivotWorld[0] - unitHead[0],
-        std::hypot(uiPivotWorld[1] - unitHead[1], uiPivotWorld[2] - unitHead[2]));
-    if (!Near(pivotShiftUnits, 18.0f, 1.0e-1f)) {
-        std::fprintf(stderr, "FAIL: overhead UI pivot shift=%g units expected 18.0 (0.18m toward HMD)\n",
-                     pivotShiftUnits);
-        return false;
-    }
-    // Verify the 3D overhead UI lands directly on the unit's 3D head in BOTH left and right eyes!
-    float unitLeftX{}, unitLeftY{}, unitRightX{}, unitRightY{};
-    float uiLeftX{}, uiLeftY{}, uiRightX{}, uiRightY{};
-    if (!ProjectKatanaWorldToNdc(unitHead, vpLeft, unitLeftX, unitLeftY) ||
-        !ProjectKatanaWorldToNdc(unitHead, vpRight, unitRightX, unitRightY) ||
-        !ProjectKatanaWorldToNdc(uiPivotWorld, vpLeft, uiLeftX, uiLeftY) ||
-        !ProjectKatanaWorldToNdc(uiPivotWorld, vpRight, uiRightX, uiRightY)) {
-        std::fprintf(stderr, "FAIL: binocular projection of unit/overhead UI failed\n");
-        return false;
-    }
-    if (!Near(uiLeftX, unitLeftX, 2.0e-3f) || !Near(uiLeftY, unitLeftY, 2.0e-3f) ||
-        !Near(uiRightX, unitRightX, 2.0e-3f) || !Near(uiRightY, unitRightY, 2.0e-3f)) {
-        std::fprintf(stderr, "FAIL: overhead UI did not match 3D unit head in both eyes: "
-                     "unit L=(%g,%g) R=(%g,%g) vs UI L=(%g,%g) R=(%g,%g)\n",
-                     unitLeftX, unitLeftY, unitRightX, unitRightY, uiLeftX, uiLeftY, uiRightX, uiRightY);
-        return false;
-    }
-    // Verify 16:9 pixel aspect preservation: 100px horizontal == 100px vertical in world units.
-    const XMMATRIX worldElemMat = XMLoadFloat4x4(&worldElem);
-    const auto p0 = XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f), worldElemMat);
-    const auto px = XMVector4Transform(XMVectorSet(100.0f, 0.0f, 0.0f, 1.0f), worldElemMat);
-    const auto py = XMVector4Transform(XMVectorSet(0.0f, 100.0f, 0.0f, 1.0f), worldElemMat);
-    const float worldDx = XMVectorGetX(XMVector3Length(XMVectorSubtract(px, p0)));
-    const float worldDy = XMVectorGetX(XMVector3Length(XMVectorSubtract(py, p0)));
-    if (!Near(worldDx, worldDy, 1.0e-2f) || worldDx <= 0.0f) {
-        std::fprintf(stderr, "FAIL: overhead billboard stretched aspect: dx=%g dy=%g\n", worldDx, worldDy);
-        return false;
+    for (int mode = 0; mode < 2; ++mode) {
+        const auto& vpBytes = mode == 0 ? vpOrthoBytes : vpPerspBytes;
+        const auto& vpF = mode == 0 ? vpOrthoF : vpPerspF;
+        std::array<std::byte, 64> billboardAffineBytes{};
+        std::array<float, 3> billboardPivotOrigin{};
+        if (!BuildKatanaWorldBillboardTransform(vpBytes, pivotNdcX, pivotNdcY, unitHead,
+                                                derivedHeads[0], kUnitsPerMeter, 0.18f,
+                                                billboardAffineBytes, &billboardPivotOrigin)) {
+            std::fprintf(stderr, "FAIL: BuildKatanaWorldBillboardTransform failed (mode=%d)\n", mode);
+            return false;
+        }
+        // Build a row-vector SSL element matrix M_elem placing the HP bar at canvas coords matching pivotNdc.
+        const float canvasPivotX = (pivotNdcX * vpF._44 - vpF._41) / vpF._11;
+        const float canvasPivotY = (pivotNdcY * vpF._44 - vpF._42) / vpF._22;
+        XMFLOAT4X4 elemMatF{};
+        elemMatF._11 = 1.0f;
+        elemMatF._22 = 1.0f;
+        elemMatF._33 = 1.0f;
+        elemMatF._41 = canvasPivotX;
+        elemMatF._42 = canvasPivotY;
+        elemMatF._44 = 1.0f;
+        std::array<std::byte, 64> elemMatBytes{};
+        std::memcpy(elemMatBytes.data(), &elemMatF, sizeof(elemMatF));
+
+        std::array<std::byte, 64> worldElemBytes{};
+        if (!MultiplyKatanaMatrix4x4(elemMatBytes, billboardAffineBytes, worldElemBytes)) {
+            std::fprintf(stderr, "FAIL: MultiplyKatanaMatrix4x4 failed (mode=%d)\n", mode);
+            return false;
+        }
+        XMFLOAT4X4 worldElem{};
+        std::memcpy(&worldElem, worldElemBytes.data(), sizeof(worldElem));
+        const std::array<float, 3> uiPivotWorld{worldElem._41, worldElem._42, worldElem._43};
+        const float pivotShiftUnits = std::hypot(
+            uiPivotWorld[0] - unitHead[0],
+            std::hypot(uiPivotWorld[1] - unitHead[1], uiPivotWorld[2] - unitHead[2]));
+        if (!Near(pivotShiftUnits, 18.0f, 1.0e-1f)) {
+            std::fprintf(stderr, "FAIL: mode=%d overhead UI pivot shift=%g units expected 18.0\n",
+                         mode, pivotShiftUnits);
+            return false;
+        }
+        // Verify the 3D overhead UI lands directly on the unit's 3D head in BOTH left and right eyes!
+        float unitLeftX{}, unitLeftY{}, unitRightX{}, unitRightY{};
+        float uiLeftX{}, uiLeftY{}, uiRightX{}, uiRightY{};
+        if (!ProjectKatanaWorldToNdc(unitHead, vpLeft, unitLeftX, unitLeftY) ||
+            !ProjectKatanaWorldToNdc(unitHead, vpRight, unitRightX, unitRightY) ||
+            !ProjectKatanaWorldToNdc(uiPivotWorld, vpLeft, uiLeftX, uiLeftY) ||
+            !ProjectKatanaWorldToNdc(uiPivotWorld, vpRight, uiRightX, uiRightY)) {
+            std::fprintf(stderr, "FAIL: mode=%d binocular projection of unit/overhead UI failed\n", mode);
+            return false;
+        }
+        if (!Near(uiLeftX, unitLeftX, 2.0e-3f) || !Near(uiLeftY, unitLeftY, 2.0e-3f) ||
+            !Near(uiRightX, unitRightX, 2.0e-3f) || !Near(uiRightY, unitRightY, 2.0e-3f)) {
+            std::fprintf(stderr, "FAIL: mode=%d overhead UI did not match 3D unit head in both eyes\n", mode);
+            return false;
+        }
+        // Verify 16:9 pixel aspect preservation AND roll-free horizontal right axis (dy == 0 along +X)!
+        const XMMATRIX worldElemMat = XMLoadFloat4x4(&worldElem);
+        const auto p0 = XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f), worldElemMat);
+        const auto px = XMVector4Transform(XMVectorSet(100.0f, 0.0f, 0.0f, 1.0f), worldElemMat);
+        const auto py = XMVector4Transform(XMVectorSet(0.0f, 100.0f, 0.0f, 1.0f), worldElemMat);
+        const auto dxVec = XMVectorSubtract(px, p0);
+        const float worldDx = XMVectorGetX(XMVector3Length(dxVec));
+        const float worldDy = XMVectorGetX(XMVector3Length(XMVectorSubtract(py, p0)));
+        if (!Near(worldDx, worldDy, 1.0e-2f) || worldDx <= 0.0f ||
+            !Near(XMVectorGetY(dxVec), 0.0f, 1.0e-3f)) {
+            std::fprintf(stderr, "FAIL: mode=%d overhead billboard aspect or roll-free check failed: dx=%g dy=%g rightY=%g\n",
+                         mode, worldDx, worldDy, XMVectorGetY(dxVec));
+            return false;
+        }
+        // In Mode 0 Perspective, verify non-zero element tz (-300) preserves exact 3D head pivot with zero drift!
+        if (mode == 1) {
+            constexpr float kTestTz = -300.0f;
+            const float wAtTz = kEyeZ - kTestTz;
+            XMFLOAT4X4 depthBbElemF{};
+            depthBbElemF._11 = 1.0f;
+            depthBbElemF._22 = 1.0f;
+            depthBbElemF._33 = 1.0f;
+            depthBbElemF._41 = (pivotNdcX * wAtTz - vpF._41) / vpF._11;
+            depthBbElemF._42 = (pivotNdcY * wAtTz - vpF._42) / vpF._22;
+            depthBbElemF._43 = kTestTz;
+            depthBbElemF._44 = 1.0f;
+            std::array<std::byte, 64> depthBbElemBytes{};
+            std::memcpy(depthBbElemBytes.data(), &depthBbElemF, sizeof(depthBbElemF));
+            float bbW{}, bbNdcX{}, bbNdcY{};
+            std::array<std::byte, 64> adjBbAffineBytes{};
+            std::array<std::byte, 64> adjBbWorldBytes{};
+            if (!EvaluateKatanaUiElementWAndNdc(depthBbElemBytes, vpBytes, bbW, bbNdcX, bbNdcY) ||
+                !Near(bbW, wAtTz, 1.0e-2f) || !Near(bbNdcX, pivotNdcX, 1.0e-4f) || !Near(bbNdcY, pivotNdcY, 1.0e-4f) ||
+                !AdjustKatanaUiAffineForW(billboardAffineBytes, billboardPivotOrigin, kEyeZ, bbW, adjBbAffineBytes) ||
+                !MultiplyKatanaMatrix4x4(depthBbElemBytes, adjBbAffineBytes, adjBbWorldBytes)) {
+                std::fprintf(stderr, "FAIL: Mode 0 billboard tz=-300 adjustment failed\n");
+                return false;
+            }
+            XMFLOAT4X4 adjBbWorld{};
+            std::memcpy(&adjBbWorld, adjBbWorldBytes.data(), sizeof(adjBbWorld));
+            if (!Near(adjBbWorld._41, uiPivotWorld[0], 1.0e-2f) ||
+                !Near(adjBbWorld._42, uiPivotWorld[1], 1.0e-2f) ||
+                !Near(adjBbWorld._43, uiPivotWorld[2], 1.0e-2f)) {
+                std::fprintf(stderr, "FAIL: Mode 0 billboard tz=-300 drifted off unit head: (%g,%g,%g) vs (%g,%g,%g)\n",
+                             adjBbWorld._41, adjBbWorld._42, adjBbWorld._43,
+                             uiPivotWorld[0], uiPivotWorld[1], uiPivotWorld[2]);
+                return false;
+            }
+        }
     }
     return true;
 }
