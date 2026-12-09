@@ -400,6 +400,14 @@ void FlushDeferredHdrOutput(Recording& work) noexcept {
     reinterpret_cast<HdrOutputExecuteFn>(const_cast<std::byte*>(gameImage) + kHdrOutputExecRva)(
         saved.self, saved.arg2, saved.renderCtx, saved.package, saved.viewIdx);
     work.flushingDeferredHdrOut = false;
+    // HdrOutput Mode=3 pops the render-target stack and blits [renderCtx+0xB8]
+    // without clearing the raw non-owning pointer at [renderCtx+0xB8]. Clear it
+    // now so the outer 0x4c54a89c wrapper's trailing Mode=3 node never double-pops
+    // and the next frame's IsDefaultSdrColor sees a clean state.
+    if (saved.renderCtx) {
+        constexpr std::uintptr_t kNullPtr = 0;
+        std::memcpy(reinterpret_cast<void*>(saved.renderCtx + 0xb8), &kNullPtr, sizeof(kNullPtr));
+    }
 }
 
 std::span<const Site> GetKatanaStereoUiSites() noexcept {

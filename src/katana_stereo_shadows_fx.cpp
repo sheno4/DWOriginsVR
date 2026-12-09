@@ -205,12 +205,13 @@ void ClearCheckSkip10(SafetyHookContext& ctx) noexcept {
 }
 
 void BypassCheckSkip12(SafetyHookContext& ctx) noexcept {
-    if (!recording.pair || !gameImage || reinterpret_cast<const void*>(ctx.r8) != recording.context) {
+    if (!recording.stack || !gameImage || reinterpret_cast<const void*>(ctx.r8) != recording.context) {
         return;
     }
     // CheckSkipType=12 skips HdrOutput Mode=3 and main UI_Node (0x0023cdd4)
     // whenever [context+0x788] has the nested DualView bit set. Jump to the
-    // no-skip target (0x1CA0B78) so both eye blit and HUD capture execute.
+    // no-skip target (0x1CA0B78) on BOTH Frame 1 (mono warmup) and stereo eyes
+    // so #318's 5K offscreen RT is always popped by #331 before LeaveWrapper.
     ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + 0x1ca0b78);
     if (FirstReport(Stage::CheckSkip12Bypassed)) {
         Log("Katana enabled HdrOutput Mode=3 and main HUD pass inside nested DualView.");

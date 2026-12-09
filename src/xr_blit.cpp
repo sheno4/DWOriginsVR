@@ -368,13 +368,20 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     const auto srcWidth = static_cast<UINT>(srcDesc.Width);
     const auto srcHeight = srcDesc.Height;
     const auto srcFormat = srcDesc.Format;
-    std::size_t slotIndex = 0u;
+    std::size_t slotIndex = staging_.size();
+    std::size_t firstEmpty = staging_.size();
     for (std::size_t i = 0; i < staging_.size(); ++i) {
         if (staging_[i].resource && staging_[i].width == srcWidth && staging_[i].height == srcHeight &&
             staging_[i].format == srcFormat) {
             slotIndex = i;
             break;
         }
+        if (!staging_[i].resource && firstEmpty == staging_.size()) {
+            firstEmpty = i;
+        }
+    }
+    if (slotIndex == staging_.size()) {
+        slotIndex = firstEmpty < staging_.size() ? firstEmpty : 0u;
     }
     if (!EnsureStaging(slotIndex, srcWidth, srcHeight, srcFormat)) {
         return false;

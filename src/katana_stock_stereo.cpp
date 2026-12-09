@@ -78,6 +78,8 @@ constexpr std::uint32_t kGbufferBegin = 0x3558e46d;
 constexpr std::uint32_t kDirectOcclusionBegin = 0x325adb59;
 constexpr std::uint32_t kMainUiNode = 0x0023cdd4;
 constexpr std::uint32_t kUiNodeClass = 0x48570415;
+constexpr std::uint32_t kHdrOutputEndNode = 0x01880985;
+constexpr std::uint32_t kHdrOutputClass = 0x28916ad0;
 constexpr std::uint32_t kBeginSceneClass = 0xe2c0442a;
 constexpr std::uint32_t kClearSceneClass = 0xcd713e46;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
@@ -506,6 +508,18 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
 
     if (IsNodeClass(record, instance, kUiNodeClass)) {
         ClearKatanaStereoUiPass();
+    }
+
+    if (!work.deferredHdrOut.active && IsNode(record, instance, kHdrOutputEndNode, kHdrOutputClass)) {
+        // When #331 HdrOutput Mode=3 executed immediately (e.g. Frame-1 mono warmup),
+        // clear [renderCtx+0xB8] once the RT stack is back at base depth so the outer
+        // 0x4c54a89c wrapper's trailing Mode=3 does not pop the stack a second time.
+        const auto color = GetColorBinding(work.writer);
+        if (color && color->depth == work.base.depth && Read<const void*>(work.context, 0xb8) != nullptr) {
+            constexpr std::uintptr_t kNullPtr = 0;
+            std::memcpy(static_cast<std::byte*>(const_cast<void*>(work.context)) + 0xb8, &kNullPtr, sizeof(kNullPtr));
+        }
+        return;
     }
 
     using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);

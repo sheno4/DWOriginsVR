@@ -539,6 +539,19 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
         if (!HasAcceptedEyeDimensions(desc, frame.renderExtents[eye], width, height) ||
             !CompatibleColorFormat(desc.Format, format) ||
             !SupportsStereoSourceState(desc, source.sourceState)) {
+            static bool loggedReject = false;
+            if (!loggedReject) {
+                loggedReject = true;
+                char msg[224]{};
+                std::snprintf(msg, sizeof(msg),
+                              "OpenXR rejected stereo eye %zu source: %llux%u fmt=%u state=%u "
+                              "(expected eye=%dx%d desktop=%ux%u fmt=%u).",
+                              eye, static_cast<unsigned long long>(desc.Width), desc.Height,
+                              static_cast<unsigned>(desc.Format), static_cast<unsigned>(source.sourceState),
+                              frame.renderExtents[eye].width, frame.renderExtents[eye].height,
+                              width, height, static_cast<unsigned>(format));
+                Log(msg);
+            }
             return false;
         }
         ComPtr<ID3D12Device> resourceDevice;

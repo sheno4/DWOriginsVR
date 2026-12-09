@@ -110,7 +110,17 @@ inline bool CompatibleColorFormat(DXGI_FORMAT candidate, DXGI_FORMAT configured)
         return true;
     }
     const auto candFamily = TypelessFormat(candidate);
-    return candFamily != DXGI_FORMAT_UNKNOWN && candFamily == TypelessFormat(configured);
+    const auto confFamily = TypelessFormat(configured);
+    if (candFamily == DXGI_FORMAT_UNKNOWN || confFamily == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    if (candFamily == confFamily) {
+        return true;
+    }
+    const auto is8BitSdr = [](DXGI_FORMAT family) {
+        return family == DXGI_FORMAT_R8G8B8A8_TYPELESS || family == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    };
+    return is8BitSdr(candFamily) && is8BitSdr(confFamily);
 }
 
 inline ComPtr<IUnknown> ComIdentity(IUnknown* object) {
