@@ -385,4 +385,8 @@ KatanaNativeViewStats GetKatanaNativeViewStats() noexcept {
     };
 }
 
+bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept {
+    return TryGetActiveHeadTracking(outAnchor, outEyes);
+}
+
 }  // namespace dwvr

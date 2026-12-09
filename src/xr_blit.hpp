@@ -17,11 +17,6 @@ struct XrBlitUvRect {
     float vScale{1.0f};
 };
 
-enum class XrBlitMode {
-    Opaque,
-    UiTransmittanceAlpha,
-};
-
 bool IsIdentityUvRect(const XrBlitUvRect& rect) noexcept;
 
 // Computes the exact UV sub-rectangle of a symmetric bounding projection
@@ -34,8 +29,8 @@ XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept;
 XrPosef ComputeFixedUiQuadPose(const XrPosef& anchor, float distanceMeters) noexcept;
 
 // Aligns and bounds OpenXR's recommended eye resolution for Katana's render pipeline.
-XrExtent2Di ComputeXrRenderExtent(const XrExtent2Di& recommended, std::uint32_t maxWidth = 4096,
-                                  std::uint32_t maxHeight = 4096) noexcept;
+XrExtent2Di ComputeXrRenderExtent(const XrExtent2Di& recommended, std::uint32_t maxWidth = 8192,
+                                  std::uint32_t maxHeight = 8192) noexcept;
 
 class XrBlit {
 public:
@@ -49,8 +44,7 @@ public:
     bool Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                 ID3D12Resource* destination, ID3D12Resource* source,
                 D3D12_RESOURCE_STATES sourceState,
-                const XrBlitUvRect& uvRect = {},
-                XrBlitMode mode = XrBlitMode::Opaque);
+                const XrBlitUvRect& uvRect = {});
 
 private:
     struct StagingSlot {
@@ -65,7 +59,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> uiPipeline_;
     std::array<StagingSlot, 2> staging_{};
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredStaging_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;

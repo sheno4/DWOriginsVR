@@ -81,7 +81,6 @@ std::optional<KatanaNativeViewPair> NativeStereoCoordinator::ClaimViews(const Ka
 
 bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
                                           const std::array<KatanaEyeOutput, 2>& outputs,
-                                          const KatanaEyeOutput* uiOverlay,
                                           ID3D12CommandQueue* queue) {
     auto* claimed = FindClaimedPairLocked(pair);
     if (!claimed || !queue || outputs[0].queue != queue || outputs[1].queue != queue ||
@@ -95,9 +94,6 @@ bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
     for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
         const auto& output = outputs[eye];
         ready.eyes[eye] = {output.texture, output.state, output.subresource};
-    }
-    if (uiOverlay && uiOverlay->texture && uiOverlay->queue == queue) {
-        ready.uiOverlay = {uiOverlay->texture, uiOverlay->state, uiOverlay->subresource};
     }
     for (auto& slot : claimedPairs_) {
         if (slot && slot->pair == pair) {
@@ -270,15 +266,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
                 sources[eye] = {output.texture.Get(), output.state, output.subresource, queue,
                                 ready->pair.sceneEpoch, ready->frame.serial, eye};
             }
-            EyeRenderSource uiSource{};
-            const EyeRenderSource* uiPtr = nullptr;
-            if (ready->uiOverlay.texture) {
-                uiSource = {ready->uiOverlay.texture.Get(), ready->uiOverlay.state, ready->uiOverlay.subresource,
-                            queue, ready->pair.sceneEpoch, ready->frame.serial, 2};
-                uiPtr = &uiSource;
-            }
-            xr.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr, uiPtr,
-                              anchor ? &*anchor : nullptr);
+            xr.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr);
         } else {
             const bool hadClaimed = HasAnyClaimedPairLocked();
             if (hadClaimed) {
@@ -291,8 +279,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
                 Log(hadClaimed ? "Katana eye color submission missed its frame deadline."
                                : "Katana eye view handoff missed its frame deadline.");
             }
-            xr.EndStereoFrame(*nativeFrame_, *nativeFrame_, {}, nativeScene_ != nullptr, nullptr,
-                              anchor ? &*anchor : nullptr);
+            xr.EndStereoFrame(*nativeFrame_, *nativeFrame_, {}, nativeScene_ != nullptr);
         }
         nativeFrame_.reset();
         MaybeLogHealth(now, false);

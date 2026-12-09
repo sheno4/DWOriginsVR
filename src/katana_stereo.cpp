@@ -2,6 +2,7 @@
 
 #include <DirectXMath.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -366,6 +367,278 @@ bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& an
     std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
                 sizeof(fields.verticalFov) + sizeof(fields.aspect));
     ClearCameraRollAndDirtyFlags(camera);
+    return true;
+}
+
+bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
+                                          const XrPosef& anchor,
+                                          const std::array<XrView, 2>& eyes,
+                                          float unitsPerMeter,
+                                          float fovPadding) noexcept {
+    if (cameraNoHeader.size() < sizeof(CameraFields)) {
+        return false;
+    }
+    KatanaCameraBasis scratch{};
+    std::memcpy(scratch.data() + cameraFieldsOffset, cameraNoHeader.data(), sizeof(CameraFields));
+    if (!ApplyKatanaHeadCullingCamera(scratch, anchor, eyes, unitsPerMeter, fovPadding)) {
+        return false;
+    }
+    std::memcpy(cameraNoHeader.data(), scratch.data() + cameraFieldsOffset, sizeof(CameraFields));
+    return true;
+}
+
+bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
+                            const XrPosef& anchor, const XrPosef& eyePose,
+                            float unitsPerMeter,
+                            std::span<std::byte, 64> outAnchorViewBytes) noexcept {
+    if (!std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 eyeView{};
+    std::memcpy(&eyeView, eyeViewBytes.data(), sizeof(eyeView));
+    const XMMATRIX eyeViewMat = XMLoadFloat4x4(&eyeView);
+    if (!IsRigid(eyeView, eyeViewMat)) {
+        return false;
+    }
+    XMVECTOR anchorRotation{};
+    XMVECTOR anchorPosition{};
+    XMVECTOR eyeRotation{};
+    XMVECTOR eyePosition{};
+    if (!ReadPose(anchor, unitsPerMeter, anchorRotation, anchorPosition) ||
+        !ReadPose(eyePose, unitsPerMeter, eyeRotation, eyePosition)) {
+        return false;
+    }
+    const XMMATRIX eyePoseMat = XMMatrixRotationQuaternion(eyeRotation) *
+                                XMMatrixTranslationFromVector(eyePosition);
+    const XMMATRIX invAnchorPose = XMMatrixTranslationFromVector(XMVectorNegate(anchorPosition)) *
+                                   XMMatrixRotationQuaternion(XMQuaternionConjugate(anchorRotation));
+    const XMMATRIX anchorViewMat = eyeViewMat * eyePoseMat * invAnchorPose;
+    XMFLOAT4X4 anchorView{};
+    XMStoreFloat4x4(&anchorView, anchorViewMat);
+    if (!IsRigid(anchorView, anchorViewMat)) {
+        return false;
+    }
+    std::memcpy(outAnchorViewBytes.data(), &anchorView, sizeof(anchorView));
+    return true;
+}
+
+bool DeriveKatanaHeadToWorld(std::span<const std::byte, 64> anchorViewBytes,
+                             const XrPosef& anchor, const std::array<XrView, 2>& eyes,
+                             float unitsPerMeter,
+                             std::span<std::byte, 64> outHeadToWorldBytes) noexcept {
+    if (!std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 anchorView{};
+    std::memcpy(&anchorView, anchorViewBytes.data(), sizeof(anchorView));
+    const XMMATRIX anchorViewMat = XMLoadFloat4x4(&anchorView);
+    if (!IsRigid(anchorView, anchorViewMat)) {
+        return false;
+    }
+    XMVECTOR anchorRotation{};
+    XMVECTOR anchorPosition{};
+    XMVECTOR leftRotation{};
+    XMVECTOR leftPosition{};
+    XMVECTOR rightRotation{};
+    XMVECTOR rightPosition{};
+    if (!ReadPose(anchor, unitsPerMeter, anchorRotation, anchorPosition) ||
+        !ReadPose(eyes[0].pose, unitsPerMeter, leftRotation, leftPosition) ||
+        !ReadPose(eyes[1].pose, unitsPerMeter, rightRotation, rightPosition)) {
+        return false;
+    }
+    const XMVECTOR headPosition = XMVectorScale(XMVectorAdd(leftPosition, rightPosition), 0.5f);
+    const XMVECTOR headRotation = XMQuaternionNormalize(XMQuaternionSlerp(leftRotation, rightRotation, 0.5f));
+    const XMMATRIX anchorPose = XMMatrixRotationQuaternion(anchorRotation) *
+                                XMMatrixTranslationFromVector(anchorPosition);
+    const XMMATRIX inverseHeadPose = XMMatrixTranslationFromVector(XMVectorNegate(headPosition)) *
+                                     XMMatrixRotationQuaternion(XMQuaternionConjugate(headRotation));
+    const XMMATRIX headViewMat = anchorViewMat * anchorPose * inverseHeadPose;
+    XMFLOAT4X4 headView{};
+    XMStoreFloat4x4(&headView, headViewMat);
+    if (!IsRigid(headView, headViewMat)) {
+        return false;
+    }
+    const XMMATRIX headToWorldMat = XMMatrixInverse(nullptr, headViewMat);
+    XMFLOAT4X4 headToWorld{};
+    XMStoreFloat4x4(&headToWorld, headToWorldMat);
+    if (!IsFinite(headToWorld)) {
+        return false;
+    }
+    std::memcpy(outHeadToWorldBytes.data(), &headToWorld, sizeof(headToWorld));
+    return true;
+}
+
+bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
+                                    std::span<const std::byte, 64> anchorViewBytes,
+                                    float unitsPerMeter, float distanceMeters,
+                                    float widthMeters, float heightMeters,
+                                    std::span<std::byte, 64> outAffineBytes) noexcept {
+    if (!std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
+        !std::isfinite(distanceMeters) || distanceMeters <= 0.1f ||
+        !std::isfinite(widthMeters) || widthMeters <= 0.05f ||
+        !std::isfinite(heightMeters) || heightMeters <= 0.05f) {
+        return false;
+    }
+    XMFLOAT4X4 vp{};
+    XMFLOAT4X4 anchorView{};
+    std::memcpy(&vp, vpOrigBytes.data(), sizeof(vp));
+    std::memcpy(&anchorView, anchorViewBytes.data(), sizeof(anchorView));
+    const XMMATRIX anchorViewMat = XMLoadFloat4x4(&anchorView);
+    if (!IsFinite(vp) || std::fabs(vp._11) < 1.0e-6f || std::fabs(vp._22) < 1.0e-6f ||
+        !IsRigid(anchorView, anchorViewMat)) {
+        return false;
+    }
+    const XMMATRIX anchorToWorld = XMMatrixInverse(nullptr, anchorViewMat);
+    const XMVECTOR right = XMVector3Normalize(anchorToWorld.r[0]);
+    const XMVECTOR up = XMVector3Normalize(anchorToWorld.r[1]);
+    const XMVECTOR forward = XMVector3Normalize(XMVectorNegate(anchorToWorld.r[2]));
+    const XMVECTOR origin = anchorToWorld.r[3];
+
+    const float halfW = 0.5f * widthMeters * unitsPerMeter;
+    const float halfH = 0.5f * heightMeters * unitsPerMeter;
+    const XMVECTOR planeCenter = XMVectorAdd(origin, XMVectorScale(forward, distanceMeters * unitsPerMeter));
+
+    const XMVECTOR axisX = XMVectorScale(right, halfW);
+    const XMVECTOR axisY = XMVectorScale(up, halfH);
+
+    // Row-vector mapping: (x, y, z, 1) * A -> planeCenter + ndcX * axisX + ndcY * axisY.
+    const XMVECTOR row0 = XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12));
+    const XMVECTOR row1 = XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22));
+    const XMVECTOR row2 = XMVectorZero();
+    const XMVECTOR row3 = XMVectorSetW(
+        XMVectorAdd(planeCenter, XMVectorAdd(XMVectorScale(axisX, vp._41), XMVectorScale(axisY, vp._42))),
+        1.0f);
+
+    XMMATRIX affine{};
+    affine.r[0] = XMVectorSetW(row0, 0.0f);
+    affine.r[1] = XMVectorSetW(row1, 0.0f);
+    affine.r[2] = row2;
+    affine.r[3] = row3;
+
+    XMFLOAT4X4 out{};
+    XMStoreFloat4x4(&out, affine);
+    if (!IsFinite(out)) {
+        return false;
+    }
+    std::memcpy(outAffineBytes.data(), &out, sizeof(out));
+    return true;
+}
+
+bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigBytes,
+                                        float pivotNdcX, float pivotNdcY,
+                                        const std::array<float, 3>& worldPos,
+                                        std::span<const std::byte, 64> headToWorldBytes,
+                                        float unitsPerMeter,
+                                        float nudgeTowardHeadMeters,
+                                        std::span<std::byte, 64> outAffineBytes) noexcept {
+    if (!std::isfinite(pivotNdcX) || !std::isfinite(pivotNdcY) ||
+        !std::isfinite(worldPos[0]) || !std::isfinite(worldPos[1]) || !std::isfinite(worldPos[2]) ||
+        !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
+        !std::isfinite(nudgeTowardHeadMeters) || nudgeTowardHeadMeters < 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 vp{};
+    XMFLOAT4X4 headToWorld{};
+    std::memcpy(&vp, vpOrigBytes.data(), sizeof(vp));
+    std::memcpy(&headToWorld, headToWorldBytes.data(), sizeof(headToWorld));
+    const XMMATRIX headMat = XMLoadFloat4x4(&headToWorld);
+    if (!IsFinite(vp) || std::fabs(vp._11) < 1.0e-6f || std::fabs(vp._22) < 1.0e-6f ||
+        !IsRigid(headToWorld, headMat)) {
+        return false;
+    }
+    const XMVECTOR headRight = XMVector3Normalize(headMat.r[0]);
+    const XMVECTOR headUp = XMVector3Normalize(headMat.r[1]);
+    const XMVECTOR headPos = headMat.r[3];
+    const XMVECTOR targetPos = XMVectorSet(worldPos[0], worldPos[1], worldPos[2], 0.0f);
+
+    const XMVECTOR toHead = XMVectorSubtract(headPos, targetPos);
+    const float distUnits = XMVectorGetX(XMVector3Length(toHead));
+    const float distMeters = distUnits / unitsPerMeter;
+    if (!std::isfinite(distMeters) || distMeters < 0.25f || distMeters > 500.0f) {
+        return false;
+    }
+    const XMVECTOR dirToHead = XMVectorScale(toHead, 1.0f / distUnits);
+    const float nudgeUnits = std::min(nudgeTowardHeadMeters * unitsPerMeter, distUnits * 0.25f);
+    const XMVECTOR billboardOrigin = XMVectorAdd(targetPos, XMVectorScale(dirToHead, nudgeUnits));
+
+    // Preserve constant designed angular scale across normal combat distances,
+    // using a strict 16:9 canvas aspect so text and HP bars stay unstretched.
+    const float effectiveDistMeters = std::clamp(distMeters, 1.8f, 35.0f);
+    constexpr float kHalfHeightPerMeter = 0.46f;
+    constexpr float kCanvasAspect = 16.0f / 9.0f;
+    const float halfH = effectiveDistMeters * unitsPerMeter * kHalfHeightPerMeter;
+    const float halfW = halfH * kCanvasAspect;
+
+    const XMVECTOR axisX = XMVectorScale(headRight, halfW);
+    const XMVECTOR axisY = XMVectorScale(headUp, halfH);
+
+    const XMVECTOR row0 = XMVectorAdd(XMVectorScale(axisX, vp._11), XMVectorScale(axisY, vp._12));
+    const XMVECTOR row1 = XMVectorAdd(XMVectorScale(axisX, vp._21), XMVectorScale(axisY, vp._22));
+    const XMVECTOR row2 = XMVectorZero();
+    const XMVECTOR row3 = XMVectorSetW(
+        XMVectorAdd(billboardOrigin,
+                    XMVectorAdd(XMVectorScale(axisX, vp._41 - pivotNdcX),
+                                XMVectorScale(axisY, vp._42 - pivotNdcY))),
+        1.0f);
+
+    XMMATRIX affine{};
+    affine.r[0] = XMVectorSetW(row0, 0.0f);
+    affine.r[1] = XMVectorSetW(row1, 0.0f);
+    affine.r[2] = row2;
+    affine.r[3] = row3;
+
+    XMFLOAT4X4 out{};
+    XMStoreFloat4x4(&out, affine);
+    if (!IsFinite(out)) {
+        return false;
+    }
+    std::memcpy(outAffineBytes.data(), &out, sizeof(out));
+    return true;
+}
+
+bool ProjectKatanaWorldToNdc(const std::array<float, 3>& worldPos,
+                             std::span<const std::byte, 64> viewProjBytes,
+                             float& outNdcX, float& outNdcY) noexcept {
+    if (!std::isfinite(worldPos[0]) || !std::isfinite(worldPos[1]) || !std::isfinite(worldPos[2])) {
+        return false;
+    }
+    XMFLOAT4X4 vp{};
+    std::memcpy(&vp, viewProjBytes.data(), sizeof(vp));
+    if (!IsFinite(vp)) {
+        return false;
+    }
+    const XMVECTOR p = XMVectorSet(worldPos[0], worldPos[1], worldPos[2], 1.0f);
+    const XMVECTOR clip = XMVector4Transform(p, XMLoadFloat4x4(&vp));
+    const float cw = XMVectorGetW(clip);
+    if (!std::isfinite(cw) || cw <= 1.0e-4f) {
+        return false;
+    }
+    const float nx = XMVectorGetX(clip) / cw;
+    const float ny = XMVectorGetY(clip) / cw;
+    if (!std::isfinite(nx) || !std::isfinite(ny)) {
+        return false;
+    }
+    outNdcX = nx;
+    outNdcY = ny;
+    return true;
+}
+
+bool MultiplyKatanaMatrix4x4(std::span<const std::byte, 64> lhsBytes,
+                             std::span<const std::byte, 64> rhsBytes,
+                             std::span<std::byte, 64> outBytes) noexcept {
+    XMFLOAT4X4 lhs{};
+    XMFLOAT4X4 rhs{};
+    std::memcpy(&lhs, lhsBytes.data(), sizeof(lhs));
+    std::memcpy(&rhs, rhsBytes.data(), sizeof(rhs));
+    if (!IsFinite(lhs) || !IsFinite(rhs)) {
+        return false;
+    }
+    XMFLOAT4X4 out{};
+    XMStoreFloat4x4(&out, XMLoadFloat4x4(&lhs) * XMLoadFloat4x4(&rhs));
+    if (!IsFinite(out)) {
+        return false;
+    }
+    std::memcpy(outBytes.data(), &out, sizeof(out));
     return true;
 }
 

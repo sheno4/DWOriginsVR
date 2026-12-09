@@ -5,6 +5,7 @@
 #include "katana_eye_capture.hpp"
 #include "katana_stereo.hpp"
 #include "katana_stereo_state.hpp"
+#include "katana_stereo_ui.hpp"
 #include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "mod.hpp"
@@ -124,6 +125,33 @@ bool IsNode(const void* record, const void* instance, std::uint32_t id, std::uin
     return header && Read<std::uint32_t>(header, 0x0c) == id && Read<std::uint32_t>(header, 0x10) == type;
 }
 
+bool IsNodeClass(const void* record, const void* instance, std::uint32_t type) noexcept {
+    if (!record || Read<const void*>(record, 0x30) != instance) {
+        return false;
+    }
+    const auto* headerRef = Read<const void*>(record, 0x20);
+    const auto* header = headerRef ? Read<const void*>(headerRef) : nullptr;
+    return header && Read<std::uint32_t>(header, 0x10) == type;
+}
+
+void FinalizeEyeColorAndFlushHdrOut(Recording& work, std::uint32_t eye) noexcept {
+    if (work.colorEyes == eye && (work.applyCompletedEyes & (1u << eye)) != 0u) {
+        const auto color = GetColorBinding(work.writer);
+        const bool validTarget =
+            color &&
+            ((color->depth == work.base.depth && color->surface == work.base.surface) ||
+             (color->depth == work.base.depth + 1 && color->surface != nullptr));
+        if (validTarget) {
+            ++work.colorEyes;
+            if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
+                ResetKatanaEyeCapture(work.pair->frameSerial);
+                work.pair.reset();
+            }
+        }
+    }
+    FlushDeferredHdrOutput(work);
+}
+
 bool IsDualViewRoot(const void* manager, const void* instance) noexcept {
     const auto* resource = Read<const void*>(manager, 0x120);
     const auto* graph = resource ? Read<const void*>(resource, 0x20) : nullptr;
@@ -227,10 +255,14 @@ void GuardRightChild(SafetyHookContext& ctx) noexcept {
         static_cast<std::uint32_t>(ctx.rsi) != kKatanaStereoRightSlot) {
         return;
     }
-    const auto& work = recording;
+    auto& work = recording;
     if (ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context ||
         reinterpret_cast<const void*>(ctx.r12) != work.package) {
         return;
+    }
+    if (work.pair && work.slot == 0 && (work.colorEyes == 0 || work.deferredHdrOut.active)) {
+        ClearKatanaStereoUiPass();
+        FinalizeEyeColorAndFlushHdrOut(work, 0u);
     }
     if (work.pair && work.colorEyes == 1 &&
         View(work.scene.package, kKatanaStereoRightSlot) == work.pair->views[1]) {
@@ -340,17 +372,18 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
 
     if (originalBattle && slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
         renderContext == recording.context && package == recording.scene.package &&
-        graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
-        activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
-        if (recording.uiCaptureArmed) {
-            if (MarkKatanaUiCapture(*recording.pair, recording.writer, recording.base.surface) &&
-                FirstReport(Stage::UiOverlayCaptured)) {
-                Log("Katana captured the gameplay HUD overlay for the fixed VR UI layer.");
-            }
-            recording.uiCaptureArmed = false;
+        graph != recording.graph && recording.slot == 0) {
+        // Fallback if a non-standard graph skipped #334 StaticScreenLayout on the left eye.
+        ClearKatanaStereoUiPass();
+        if (recording.colorEyes == 0 || recording.deferredHdrOut.active) {
+            FinalizeEyeColorAndFlushHdrOut(recording, 0u);
         }
-        recording.slot = kKatanaStereoRightSlot;
-        recording.rightGraphOwner = reinterpret_cast<const void*>(ctx.rbx);
+        const auto postFlushColor = GetColorBinding(writer);
+        if (recording.colorEyes == 1 && recording.pair && postFlushColor &&
+            postFlushColor->depth == recording.base.depth && postFlushColor->surface == recording.base.surface) {
+            recording.slot = kKatanaStereoRightSlot;
+            recording.rightGraphOwner = reinterpret_cast<const void*>(ctx.rbx);
+        }
     }
 }
 
@@ -409,8 +442,10 @@ void CompleteWorldColorClear(const void* record, const void* instance, bool& exe
         return;
     }
     if (work.slot == 0 && IsNode(record, instance, kWorldColorBegin, kBeginSceneClass)) {
+        // BeginScene::Execute (0x1FD6670) returns al=0 even after pushing/binding
+        // the scene color target, so do not gate tracking on `executed`.
         const auto color = GetColorBinding(work.writer);
-        work.primarySceneColor = executed && color && color->depth > work.base.depth ? color->surface : nullptr;
+        work.primarySceneColor = color && color->depth > work.base.depth ? color->surface : nullptr;
         return;
     }
     if (work.slot != kKatanaStereoRightSlot || !IsNode(record, instance, kWorldColorClear, kClearSceneClass)) {
@@ -469,8 +504,14 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
         ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xff}) | 1u;
     }
 
+    if (IsNodeClass(record, instance, kUiNodeClass)) {
+        ClearKatanaStereoUiPass();
+    }
+
     using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
-    if (work.pair && work.slot == kKatanaStereoRightSlot && executed) {
+    if (work.pair && work.slot == kKatanaStereoRightSlot) {
+        // BeginScene::Execute (0x1FD6670) returns al=0, so clear right-eye
+        // shared GBuffer / DirectOcclusion targets unconditionally on those nodes.
         if (IsNode(record, instance, kGbufferBegin, kBeginSceneClass)) {
             // Clear all 7 shared GBuffer MRTs (including Velocity) before the right
             // eye's geometry draw so no stale left-eye pixels or motion vectors survive.
@@ -491,43 +532,19 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
         }
     }
 
-    if (work.pair && work.slot == 0 && work.uiCaptureArmed &&
-        IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
-        const auto color = GetColorBinding(work.writer);
-        if (color && color->depth == work.base.depth && color->surface == work.base.surface &&
-            MarkKatanaUiCapture(*work.pair, work.writer, work.base.surface) &&
-            FirstReport(Stage::UiOverlayCaptured)) {
-            Log("Katana captured the full gameplay HUD overlay for the fixed VR UI layer.");
-        }
-        work.uiCaptureArmed = false;
+    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    if (IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
+        // Capture the complete 5K eye RT (3D world + #328 UI + #334 UI) and
+        // immediately flush deferred #331 HdrOutput Mode=3 back to base depth.
+        FinalizeEyeColorAndFlushHdrOut(work, eye);
         return;
     }
 
     if (!executed || !IsNode(record, instance, kWorldApply, kApplyClass)) {
         return;
     }
-    const auto color = GetColorBinding(work.writer);
-    const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    const bool validTarget =
-        color &&
-        ((color->depth == work.base.depth && color->surface == work.base.surface) ||
-         (color->depth == work.base.depth + 1 && color->surface != nullptr));
-    if (!validTarget || work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
-        return;
-    }
-    // Copy the pure 3D eye color before the native child draws UI/Fade passes.
-    ++work.colorEyes;
-    if (work.pair) {
-        if (!MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
-            ResetKatanaEyeCapture(work.pair->frameSerial);
-            work.pair.reset();
-        } else if (eye == 0) {
-            // Clear the active color surface to (R=0,G=0,B=0,A=1.0 transmittance)
-            // so [320..334] Fade/UI passes render onto a transparent UI layer.
-            if (reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, 0xff000000u, 1.0f, 0)) {
-                work.uiCaptureArmed = true;
-            }
-        }
+    if ((work.viewEyes & work.applyEyes & (1u << eye)) != 0u) {
+        work.applyCompletedEyes |= 1u << eye;
     }
 }
 
@@ -548,6 +565,11 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.stack || ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context) {
         return;
+    }
+    ClearKatanaStereoUiPass();
+    const auto currentEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    if (work.colorEyes == currentEye || work.deferredHdrOut.active) {
+        FinalizeEyeColorAndFlushHdrOut(work, currentEye);
     }
     const auto activeColor = GetColorBinding(work.writer);
     const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&
@@ -753,8 +775,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     const auto selectors = std::span{kSelectSites}.first(chooseStock ? kSelectSites.size() : 0);
     const auto skySites = GetKatanaStereoSkySites();
     const auto shadowFxSites = GetKatanaStereoShadowFxSites();
-    const std::array<std::span<const Site>, 4> siteGroups{
-        std::span{kCoreSites}, skySites, shadowFxSites, selectors,
+    const auto uiSites = GetKatanaStereoUiSites();
+    const std::array<std::span<const Site>, 5> siteGroups{
+        std::span{kCoreSites}, skySites, shadowFxSites, uiSites, selectors,
     };
     auto* image = reinterpret_cast<std::byte*>(game);
     constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
@@ -800,7 +823,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     try {
         auto hooks = std::make_unique<std::vector<SafetyHookMid>>();
         hooks->reserve(kCoreSites.size() + skySites.size() + shadowFxSites.size() +
-                       kSelectSites.size() + kDlssSites.size());
+                       uiSites.size() + kSelectSites.size() + kDlssSites.size());
         for (const auto group : siteGroups) {
             for (const auto& site : group) {
                 auto hook = safetyhook::create_mid(image + site.rva, site.callback);

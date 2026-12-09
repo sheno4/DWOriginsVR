@@ -85,6 +85,10 @@ enum class RegistrationStage : std::uint32_t {
     ViewLightBuildSynced,
     HeadCullingFrustum,
     HeadCullingSoldiers,
+    HeadCullingBattleObjects,
+    HeadCullingSceneFrustum,
+    HeadCullingScreenChecks,
+    HeadTrackedUiDepth,
     RightHiddenMaskCleared,
     RightEffectsRegistration,
 };

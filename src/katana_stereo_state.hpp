@@ -41,6 +41,15 @@ struct ColorBinding {
     const void* surface{};
 };
 
+struct DeferredHdrOutput {
+    bool active{};
+    std::uintptr_t self{};
+    std::uintptr_t arg2{};
+    std::uintptr_t renderCtx{};
+    std::uintptr_t package{};
+    std::uint32_t viewIdx{};
+};
+
 struct Recording {
     KatanaScenePackage scene;
     std::optional<KatanaNativeViewPair> pair;
@@ -60,6 +69,7 @@ struct Recording {
     std::uint32_t slot{};
     std::uint32_t viewEyes{};
     std::uint32_t applyEyes{};
+    std::uint32_t applyCompletedEyes{};
     std::uint32_t colorEyes{};
     const std::byte* skyCameraPayload{};
     std::uintptr_t skyDrawCallerStack{};
@@ -70,9 +80,10 @@ struct Recording {
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
     std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
+    DeferredHdrOutput deferredHdrOut{};
     bool worldPackage{};
     bool rightReflectionBindings{};
-    bool uiCaptureArmed{};
+    bool flushingDeferredHdrOut{};
 };
 
 enum class Stage : std::uint64_t {
@@ -123,7 +134,10 @@ enum class Stage : std::uint64_t {
     GetSkyLightFallback = 1ull << 46,
     DecalRoadFallback = 1ull << 47,
     VfxSlotOpacityMirrored = 1ull << 48,
-    UiOverlayCaptured = 1ull << 49,
+    DeferredHdrOutputMode3 = 1ull << 49,
+    RightSslViewRemapped = 1ull << 50,
+    StereoInSceneHudActive = 1ull << 51,
+    WorldSpaceOverheadUiActive = 1ull << 52,
 };
 
 struct Site {

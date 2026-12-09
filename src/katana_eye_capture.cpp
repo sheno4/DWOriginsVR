@@ -20,7 +20,6 @@ using Microsoft::WRL::ComPtr;
 constexpr std::uint64_t kCaptureFenceValue = 1;
 constexpr std::size_t kCaptureSlots = 6;
 constexpr std::size_t kMarkerTickets = std::numeric_limits<std::uint8_t>::max();
-constexpr std::uint32_t kUiMarkerEye = 2;
 
 struct EyeCopy {
     ComPtr<IUnknown> listIdentity;
@@ -40,10 +39,8 @@ struct Capture {
     XrExtent2Di gameExtent{};
     std::array<XrExtent2Di, 2> renderExtents{};
     std::array<EyeCopy, 2> eyes;
-    EyeCopy ui;
     std::uint32_t markedEyes{};
     std::uint32_t decodedEyes{};
-    bool uiMarked{};
     bool published{};
     bool abandoned{};
 };
@@ -79,7 +76,6 @@ private:
 struct ReadyEyes {
     KatanaNativeViewPair pair;
     std::array<ComPtr<ID3D12Resource>, 2> textures;
-    ComPtr<ID3D12Resource> uiTexture;
     ComPtr<ID3D12CommandQueue> queue;
 };
 
@@ -146,12 +142,11 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         for (auto& eye : capture.eyes) {
             reclaimCopy(eye);
         }
-        reclaimCopy(capture.ui);
         if (&capture == state.active && !capture.abandoned) {
             continue;
         }
         const bool stale = state.newestSerial > capture.pair.frameSerial + 3;
-        if (!capture.eyes[0].fence && !capture.eyes[1].fence && !capture.ui.fence &&
+        if (!capture.eyes[0].fence && !capture.eyes[1].fence &&
             (capture.published || capture.abandoned || stale)) {
             if (&capture == state.active) {
                 state.active = nullptr;
@@ -183,9 +178,6 @@ bool HasPendingCopyOnList(const CaptureState& state, const Capture& current, IUn
             if (eye.listIdentity.Get() == identity && !eye.submittedQueue) {
                 return true;
             }
-        }
-        if (capture.ui.listIdentity.Get() == identity && !capture.ui.submittedQueue) {
-            return true;
         }
     }
     return false;
@@ -235,7 +227,7 @@ bool CompatibleColorFormat(DXGI_FORMAT candidate, DXGI_FORMAT expected) noexcept
 
 bool ValidCaptureExtent(const D3D12_RESOURCE_DESC& desc) noexcept {
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-           desc.Width >= 320 && desc.Width <= 4096 && desc.Height >= 240 && desc.Height <= 4096 &&
+           desc.Width >= 320 && desc.Width <= 8192 && desc.Height >= 240 && desc.Height <= 8192 &&
            desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1;
 }
 
@@ -262,10 +254,6 @@ bool RecordEye(CaptureState& state, Capture& capture, const PendingMarker& marke
         return false;
     }
     copy.source = std::move(source->resource);
-    if (marker.eye == kUiMarkerEye) {
-        capture.ui = std::move(copy);
-        return true;
-    }
     capture.eyes[marker.eye] = std::move(copy);
     ++capture.decodedEyes;
     return true;
@@ -286,12 +274,6 @@ void OnMarker(const void* command, std::uint8_t ticket, const void* decoder,
     const auto marker = std::exchange(entry, {});
     auto* capture = FindCaptureBySerial(*installed, marker.frameSerial);
     if (capture == nullptr || capture->abandoned || capture->published) {
-        return;
-    }
-    if (marker.eye == kUiMarkerEye) {
-        if (!capture->ui.destination) {
-            RecordEye(*installed, *capture, marker, decoder, list);
-        }
         return;
     }
     if (marker.eye != capture->decodedEyes || !RecordEye(*installed, *capture, marker, decoder, list)) {
@@ -396,30 +378,6 @@ bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, v
     return true;
 }
 
-bool MarkKatanaUiCapture(const KatanaNativeViewPair& pair, void* writer,
-                         const void* surface) noexcept {
-    auto* installed = captureState.load(std::memory_order_acquire);
-    if (installed == nullptr || writer == nullptr || surface == nullptr) {
-        return false;
-    }
-    ScopeLock lock(installed->lock);
-    auto* capture = installed->active;
-    if (capture == nullptr || capture->pair != pair || capture->markedEyes != 1 || capture->uiMarked) {
-        return false;
-    }
-    const auto ticket = ReserveTicket(*installed);
-    if (ticket == 0) {
-        return false;
-    }
-    const auto* command = AppendKatanaEyeOutputMarker(writer, ticket);
-    if (command == nullptr) {
-        return false;
-    }
-    installed->markers[ticket] = {command, surface, pair.frameSerial, kUiMarkerEye};
-    capture->uiMarked = true;
-    return true;
-}
-
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept {
     auto* installed = captureState.load(std::memory_order_acquire);
     if (installed == nullptr || queue == nullptr || list == nullptr) {
@@ -464,28 +422,14 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     }
                 }
             }
-            if (capture.ui.listIdentity && !capture.ui.submittedQueue) {
-                if (!identity && FAILED(list->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())))) {
-                    return;
-                }
-                if (capture.ui.listIdentity.Get() == identity.Get() && SameDevice(queue, capture)) {
-                    capture.ui.submittedQueue = queue;
-                    SignalCopy(*installed, capture.ui);
-                }
-            }
             if (!capture.abandoned && !capture.published && capture.eyes[0].fenced && capture.eyes[1].fenced) {
                 capture.published = true;
                 if (&capture == installed->active) {
                     installed->active = nullptr;
                 }
-                ComPtr<ID3D12Resource> uiTex;
-                if (capture.ui.fenced && capture.ui.submittedQueue.Get() == capture.queue.Get()) {
-                    uiTex = capture.ui.destination;
-                }
                 readyList[readyCount++] = {
                     capture.pair,
                     {capture.eyes[0].destination, capture.eyes[1].destination},
-                    std::move(uiTex),
                     capture.queue,
                 };
             }
@@ -499,12 +443,9 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
             {ready.textures[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
             {ready.textures[1].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
         }};
-        const KatanaEyeOutput uiOutput{
-            ready.uiTexture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get(),
-        };
         // The session rechecks the exact frame and retains both outputs for the
         // XR transfer. Publication runs outside the capture lock.
-        PublishKatanaStereoEyes(ready.pair, outputs, ready.uiTexture ? &uiOutput : nullptr);
+        PublishKatanaStereoEyes(ready.pair, outputs);
     }
 }
 

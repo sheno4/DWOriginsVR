@@ -762,9 +762,9 @@ void TestCopyCapacity(const Gpu& gpu) {
         Require(runtime.releases == 1, "unpaired AFR eye did not use one copy slot");
         CheckEmptyEnded(0);
 
-        // One AFR eye and four complete pairs occupy all nine outstanding copies
-        // (leaving 0 slots so the next stereo pair is rejected without acquiring).
-        for (int pair = 0; pair < 4; ++pair) {
+        // One AFR eye and two complete pairs occupy five of the six copy slots,
+        // leaving only one slot so the next stereo pair is rejected without acquiring.
+        for (int pair = 0; pair < 2; ++pair) {
             const auto frame = BeginStereo(session);
             Require(session.EndStereoFrame(frame, sources.For(frame)), "available slots did not accept a full pair");
             CheckLayer(frame.views, frame.predictedDisplayTime);
@@ -854,18 +854,9 @@ void TestMenuSubmission(const Gpu& gpu) {
     CheckEmptyEnded(menuEnds + 1);
 
     const auto afterMenu = BeginStereo(session);
-    const auto uiTexture = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
-                                       D3D12_RESOURCE_STATE_COPY_DEST);
-    const dwvr::EyeRenderSource uiSource{uiTexture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, gpu.queue.Get(),
-                                         1, afterMenu.serial, 2};
-    Require(session.EndStereoFrame(afterMenu, afterMenu, sources.For(afterMenu), false, &uiSource, &fixedAnchor),
-            "stereo submission with fixed gameplay UI overlay failed");
-    const auto& withUi = runtime.submissions.back();
-    Require(withUi.layerCount == 2 && withUi.viewCount == 2 && withUi.quad.has_value(),
-            "stereo frame with UI overlay did not submit 2 layers (projection + UI quad)");
-    Require(withUi.quad->space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) &&
-            (withUi.quad->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0,
-            "gameplay UI overlay was not fixed in localSpace with premultiplied alpha blend");
+    Require(session.EndStereoFrame(afterMenu, sources.For(afterMenu)),
+            "fresh stereo submission after menu failed");
+    CheckLayer(afterMenu.views, afterMenu.predictedDisplayTime);
     gpu.Wait();
 
     const auto rejected = BeginStereo(session);

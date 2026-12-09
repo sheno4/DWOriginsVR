@@ -350,10 +350,13 @@ void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
     const auto returnRva = returnAddr - image;
     // Verified visual culling-manager camera copy return sites ([cullMgr+0x30/0x1F0]).
     // Gameplay camera storage and stick-input heading remain completely untouched.
-    constexpr std::array<std::uintptr_t, 20> kCullingCopyReturns{
-        0x3689d0, 0x4072b0, 0x4072c7, 0x40eff9, 0x40f010, 0x40fccb, 0x40fce2,
-        0x9e3297, 0x9efd18, 0x9efd2f, 0x9f02d9, 0x9f02f0, 0x9f112e, 0x9f1145,
+    constexpr std::array<std::uintptr_t, 28> kCullingCopyReturns{
+        0x3689d0, 0x3691f1, 0x36c009, 0x3e857a, 0x3ee94a,
+        0x4072b0, 0x4072c7, 0x40eff9, 0x40f010, 0x40fccb, 0x40fce2,
+        0x9e3297, 0x9e3485, 0x9e373b, 0x9e5d2c,
+        0x9efd18, 0x9efd2f, 0x9f02d9, 0x9f02f0, 0x9f112e, 0x9f1145,
         0xc62316, 0xc6232d, 0xc66ab1, 0xc66ac8, 0xc67199, 0xc671b0,
+        0x108af32,
     };
     bool matched = false;
     for (const auto expected : kCullingCopyReturns) {
@@ -372,7 +375,7 @@ void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
     }
     thread_local alignas(16) std::array<std::byte, 0x1c0> headCullCamera{};
     std::memcpy(headCullCamera.data(), reinterpret_cast<const void*>(ctx.rdx), headCullCamera.size());
-    if (ApplyKatanaHeadCullingCamera(headCullCamera, anchor, eyes, kUnitsPerMeter)) {
+    if (ApplyKatanaHeadCullingCamera(headCullCamera, anchor, eyes, kUnitsPerMeter, 1.35f)) {
         ctx.rdx = reinterpret_cast<std::uintptr_t>(headCullCamera.data());
         if (FirstRegistrationReport(RegistrationStage::HeadCullingFrustum)) {
             Log("Katana updated visual frustum culling cameras to follow VR head pose.");
@@ -380,7 +383,85 @@ void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void ApplyHeadTrackedSoldierVisibility(SafetyHookContext& ctx) noexcept {
+void RedirectReturnedCullingCamera(std::uintptr_t& camReg, RegistrationStage stage,
+                                   const char* logMessage) noexcept {
+    if (!camReg) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    if (!TryGetActiveHeadTracking(anchor, eyes)) {
+        return;
+    }
+    thread_local alignas(16) std::array<std::byte, 0x1c0> headCullCamera{};
+    std::memcpy(headCullCamera.data(), reinterpret_cast<const void*>(camReg), headCullCamera.size());
+    if (ApplyKatanaHeadCullingCamera(headCullCamera, anchor, eyes, kUnitsPerMeter, 1.35f)) {
+        camReg = reinterpret_cast<std::uintptr_t>(headCullCamera.data());
+        if (FirstRegistrationReport(stage)) {
+            Log(logMessage);
+        }
+    }
+}
+
+void ApplyHeadTrackedMasterSoldierFrustum(SafetyHookContext& ctx) noexcept {
+    // Frustum_28af10 builds the master soldier/crowd frustum planes ([rbx+0x172420/+0x1724A0])
+    // directly from [scene+0xB0]->vfunc(+0x40)(0) and 0x1409EE0D0 without going through CopyCam_3617e0.
+    RedirectReturnedCullingCamera(ctx.rax, RegistrationStage::HeadCullingSoldiers,
+                                  "Katana updated master soldier/crowd frustum culling to follow VR head pose.");
+}
+
+void ApplyHeadTrackedBattleObjectVis(SafetyHookContext& ctx) noexcept {
+    // FC7B80 extracts frustum planes from [scene+0xB0]->vfunc(+0x38)(0) and dispatches
+    // visibility/LOD updates to all 7 battlefield object/unit manager layers.
+    RedirectReturnedCullingCamera(ctx.rax, RegistrationStage::HeadCullingBattleObjects,
+                                  "Katana updated 7-layer battlefield unit visibility & LOD to follow VR head pose.");
+}
+
+void ApplyHeadTrackedSceneSecondaryFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ctx.rsp) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    if (!TryGetActiveHeadTracking(anchor, eyes)) {
+        return;
+    }
+    // 0xD90DB9 fills a headerless CameraFields block on the stack at [rsp+0x90]
+    // (viewProj at +0xF0 = [rsp+0x180]) right before ExtractFrustumPlanes into [rbx+0xAA0].
+    auto* stackCam = reinterpret_cast<std::byte*>(ctx.rsp + 0x90);
+    if (ApplyKatanaHeadCullingCameraNoHeader({stackCam, 0x140}, anchor, eyes, kUnitsPerMeter, 1.35f) &&
+        FirstRegistrationReport(RegistrationStage::HeadCullingSceneFrustum)) {
+        Log("Katana updated scene secondary frustum [scene+0xAA0] to follow VR head pose.");
+    }
+}
+
+void ApplyHeadTrackedScreenChecks(SafetyHookContext& ctx) noexcept {
+    if (!ctx.rsp) {
+        return;
+    }
+    const auto camPtr = Read<std::uintptr_t>(ctx.rsp + 0x28);
+    if (!camPtr) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    if (!TryGetActiveHeadTracking(anchor, eyes)) {
+        return;
+    }
+    // ProjInt_184fb40 backs IsWorldPosOnScreen (0x14040A8D0/0x14040A9F0) and unit
+    // screen-bounds checks; replace its 5th argument (SceneCamera*) with a head-tracked copy.
+    thread_local alignas(16) std::array<std::byte, 0x1c0> headProjCam{};
+    std::memcpy(headProjCam.data(), reinterpret_cast<const void*>(camPtr), headProjCam.size());
+    if (ApplyKatanaHeadCullingCamera(headProjCam, anchor, eyes, kUnitsPerMeter, 1.25f)) {
+        const auto replacement = reinterpret_cast<std::uintptr_t>(headProjCam.data());
+        std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x28), &replacement, sizeof(replacement));
+        if (FirstRegistrationReport(RegistrationStage::HeadCullingScreenChecks)) {
+            Log("Katana updated IsWorldPosOnScreen visibility checks to follow VR head pose.");
+        }
+    }
+}
+
+void ApplyHeadTrackedUiDepthProjection(SafetyHookContext& ctx) noexcept {
     if (!ctx.rsp) {
         return;
     }
@@ -389,10 +470,24 @@ void ApplyHeadTrackedSoldierVisibility(SafetyHookContext& ctx) noexcept {
         return;
     }
     // ProjectWorldPoint (0x17B23F0) frame: push rdi (+8) + sub rsp, 0x3A40 => return at [rsp+0x3A48].
-    // Restrict strictly to soldier visibility caller 0x10DBDE3 (return 0x10DBDE8).
+    // Match all verified overhead/world UI depth-sorting callers.
     constexpr std::size_t kReturnOffset = 0x3a48;
-    constexpr std::uintptr_t kSoldierVisibilityReturnRva = 0x10dbde8;
-    if (Read<std::uintptr_t>(ctx.rsp + kReturnOffset) != image + kSoldierVisibilityReturnRva) {
+    const auto returnAddr = Read<std::uintptr_t>(ctx.rsp + kReturnOffset);
+    if (returnAddr < image) {
+        return;
+    }
+    const auto returnRva = returnAddr - image;
+    constexpr std::array<std::uintptr_t, 6> kUiDepthReturns{
+        0x10b3747, 0x10dbde8, 0x128e2f0, 0x12b3350, 0x17c5360, 0x17e87c3,
+    };
+    bool matched = false;
+    for (const auto expected : kUiDepthReturns) {
+        if (returnRva == expected) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
         return;
     }
     XrPosef anchor{};
@@ -401,9 +496,9 @@ void ApplyHeadTrackedSoldierVisibility(SafetyHookContext& ctx) noexcept {
         return;
     }
     auto* localCamera = reinterpret_cast<std::byte*>(ctx.rsp + 0x80);
-    if (ApplyKatanaHeadCullingCamera({localCamera, 0x1c0}, anchor, eyes, kUnitsPerMeter) &&
-        FirstRegistrationReport(RegistrationStage::HeadCullingSoldiers)) {
-        Log("Katana updated battlefield soldier visibility culling to follow VR head pose.");
+    if (ApplyKatanaHeadCullingCamera({localCamera, 0x1c0}, anchor, eyes, kUnitsPerMeter, 1.0f) &&
+        FirstRegistrationReport(RegistrationStage::HeadTrackedUiDepth)) {
+        Log("Katana updated overhead UI depth-sorting projection to follow VR head pose.");
     }
 }
 
@@ -441,6 +536,21 @@ constexpr std::uint8_t kViewLightBuildPostBytes[]{
 };
 constexpr std::uint8_t kFrustumCopyEntryBytes[]{
     0x48, 0x83, 0xec, 0x28, 0xe8, 0xb7, 0xf5, 0xff, 0xff, 0x0f, 0x28, 0x92, 0x70, 0x01, 0x00, 0x00,
+};
+constexpr std::uint8_t kMasterFrustumPrimaryBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0x76, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x8b, 0x20, 0x21, 0x17, 0x00,
+};
+constexpr std::uint8_t kMasterFrustumSecondaryBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0xa3, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x8b, 0xa0, 0x22, 0x17, 0x00,
+};
+constexpr std::uint8_t kBattleObjVisGetCamBytes[]{
+    0x48, 0x8b, 0xf8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0x93, 0x01, 0x00, 0x00, 0x44, 0x8b, 0x80, 0x58,
+};
+constexpr std::uint8_t kSceneSecondaryFrustumBytes[]{
+    0x44, 0x8b, 0x84, 0x24, 0xd8, 0x01, 0x00, 0x00, 0x41, 0xd1, 0xe8, 0x41, 0x80, 0xe0, 0x01, 0x48,
+};
+constexpr std::uint8_t kProjIntEntryBytes[]{
+    0x48, 0x83, 0xec, 0x78, 0x4c, 0x8b, 0x94, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x33, 0xc0, 0x0f, 0x29,
 };
 constexpr std::uint8_t kProjectWorldPtPostBytes[]{
     0x48, 0x8b, 0x05, 0x5e, 0x26, 0x44, 0x02, 0x48, 0x8b, 0x88, 0xf0, 0x00, 0x00, 0x00, 0x48, 0x8b,
@@ -512,7 +622,12 @@ constexpr std::array kRegistrationSites{
     Site{0x1a1bd1c, kOldEffectMergeBytes, &MirrorOldEffectMergeMask},
     Site{0x1d00e54, kViewLightBuildPostBytes, &SyncRightViewLightBuildPost},
     Site{0x3617e0, kFrustumCopyEntryBytes, &ApplyHeadTrackedCullingFrustum},
-    Site{0x17b2463, kProjectWorldPtPostBytes, &ApplyHeadTrackedSoldierVisibility},
+    Site{0x28af32, kMasterFrustumPrimaryBytes, &ApplyHeadTrackedMasterSoldierFrustum},
+    Site{0x28affe, kMasterFrustumSecondaryBytes, &ApplyHeadTrackedMasterSoldierFrustum},
+    Site{0xfc7c12, kBattleObjVisGetCamBytes, &ApplyHeadTrackedBattleObjectVis},
+    Site{0xd90dbf, kSceneSecondaryFrustumBytes, &ApplyHeadTrackedSceneSecondaryFrustum},
+    Site{0x184fb40, kProjIntEntryBytes, &ApplyHeadTrackedScreenChecks},
+    Site{0x17b2463, kProjectWorldPtPostBytes, &ApplyHeadTrackedUiDepthProjection},
     // Scene::Submit* Group 1 (terrain, roads/splines/decals, sky/env, static nature).
     Site{0x1cfb910, kSub_1cfb910, &ExtendSubmitR8},
     Site{0x1cfba20, kSub_1cfba20, &ExtendSubmitR8},

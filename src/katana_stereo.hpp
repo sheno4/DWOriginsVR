@@ -102,6 +102,59 @@ bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& an
                                   const std::array<XrView, 2>& eyes, float unitsPerMeter,
                                   float fovPadding = 1.30f) noexcept;
 
+// Same as ApplyKatanaHeadCullingCamera for a headerless stack CameraFields
+// block (eye at +0x00, view at +0x70, proj at +0xB0, viewProj at +0xF0).
+bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
+                                          const XrPosef& anchor,
+                                          const std::array<XrView, 2>& eyes,
+                                          float unitsPerMeter,
+                                          float fovPadding = 1.30f) noexcept;
+
+// Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
+// view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).
+bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
+                            const XrPosef& anchor, const XrPosef& eyePose,
+                            float unitsPerMeter,
+                            std::span<std::byte, 64> outAnchorViewBytes) noexcept;
+
+// Computes the cyclopean VR head-to-world rigid matrix from the gameplay anchor
+// view and both OpenXR eye poses so left and right eyes share identical billboard frames.
+bool DeriveKatanaHeadToWorld(std::span<const std::byte, 64> anchorViewBytes,
+                             const XrPosef& anchor, const std::array<XrView, 2>& eyes,
+                             float unitsPerMeter,
+                             std::span<std::byte, 64> outHeadToWorldBytes) noexcept;
+
+// Builds a row-vector 4x4 affine matrix mapping Katana StaticScreenLayout canvas
+// space (via its original ortho VP_orig) onto a 3D plane anchored straight ahead
+// inside the 3D scene in gameplay/anchor forward space.
+bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
+                                    std::span<const std::byte, 64> anchorViewBytes,
+                                    float unitsPerMeter, float distanceMeters,
+                                    float widthMeters, float heightMeters,
+                                    std::span<std::byte, 64> outAffineBytes) noexcept;
+
+// Builds a row-vector 4x4 affine matrix mapping a unit's overhead UI cluster
+// (centered at canvas NDC pivotNdcX/Y) directly into 3D world space at worldPos
+// facing the VR head camera, preserving 16:9 glyph/bar proportions.
+bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigBytes,
+                                        float pivotNdcX, float pivotNdcY,
+                                        const std::array<float, 3>& worldPos,
+                                        std::span<const std::byte, 64> headToWorldBytes,
+                                        float unitsPerMeter,
+                                        float nudgeTowardHeadMeters,
+                                        std::span<std::byte, 64> outAffineBytes) noexcept;
+
+// Projects a 3D world point through a row-vector ViewProjection matrix into NDC.
+// Returns false if the point is behind the camera (clip.w <= 0) or non-finite.
+bool ProjectKatanaWorldToNdc(const std::array<float, 3>& worldPos,
+                             std::span<const std::byte, 64> viewProjBytes,
+                             float& outNdcX, float& outNdcY) noexcept;
+
+// Multiplies two row-vector 4x4 matrices (lhs * rhs).
+bool MultiplyKatanaMatrix4x4(std::span<const std::byte, 64> lhsBytes,
+                             std::span<const std::byte, 64> rhsBytes,
+                             std::span<std::byte, 64> outBytes) noexcept;
+
 // NatureSky has already moved the eye. Translate its target and matrices by
 // the same amount, preserving the existing stereo orientation and projection.
 bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept;

@@ -130,6 +130,11 @@ bool XrSession::Impl::ConfigureComposition(XrSystemId system) {
 #ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     const auto xrRenderExtent = ComputeXrRenderExtent(eyeExtents[0]);
     if (xrRenderExtent.width > 0 && xrRenderExtent.height > 0) {
+        char message[192]{};
+        std::snprintf(message, sizeof(message),
+                      "OpenXR recommended eye resolution %dx%d -> Katana target %dx%d.",
+                      eyeExtents[0].width, eyeExtents[0].height, xrRenderExtent.width, xrRenderExtent.height);
+        Log(message);
         SetKatanaXrRenderExtent(static_cast<std::uint32_t>(xrRenderExtent.width),
                                 static_cast<std::uint32_t>(xrRenderExtent.height));
     }
@@ -426,10 +431,7 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
     pendingStereo.reset();
     const bool accepted = CheckSession(xrEndFrame(session, &info), "xrEndFrame");
     if (accepted && layerCount > 0) {
-        if (pair && quad && !loggedUiOverlay) {
-            loggedUiOverlay = true;
-            Log("OpenXR accepted fixed straight-ahead gameplay HUD overlay layer.");
-        } else if (!pair && quad && !loggedMenu) {
+        if (!pair && quad && !loggedMenu) {
             loggedMenu = true;
             Log("OpenXR accepted a fixed straight-ahead game menu layer.");
         }
@@ -528,9 +530,8 @@ bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRen
 }
 
 bool XrSession::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
-                               const EyeRenderSource* uiOverlay, const XrPosef* uiAnchor) {
-    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing, uiOverlay, uiAnchor);
+                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
+    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing);
 }
 
 bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,

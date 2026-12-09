@@ -39,11 +39,6 @@ VertexOutput vertexMain(uint vertex : SV_VertexID) {
 float4 pixelMain(VertexOutput input) : SV_Target {
     return sourceImage.SampleLevel(linearClamp, uvRect.xy + input.uv * uvRect.zw, 0);
 }
-
-float4 pixelMainUi(VertexOutput input) : SV_Target {
-    float4 s = sourceImage.SampleLevel(linearClamp, uvRect.xy + input.uv * uvRect.zw, 0);
-    return float4(s.rgb, saturate(1.0 - s.a));
-}
 )hlsl";
 
 bool Check(HRESULT result, const char* operation) {
@@ -76,9 +71,8 @@ bool Compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& code) {
     return false;
 }
 
-bool CreatePipelines(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
-                     ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline,
-                     ComPtr<ID3D12PipelineState>& uiPipeline) {
+bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
+                    ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline) {
     D3D12_DESCRIPTOR_RANGE range{};
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = 1;
@@ -121,9 +115,7 @@ bool CreatePipelines(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
 
     ComPtr<ID3DBlob> vertex;
     ComPtr<ID3DBlob> pixel;
-    ComPtr<ID3DBlob> pixelUi;
-    if (!Compile("vertexMain", "vs_5_0", vertex) || !Compile("pixelMain", "ps_5_0", pixel) ||
-        !Compile("pixelMainUi", "ps_5_0", pixelUi)) {
+    if (!Compile("vertexMain", "vs_5_0", vertex) || !Compile("pixelMain", "ps_5_0", pixel)) {
         return false;
     }
 
@@ -157,13 +149,8 @@ bool CreatePipelines(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
     info.DepthStencilState.FrontFace = stencil;
     info.DepthStencilState.BackFace = stencil;
 
-    if (!Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(pipeline.GetAddressOf())),
-               "CreateGraphicsPipelineState(Opaque)")) {
-        return false;
-    }
-    info.PS = {pixelUi->GetBufferPointer(), pixelUi->GetBufferSize()};
-    return Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(uiPipeline.GetAddressOf())),
-                 "CreateGraphicsPipelineState(UiTransmittance)");
+    return Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(pipeline.GetAddressOf())),
+                 "CreateGraphicsPipelineState");
 }
 
 DXGI_FORMAT ResolveSrvFormat(DXGI_FORMAT storageFormat, DXGI_FORMAT fallbackView) noexcept {
@@ -275,7 +262,7 @@ XrExtent2Di ComputeXrRenderExtent(const XrExtent2Di& recommended, std::uint32_t 
         return {0, 0};
     }
     static constexpr std::uint32_t kMinExtent = 640;
-    static constexpr std::uint32_t kHardMaxExtent = 4096;
+    static constexpr std::uint32_t kHardMaxExtent = 8192;
     const auto alignAndClamp = [](std::int32_t value, std::uint32_t maxDim) noexcept -> std::int32_t {
         const std::uint32_t cap = std::min(maxDim, kHardMaxExtent) & ~7u;
         const std::uint32_t upper = cap >= kMinExtent ? cap : kMinExtent;
@@ -348,7 +335,7 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
     target_ = target;
     staging_ = {};
     retiredStaging_.clear();
-    if (!CreatePipelines(device, nodeMask, target, rootSignature_, pipeline_, uiPipeline_)) {
+    if (!CreatePipeline(device, nodeMask, target, rootSignature_, pipeline_)) {
         return false;
     }
 
@@ -372,8 +359,7 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
 bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                     ID3D12Resource* destination, ID3D12Resource* source,
                     D3D12_RESOURCE_STATES sourceState,
-                    const XrBlitUvRect& uvRect,
-                    XrBlitMode mode) {
+                    const XrBlitUvRect& uvRect) {
     static_assert(sizeof(XrBlitUvRect) == 4 * sizeof(UINT));
     if (!commands || !destination || !source) {
         return false;
@@ -382,7 +368,7 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     const auto srcWidth = static_cast<UINT>(srcDesc.Width);
     const auto srcHeight = srcDesc.Height;
     const auto srcFormat = srcDesc.Format;
-    std::size_t slotIndex = mode == XrBlitMode::UiTransmittanceAlpha ? 1u : 0u;
+    std::size_t slotIndex = 0u;
     for (std::size_t i = 0; i < staging_.size(); ++i) {
         if (staging_[i].resource && staging_[i].width == srcWidth && staging_[i].height == srcHeight &&
             staging_[i].format == srcFormat) {
@@ -414,7 +400,7 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     output.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     device_->CreateRenderTargetView(destination, &output, rtv);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    commands->SetPipelineState(mode == XrBlitMode::UiTransmittanceAlpha ? uiPipeline_.Get() : pipeline_.Get());
+    commands->SetPipelineState(pipeline_.Get());
     commands->SetGraphicsRootSignature(rootSignature_.Get());
     ID3D12DescriptorHeap* srvHeap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &srvHeap);

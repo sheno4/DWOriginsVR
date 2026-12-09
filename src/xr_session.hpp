@@ -84,12 +84,9 @@ public:
 
     // Ends the active OpenXR frame using sources rendered for a pipelined
     // StereoFrame sample (supplying its exact rendered eye poses and FOVs).
-    // An optional gameplay HUD overlay is composited as Layer 1 fixed straight ahead.
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                         const std::array<EyeRenderSource, 2>& sources,
-                        bool repeatOnMissing = false,
-                        const EyeRenderSource* uiOverlay = nullptr,
-                        const XrPosef* uiAnchor = nullptr);
+                        bool repeatOnMissing = false);
 
     // End the tracked frame with a fixed straight-ahead menu panel in localSpace
     // using the final game back buffer in PRESENT state on the bound queue.
