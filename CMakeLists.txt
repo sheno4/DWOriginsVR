@@ -49,6 +49,7 @@ add_library(DWOriginsVR MODULE
     src/log.cpp
     src/mod.cpp
     src/xr_blit.cpp
+    src/xr_curved_hud.cpp
     src/xr_session.cpp
     src/xr_session_transfer.cpp
 )

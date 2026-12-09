@@ -35,19 +35,11 @@ inline constexpr std::size_t kSurfaceVtable = 0x355eb78;
 inline constexpr std::size_t kPushColorBinding = 0x9d8b90;
 inline constexpr std::size_t kCopyColorBinding = 0x220c040;
 inline constexpr std::size_t kPopColorBinding = 0x9d8060;
+inline constexpr std::size_t kClearBindings = 0x1c7d790;
 
 struct ColorBinding {
     std::int32_t depth{};
     const void* surface{};
-};
-
-struct DeferredHdrOutput {
-    bool active{};
-    std::uintptr_t self{};
-    std::uintptr_t arg2{};
-    std::uintptr_t renderCtx{};
-    std::uintptr_t package{};
-    std::uint32_t viewIdx{};
 };
 
 struct Recording {
@@ -80,10 +72,9 @@ struct Recording {
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
     std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
-    DeferredHdrOutput deferredHdrOut{};
     bool worldPackage{};
     bool rightReflectionBindings{};
-    bool flushingDeferredHdrOut{};
+    bool hudCaptureOpen{};
 };
 
 enum class Stage : std::uint64_t {
@@ -134,9 +125,9 @@ enum class Stage : std::uint64_t {
     GetSkyLightFallback = 1ull << 46,
     DecalRoadFallback = 1ull << 47,
     VfxSlotOpacityMirrored = 1ull << 48,
-    DeferredHdrOutputMode3 = 1ull << 49,
+    PureEyeCaptureBeforeHdrOut = 1ull << 49,
     RightSslViewRemapped = 1ull << 50,
-    StereoInSceneHudActive = 1ull << 51,
+    TransparentHudCaptureActive = 1ull << 51,
     WorldSpaceOverheadUiActive = 1ull << 52,
 };
 
@@ -152,6 +143,7 @@ extern const std::byte* gameImage;
 
 bool FirstReport(Stage stage) noexcept;
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept;
+void CaptureKatanaStereoEyeColor(Recording& work, std::uint32_t eye) noexcept;
 
 template <typename T>
 inline T Read(const void* address, std::size_t offset = 0) noexcept {
@@ -169,12 +161,17 @@ inline const void* View(const void* package, std::uint32_t slot) noexcept {
     return Read<const void*>(package, kSlotArray + slot * sizeof(void*));
 }
 
-inline bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t slot) noexcept {
+inline bool IsActiveStereoGraph(std::uintptr_t context, std::uintptr_t package, std::uint32_t slot) noexcept {
     const auto& work = recording;
     return work.pair && reinterpret_cast<const void*>(context) == work.context &&
            reinterpret_cast<const void*>(package) == work.scene.package && slot == work.slot &&
-           work.colorEyes == (slot == 0 ? 0u : 1u) &&
            Read<std::uint32_t>(work.context, 0x788) == (kNestedView | slot);
+}
+
+inline bool IsStereoPass(std::uintptr_t context, std::uintptr_t package, std::uint32_t slot) noexcept {
+    const auto& work = recording;
+    return IsActiveStereoGraph(context, package, slot) &&
+           work.colorEyes == (slot == 0 ? 0u : 1u);
 }
 
 inline bool HasSkyLight(const void* record) noexcept {

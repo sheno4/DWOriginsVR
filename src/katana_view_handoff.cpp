@@ -232,7 +232,8 @@ bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_un
     currentRequest = jobSerial != 0 && jobSerial >= minValidSerial;
     if (currentRequest && stereoViewsReady) {
         const CompletedPairRecord produced{
-            KatanaNativeViewPair{jobSerial, epoch, scene, framePackage, job.views},
+            KatanaNativeViewPair{jobSerial, epoch, scene, framePackage, job.views,
+                                 job.request->anchor, job.request->frame.views, true},
             job.eyeTrackingOrigin,
             job.eyeCameraPayloads,
             (job.eyeCameraMask & 3u) == 3u,

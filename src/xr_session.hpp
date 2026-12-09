@@ -36,6 +36,12 @@ struct EyeRenderSource {
     std::uint32_t eye{};
 };
 
+struct HudOverlaySource {
+    ID3D12Resource* resource{};
+    D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+    ID3D12CommandQueue* producerQueue{};
+};
+
 // Serialize calls on the render path. A new source size or format can use the
 // existing session as long as the D3D12 graphics binding stays the same.
 class XrSession {
@@ -83,10 +89,13 @@ public:
                         bool repeatOnMissing = false);
 
     // Ends the active OpenXR frame using sources rendered for a pipelined
-    // StereoFrame sample (supplying its exact rendered eye poses and FOVs).
+    // StereoFrame sample (supplying its exact rendered eye poses and FOVs),
+    // optionally compositing a transparent 2D HUD onto a curved 3D cylinder.
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                         const std::array<EyeRenderSource, 2>& sources,
-                        bool repeatOnMissing = false);
+                        bool repeatOnMissing = false,
+                        const HudOverlaySource* hudOverlay = nullptr,
+                        const XrPosef* hudAnchor = nullptr);
 
     // End the tracked frame with a fixed straight-ahead menu panel in localSpace
     // using the final game back buffer in PRESENT state on the bound queue.

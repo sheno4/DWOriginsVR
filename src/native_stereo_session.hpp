@@ -30,7 +30,7 @@ public:
                                                    std::optional<XrPosef>& anchor,
                                                    std::uint64_t& anchorOrigin);
     bool PublishEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs,
-                     ID3D12CommandQueue* queue);
+                     const KatanaEyeOutput& hud, ID3D12CommandQueue* queue);
     std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair,
                                                ID3D12CommandQueue* queue,
                                                std::uint32_t width, std::uint32_t height,
@@ -56,6 +56,7 @@ private:
         StereoFrame frame;
         KatanaNativeViewPair pair;
         std::array<NativeEye, 2> eyes;
+        NativeEye hud;
     };
 
     bool IssueRequestLocked(const StereoFrame& frame, const std::optional<XrPosef>& anchor) noexcept;

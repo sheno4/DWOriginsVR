@@ -2,6 +2,7 @@
 
 #include "log.hpp"
 #include "xr_blit.hpp"
+#include "xr_curved_hud.hpp"
 #include "xr_session.hpp"
 
 #ifndef XR_USE_GRAPHICS_API_D3D12
@@ -204,7 +205,16 @@ struct XrSession::Impl {
         xr_detail::ComPtr<ID3D12CommandAllocator> allocator;
         xr_detail::ComPtr<ID3D12GraphicsCommandList> list;
         xr_detail::ComPtr<ID3D12Resource> source;
+        xr_detail::ComPtr<ID3D12Resource> hudSource;
         std::uint64_t fenceValue{};
+    };
+
+    struct HudDrawArgs {
+        ID3D12Resource* resource{};
+        D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+        XrPosef anchor{};
+        std::array<XrView, 2> views{};
+        std::uint32_t eyeIndex{};
     };
 
     xr_detail::ComPtr<ID3D12Device> device;
@@ -214,6 +224,7 @@ struct XrSession::Impl {
     DXGI_FORMAT blitSourceView{DXGI_FORMAT_UNKNOWN};
     bool directCopyCompatible{};
     XrBlit blit;
+    XrCurvedHud curvedHud;
     std::uint32_t width{};
     std::uint32_t height{};
     std::array<XrExtent2Di, 2> eyeExtents{};
@@ -240,6 +251,7 @@ struct XrSession::Impl {
     bool copyCommandsReady{};
     bool loggedStereo{};
     bool loggedSymmetricCrop{};
+    bool loggedCurvedHud{};
     bool loggedMenu{};
     std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
@@ -288,22 +300,26 @@ struct XrSession::Impl {
     bool PrepareMenuSubmission();
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                        const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing);
+                        const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
+                        const HudOverlaySource* hudOverlay = nullptr,
+                        const XrPosef* hudAnchor = nullptr);
     bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,
                       const XrPosef* menuAnchor = nullptr);
     bool MatchesPendingStereoFrame(const StereoFrame& frame) const;
     bool HasUnchangedStereoFrame(const StereoFrame& frame) const;
     bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
+    bool ValidateHudOverlay(const HudOverlaySource* hudOverlay) const;
     bool FinishFrame(const StereoPair* pair = nullptr, const XrCompositionLayerQuad* quad = nullptr);
     bool CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
-                 D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect = {});
+                 D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect = {},
+                 const HudDrawArgs* hudDraw = nullptr);
     bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
                             D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                            const XrBlitUvRect& uvRect = {});
+                            const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr);
     std::array<CopyCommands*, 2> GetReadyCopies();
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
                    D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                   const XrBlitUvRect& uvRect = {});
+                   const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr);
     void ClearHistory();
     const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };

@@ -81,6 +81,7 @@ std::optional<KatanaNativeViewPair> NativeStereoCoordinator::ClaimViews(const Ka
 
 bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
                                           const std::array<KatanaEyeOutput, 2>& outputs,
+                                          const KatanaEyeOutput& hud,
                                           ID3D12CommandQueue* queue) {
     auto* claimed = FindClaimedPairLocked(pair);
     if (!claimed || !queue || outputs[0].queue != queue || outputs[1].queue != queue ||
@@ -94,6 +95,9 @@ bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
     for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
         const auto& output = outputs[eye];
         ready.eyes[eye] = {output.texture, output.state, output.subresource};
+    }
+    if (hud.texture && hud.queue == queue) {
+        ready.hud = {hud.texture, hud.state, hud.subresource};
     }
     for (auto& slot : claimedPairs_) {
         if (slot && slot->pair == pair) {
@@ -266,7 +270,14 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
                 sources[eye] = {output.texture.Get(), output.state, output.subresource, queue,
                                 ready->pair.sceneEpoch, ready->frame.serial, eye};
             }
-            xr.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr);
+            const HudOverlaySource hudOverlay{
+                ready->hud.texture.Get(),
+                ready->hud.state,
+                ready->hud.texture ? queue : nullptr,
+            };
+            const XrPosef* hudAnchor = ready->pair.hasPose ? &ready->pair.anchor : (anchor ? &*anchor : nullptr);
+            xr.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr,
+                              hudOverlay.resource ? &hudOverlay : nullptr, hudAnchor);
         } else {
             const bool hadClaimed = HasAnyClaimedPairLocked();
             if (hadClaimed) {

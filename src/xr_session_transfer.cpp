@@ -151,7 +151,8 @@ bool XrSession::Impl::CreateCopyCommands() {
     }
     const auto nodeMask = queue->GetDesc().NodeMask;
     if (!blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
-                         width, height, static_cast<UINT>(copies.size()))) {
+                         width, height, static_cast<UINT>(copies.size())) ||
+        !curvedHud.Initialize(device.Get(), nodeMask, submissionFormat, static_cast<UINT>(copies.size()))) {
         return false;
     }
     for (auto& copy : copies) {
@@ -190,6 +191,7 @@ void XrSession::Impl::InvalidateSource() {
     DrainCopies();
     for (auto& copy : copies) {
         copy.source.Reset();
+        copy.hudSource.Reset();
     }
     stereoAllocationFailed = false;
     menuRetryAfter = {};
@@ -219,12 +221,14 @@ void XrSession::Impl::ReleaseCopyCommands() {
     InvalidateSource();
     copies = {};
     blit = {};
+    curvedHud = {};
     fence.Reset();
     lastFence = 0;
     signalFailed = false;
     copyCommandsReady = false;
     loggedStereo = false;
     loggedSymmetricCrop = false;
+    loggedCurvedHud = false;
     loggedMenu = false;
     loggedCopiedEyes = 0;
     warnedSource = false;
@@ -256,6 +260,7 @@ std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() 
     for (auto& copy : copies) {
         if (copy.fenceValue <= completed) {
             copy.source.Reset();
+            copy.hudSource.Reset();
             if (count < ready.size()) {
                 ready[count++] = &copy;
             }
@@ -284,23 +289,40 @@ void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
 
 bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
                                 D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                                const XrBlitUvRect& uvRect) {
+                                const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw) {
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
         return false;
     }
 
+    const auto commandSlot = static_cast<UINT>(&commands - copies.data());
     const auto sourceDesc = source->GetDesc();
     const bool needsCrop = !IsIdentityUvRect(uvRect);
     if (directCopyCompatible && !needsCrop &&
         HasCopyDimensions(destination->GetDesc(), static_cast<std::uint32_t>(sourceDesc.Width), sourceDesc.Height)) {
         RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
-        const auto commandSlot = static_cast<UINT>(&commands - copies.data());
         if (!blit.Record(commands.list.Get(), commandSlot, destination, source, sourceState, uvRect)) {
             reopen = true;
             return false;
+        }
+    }
+
+    ID3D12Resource* retainedHud = nullptr;
+    if (hudDraw && hudDraw->resource) {
+        if (curvedHud.Record(commands.list.Get(), commandSlot, destination, hudDraw->resource,
+                             hudDraw->sourceState, hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex)) {
+            retainedHud = hudDraw->resource;
+            if (!loggedCurvedHud) {
+                loggedCurvedHud = true;
+                const auto hudDesc = hudDraw->resource->GetDesc();
+                char msg[200]{};
+                std::snprintf(msg, sizeof(msg),
+                              "OpenXR compositing unified curved 3D HUD (%llux%u, dist=2.00m, arc=2.48x1.395m, R=2.80m).",
+                              static_cast<unsigned long long>(hudDesc.Width), hudDesc.Height);
+                Log(msg);
+            }
         }
     }
 
@@ -310,6 +332,7 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
 
     commands.source = source;
+    commands.hudSource = retainedHud;
     ID3D12CommandList* list = commands.list.Get();
     queue->ExecuteCommandLists(1, &list);
     const auto value = lastFence + 1;
@@ -329,12 +352,14 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
             return false;
         }
         commands.source.Reset();
+        commands.hudSource.Reset();
     }
     return true;
 }
 
 bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
-                              D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect) {
+                              D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect,
+                              const HudDrawArgs* hudDraw) {
     const auto desc = source->GetDesc();
     if (!HasAcceptedEyeDimensions(desc, eye.extent, width, height) || !CompatibleColorFormat(desc.Format, format)) {
         if (!warnedSource) {
@@ -343,12 +368,12 @@ bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Reso
         }
         return false;
     }
-    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained, uvRect);
+    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained, uvRect, hudDraw);
 }
 
 bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
                                          D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                                         const XrBlitUvRect& uvRect) {
+                                         const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw) {
     if (!swapchain.acquired) {
         XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         std::uint32_t index{};
@@ -375,7 +400,7 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
         reopen = true;
     }
     const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, source, sourceState,
-                                                lifetime, uvRect);
+                                                lifetime, uvRect, hudDraw);
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (!CheckSession(xrReleaseSwapchainImage(swapchain.handle, &release), "xrReleaseSwapchainImage")) {
         reopen = true;
@@ -567,6 +592,26 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
     return resources[0].Get() != resources[1].Get();
 }
 
+bool XrSession::Impl::ValidateHudOverlay(const HudOverlaySource* hudOverlay) const {
+    if (!hudOverlay || !hudOverlay->resource || !hudOverlay->producerQueue) {
+        return false;
+    }
+    const auto boundQueue = ComIdentity(queue.Get());
+    const auto boundDevice = ComIdentity(device.Get());
+    if (!boundQueue || !boundDevice || ComIdentity(hudOverlay->producerQueue).Get() != boundQueue.Get()) {
+        return false;
+    }
+    const auto desc = hudOverlay->resource->GetDesc();
+    if (!HasValidRenderDimensions(desc) || !CompatibleColorFormat(desc.Format, format) ||
+        !SupportsStereoSourceState(desc, hudOverlay->sourceState) ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        return false;
+    }
+    ComPtr<ID3D12Device> resourceDevice;
+    return SUCCEEDED(hudOverlay->resource->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()))) &&
+           resourceDevice && ComIdentity(resourceDevice.Get()).Get() == boundDevice.Get();
+}
+
 bool XrSession::Impl::MatchesPendingStereoFrame(const StereoFrame& frame) const {
     return frameBegun && pendingStereo && frame.serial == pendingStereo->serial &&
            frame.predictedDisplayTime == pendingStereo->predictedDisplayTime &&
@@ -583,7 +628,8 @@ bool XrSession::Impl::HasUnchangedStereoFrame(const StereoFrame& frame) const {
 }
 
 bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                                     const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
+                                     const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
+                                     const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor) {
     if (!MatchesPendingStereoFrame(frame)) {
         return false;
     }
@@ -603,9 +649,19 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
             const auto commands = GetReadyCopies();
             const auto uv0 = ComputeSymmetricFovUvRect(rendered.views[0].fov);
             const auto uv1 = ComputeSymmetricFovUvRect(rendered.views[1].fov);
+            const bool useHud = ValidateHudOverlay(hudOverlay);
+            HudDrawArgs hud0{};
+            HudDrawArgs hud1{};
+            if (useHud) {
+                const XrPosef anchorPose = hudAnchor ? *hudAnchor : rendered.head;
+                hud0 = {hudOverlay->resource, hudOverlay->sourceState, anchorPose, rendered.views, 0u};
+                hud1 = {hudOverlay->resource, hudOverlay->sourceState, anchorPose, rendered.views, 1u};
+            }
             copied = commands[1] &&
-                     CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState, uv0) &&
-                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState, uv1);
+                     CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState, uv0,
+                             useHud ? &hud0 : nullptr) &&
+                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState, uv1,
+                             useHud ? &hud1 : nullptr);
             if (copied && !loggedSymmetricCrop) {
                 loggedSymmetricCrop = true;
                 char message[192]{};

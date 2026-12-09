@@ -1,5 +1,6 @@
 #include "katana_stereo_ui.hpp"
 
+#include "katana_eye_capture.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
 #include "log.hpp"
@@ -20,13 +21,12 @@ constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER
 static_assert(kUnitsPerMeter > 0.0f);
 
 constexpr float kHudDistanceMeters = 2.0f;
-constexpr float kHudWidthMeters = 1.36f;
-constexpr float kHudHeightMeters = 0.765f;
+constexpr float kHudWidthMeters = 2.48f;
+constexpr float kHudHeightMeters = 1.395f;
 constexpr float kOverheadNudgeTowardHeadMeters = 0.18f;
 constexpr ULONGLONG kOverheadMarkerTtlMs = 100;
 
 constexpr std::size_t kSslUploadWorldMatRva = 0x9040a0;
-constexpr std::size_t kHdrOutputExecRva = 0x1cadd40;
 constexpr std::size_t kHdrOutputMode3Rva = 0x1cadd8c;
 constexpr std::size_t kSslViewIdRva = 0x1fe3556;
 constexpr std::size_t kSslUploadVpRva = 0x2261983;
@@ -245,38 +245,25 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void DeferHdrOutputMode3(SafetyHookContext& ctx) noexcept {
+void CaptureEyeBeforeHdrOutputMode3(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
-    if (!ready.load(std::memory_order_acquire) || work.flushingDeferredHdrOut ||
-        static_cast<std::uint8_t>(ctx.rdx) != 3u) {
+    if (!ready.load(std::memory_order_acquire) || static_cast<std::uint8_t>(ctx.rdx) != 3u) {
         return;
     }
     if (!IsStereoPass(ctx.rbx, ctx.rbp, work.slot)) {
         return;
     }
-    if (!ctx.rbx || ReadAt<std::uintptr_t>(ctx.rbx + 0xb8) == 0) {
-        return;
-    }
-    work.deferredHdrOut = {
-        true,
-        ctx.r14,
-        ctx.r12,
-        ctx.rbx,
-        ctx.rbp,
-        ReadAt<std::uint32_t>(ctx.rsp + 0x3a40),
-    };
-    // Jump cleanly to HdrOutput::Execute's early exit (0x1CAE0BC) so the 5K
-    // offscreen RT [renderCtx+0xB8] stays bound for #334 StaticScreenLayout.
-    ctx.rdx = (ctx.rdx & ~std::uintptr_t{0xff}) | 99u;
-    if (FirstReport(Stage::DeferredHdrOutputMode3)) {
-        Log("Katana deferred HdrOutput Mode=3 until after 5K stereo UI rendering.");
+    const std::uint32_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    CaptureKatanaStereoEyeColor(work, eye);
+    if (work.colorEyes == eye + 1u && FirstReport(Stage::PureEyeCaptureBeforeHdrOut)) {
+        Log("Katana captured pure 5K stereo eye scene (+ #328 3D overhead UI) before HdrOutput Mode=3.");
     }
 }
 
 void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     uiPass = {};
     auto& work = recording;
-    if (!ready.load(std::memory_order_acquire) || !IsStereoPass(ctx.r15, ctx.r14, work.slot)) {
+    if (!ready.load(std::memory_order_acquire) || !IsActiveStereoGraph(ctx.r15, ctx.r14, work.slot)) {
         return;
     }
     if (work.slot == kKatanaStereoRightSlot) {
@@ -294,6 +281,31 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
         }
     }
 
+    // Flag != 0 (#328 StaticScreenLayout) is the hardware depth-tested bucket
+    // for 3D-anchored overhead unit UI inside the 5K stereo scene.
+    // Flag == 0 (#334 StaticScreenLayout) is ALL regular 2D HUD and menus.
+    const bool isDepthTestedPass = ctx.rsi && (ReadAt<std::uint32_t>(ctx.rsi + 0x134) & 0x0Fu) != 0u;
+    if (!isDepthTestedPass) {
+        // Left Eye (#334): clear the base surface to transparent RGBA (0,0,0,0)
+        // and let #334 draw 100% natively in 2D with RT0 coverage remapping.
+        // Right Eye (#334): draws normally onto the right-eye desktop mirror.
+        if (work.slot == 0u && work.colorEyes == 1u && !work.hudCaptureOpen && gameImage && work.writer) {
+            const auto color = GetColorBinding(work.writer);
+            if (color && color->depth == work.base.depth && color->surface == work.base.surface) {
+                using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
+                const bool cleared = reinterpret_cast<Clear>(const_cast<std::byte*>(gameImage) + kClearBindings)(
+                    work.context, 0x0fu, 0x00000000u, 1.0f, 0u);
+                if (cleared && MarkKatanaHudCaptureBegin(*work.pair, work.writer, work.base.surface)) {
+                    work.hudCaptureOpen = true;
+                    if (FirstReport(Stage::TransparentHudCaptureActive)) {
+                        Log("Katana enabled unified transparent 2D #334 HUD capture for curved 3D VR composition.");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     const std::uint32_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* eyeViewObj = work.pair->views[eye];
     if (!eyeViewObj) {
@@ -301,7 +313,10 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     }
     XrPosef anchor{};
     std::array<XrView, 2> eyes{};
-    if (!TryGetKatanaHeadTracking(anchor, eyes)) {
+    if (work.pair->hasPose) {
+        anchor = work.pair->anchor;
+        eyes = work.pair->eyes;
+    } else if (!TryGetKatanaHeadTracking(anchor, eyes)) {
         return;
     }
     std::array<std::byte, 64> eyeViewBytes{};
@@ -313,11 +328,8 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     }
     std::memcpy(uiPass.eyeViewProj.data(), eyeViewObj + 0x100, uiPass.eyeViewProj.size());
     uiPass.eye = eye;
-    // Flag != 0 (#328 StaticScreenLayout) is the hardware depth-tested bucket
-    // populated exclusively by 3D-anchored overhead unit UI; Flag == 0 (#334)
-    // holds all regular 2D HUD and menus (must NEVER detach or hijack elements).
-    uiPass.isDepthTestedPass = ctx.rsi && (ReadAt<std::uint32_t>(ctx.rsi + 0x134) & 0x0Fu) != 0u;
-    uiPass.markerCount = uiPass.isDepthTestedPass ? SnapshotOverheadMarkers(uiPass.rawMarkers) : 0u;
+    uiPass.isDepthTestedPass = true;
+    uiPass.markerCount = SnapshotOverheadMarkers(uiPass.rawMarkers);
     uiPass.active = true;
 }
 
@@ -371,19 +383,6 @@ void OverrideStaticScreenLayoutViewProj(SafetyHookContext& ctx) noexcept {
     }
     tlEyeViewProj = uiPass.eyeViewProj;
     ctx.rdx = reinterpret_cast<std::uintptr_t>(tlEyeViewProj.data());
-    if (FirstReport(Stage::StereoInSceneHudActive)) {
-        std::array<float, 16> vpF{};
-        std::memcpy(vpF.data(), uiPass.vpOrig.data(), sizeof(vpF));
-        char msg[256]{};
-        std::snprintf(msg, sizeof(msg),
-                      "Katana switched StaticScreenLayout root UI to centered upright 3D HUD "
-                      "(dist=%.2fm size=%.2fx%.3fm vp11=%.5f vp22=%.5f vp34=%.2f vp44=%.2f).",
-                      static_cast<double>(kHudDistanceMeters), static_cast<double>(kHudWidthMeters),
-                      static_cast<double>(kHudHeightMeters), static_cast<double>(vpF[0]),
-                      static_cast<double>(vpF[5]), static_cast<double>(vpF[11]),
-                      static_cast<double>(vpF[15]));
-        Log(msg);
-    }
 }
 
 bool BuildWorldUiElementMatrix(std::span<const std::byte, 64> elemMat,
@@ -514,7 +513,7 @@ void TransformSslSingleMatrix(SafetyHookContext& ctx) noexcept {
 
 constexpr std::array kStereoUiSites{
     Site{kWorldToScreenRva, kWorldToScreenBytes, &TrackWorldToScreenOverheadUi},
-    Site{kHdrOutputMode3Rva, kHdrOutputMode3Bytes, &DeferHdrOutputMode3},
+    Site{kHdrOutputMode3Rva, kHdrOutputMode3Bytes, &CaptureEyeBeforeHdrOutputMode3},
     Site{kSslViewIdRva, kSslViewIdBytes, &EnterStaticScreenLayout},
     Site{kSslUploadVpRva, kSslUploadVpBytes, &OverrideStaticScreenLayoutViewProj},
     Site{kSslDrawBatchMainRva, kSslDrawBatchMainBytes, &TransformSslDrawBatchMainMatrix},
@@ -527,27 +526,6 @@ constexpr std::array kStereoUiSites{
 
 void ClearKatanaStereoUiPass() noexcept {
     uiPass = {};
-}
-
-void FlushDeferredHdrOutput(Recording& work) noexcept {
-    if (!work.deferredHdrOut.active || !gameImage) {
-        return;
-    }
-    const auto saved = work.deferredHdrOut;
-    work.deferredHdrOut = {};
-    work.flushingDeferredHdrOut = true;
-    using HdrOutputExecuteFn = void (*)(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uint32_t);
-    reinterpret_cast<HdrOutputExecuteFn>(const_cast<std::byte*>(gameImage) + kHdrOutputExecRva)(
-        saved.self, saved.arg2, saved.renderCtx, saved.package, saved.viewIdx);
-    work.flushingDeferredHdrOut = false;
-    // HdrOutput Mode=3 pops the render-target stack and blits [renderCtx+0xB8]
-    // without clearing the raw non-owning pointer at [renderCtx+0xB8]. Clear it
-    // now so the outer 0x4c54a89c wrapper's trailing Mode=3 node never double-pops
-    // and the next frame's IsDefaultSdrColor sees a clean state.
-    if (saved.renderCtx) {
-        constexpr std::uintptr_t kNullPtr = 0;
-        std::memcpy(reinterpret_cast<void*>(saved.renderCtx + 0xb8), &kNullPtr, sizeof(kNullPtr));
-    }
 }
 
 std::span<const Site> GetKatanaStereoUiSites() noexcept {

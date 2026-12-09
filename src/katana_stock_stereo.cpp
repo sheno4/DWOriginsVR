@@ -53,6 +53,25 @@ std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept {
     return ColorBinding{index, surface};
 }
 
+void CaptureKatanaStereoEyeColor(Recording& work, std::uint32_t eye) noexcept {
+    if (work.colorEyes != eye || (work.applyCompletedEyes & (1u << eye)) == 0u) {
+        return;
+    }
+    const auto color = GetColorBinding(work.writer);
+    const bool validTarget =
+        color &&
+        ((color->depth == work.base.depth && color->surface == work.base.surface) ||
+         (color->depth == work.base.depth + 1 && color->surface != nullptr));
+    if (!validTarget) {
+        return;
+    }
+    ++work.colorEyes;
+    if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
+        ResetKatanaEyeCapture(work.pair->frameSerial);
+        work.pair.reset();
+    }
+}
+
 }  // namespace stock_stereo_detail
 
 namespace {
@@ -85,7 +104,6 @@ constexpr std::uint32_t kClearSceneClass = 0xcd713e46;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kViewport = 0x1e9c;
 constexpr std::size_t kClearColorValue = 0x1fd80e0;
-constexpr std::size_t kClearBindings = 0x1c7d790;
 constexpr std::size_t kChildStack = 0xd0;
 constexpr std::size_t kFileNodeEntrySize = 0x10;
 constexpr std::uint64_t kFileNodeMagic = 0x303030304b474e49;
@@ -136,22 +154,14 @@ bool IsNodeClass(const void* record, const void* instance, std::uint32_t type) n
     return header && Read<std::uint32_t>(header, 0x10) == type;
 }
 
-void FinalizeEyeColorAndFlushHdrOut(Recording& work, std::uint32_t eye) noexcept {
-    if (work.colorEyes == eye && (work.applyCompletedEyes & (1u << eye)) != 0u) {
-        const auto color = GetColorBinding(work.writer);
-        const bool validTarget =
-            color &&
-            ((color->depth == work.base.depth && color->surface == work.base.surface) ||
-             (color->depth == work.base.depth + 1 && color->surface != nullptr));
-        if (validTarget) {
-            ++work.colorEyes;
-            if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
-                ResetKatanaEyeCapture(work.pair->frameSerial);
-                work.pair.reset();
-            }
-        }
+void CloseHudCaptureIfOpen(Recording& work) noexcept {
+    if (!work.hudCaptureOpen) {
+        return;
     }
-    FlushDeferredHdrOutput(work);
+    work.hudCaptureOpen = false;
+    if (work.pair && work.writer && work.base.surface) {
+        MarkKatanaHudCaptureEnd(*work.pair, work.writer, work.base.surface);
+    }
 }
 
 bool IsDualViewRoot(const void* manager, const void* instance) noexcept {
@@ -262,9 +272,12 @@ void GuardRightChild(SafetyHookContext& ctx) noexcept {
         reinterpret_cast<const void*>(ctx.r12) != work.package) {
         return;
     }
-    if (work.pair && work.slot == 0 && (work.colorEyes == 0 || work.deferredHdrOut.active)) {
+    if (work.pair && work.slot == 0) {
         ClearKatanaStereoUiPass();
-        FinalizeEyeColorAndFlushHdrOut(work, 0u);
+        CloseHudCaptureIfOpen(work);
+        if (work.colorEyes == 0) {
+            CaptureKatanaStereoEyeColor(work, 0u);
+        }
     }
     if (work.pair && work.colorEyes == 1 &&
         View(work.scene.package, kKatanaStereoRightSlot) == work.pair->views[1]) {
@@ -375,10 +388,11 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
     if (originalBattle && slot == (kNestedView | kKatanaStereoRightSlot) && ctx.rsp == recording.stack &&
         renderContext == recording.context && package == recording.scene.package &&
         graph != recording.graph && recording.slot == 0) {
-        // Fallback if a non-standard graph skipped #334 StaticScreenLayout on the left eye.
+        // Fallback if a non-standard graph skipped #331/#334 on the left eye.
         ClearKatanaStereoUiPass();
-        if (recording.colorEyes == 0 || recording.deferredHdrOut.active) {
-            FinalizeEyeColorAndFlushHdrOut(recording, 0u);
+        CloseHudCaptureIfOpen(recording);
+        if (recording.colorEyes == 0) {
+            CaptureKatanaStereoEyeColor(recording, 0u);
         }
         const auto postFlushColor = GetColorBinding(writer);
         if (recording.colorEyes == 1 && recording.pair && postFlushColor &&
@@ -510,10 +524,9 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
         ClearKatanaStereoUiPass();
     }
 
-    if (!work.deferredHdrOut.active && IsNode(record, instance, kHdrOutputEndNode, kHdrOutputClass)) {
-        // When #331 HdrOutput Mode=3 executed immediately (e.g. Frame-1 mono warmup),
-        // clear [renderCtx+0xB8] once the RT stack is back at base depth so the outer
-        // 0x4c54a89c wrapper's trailing Mode=3 does not pop the stack a second time.
+    if (IsNode(record, instance, kHdrOutputEndNode, kHdrOutputClass)) {
+        // Clear [renderCtx+0xB8] once #331 HdrOutput Mode=3 pops back to base depth
+        // so the outer 0x4c54a89c wrapper's trailing Mode=3 never double-pops.
         const auto color = GetColorBinding(work.writer);
         if (color && color->depth == work.base.depth && Read<const void*>(work.context, 0xb8) != nullptr) {
             constexpr std::uintptr_t kNullPtr = 0;
@@ -548,9 +561,12 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
 
     const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
-        // Capture the complete 5K eye RT (3D world + #328 UI + #334 UI) and
-        // immediately flush deferred #331 HdrOutput Mode=3 back to base depth.
-        FinalizeEyeColorAndFlushHdrOut(work, eye);
+        // Finish transparent 2D HUD capture (Left Eye) and ensure pure eye capture
+        // ran even on any graph without #331 HdrOutput Mode=3.
+        CloseHudCaptureIfOpen(work);
+        if (work.colorEyes == eye) {
+            CaptureKatanaStereoEyeColor(work, eye);
+        }
         return;
     }
 
@@ -581,9 +597,10 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         return;
     }
     ClearKatanaStereoUiPass();
+    CloseHudCaptureIfOpen(work);
     const auto currentEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    if (work.colorEyes == currentEye || work.deferredHdrOut.active) {
-        FinalizeEyeColorAndFlushHdrOut(work, currentEye);
+    if (work.colorEyes == currentEye) {
+        CaptureKatanaStereoEyeColor(work, currentEye);
     }
     const auto activeColor = GetColorBinding(work.writer);
     const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&

@@ -12,6 +12,7 @@ add_executable(xr_stereo_pair_test
     ../src/xr_session.cpp
     ../src/xr_session_transfer.cpp
     ../src/xr_blit.cpp
+    ../src/xr_curved_hud.cpp
 )
 set_property(TARGET xr_stereo_pair_test PROPERTY CXX_SCAN_FOR_MODULES OFF)
 target_compile_features(xr_stereo_pair_test PRIVATE cxx_std_20)
@@ -33,6 +34,7 @@ add_executable(katana_stereo_optics_test
     katana_stereo_optics_test.cpp
     ../src/katana_stereo.cpp
     ../src/xr_blit.cpp
+    ../src/xr_curved_hud.cpp
 )
 set_property(TARGET katana_stereo_optics_test PROPERTY CXX_SCAN_FOR_MODULES OFF)
 target_compile_features(katana_stereo_optics_test PRIVATE cxx_std_20)

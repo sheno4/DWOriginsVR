@@ -9,11 +9,9 @@ namespace dwvr::stock_stereo_detail {
 // Clears thread-local StaticScreenLayout stereo UI pass state after each UI node.
 void ClearKatanaStereoUiPass() noexcept;
 
-// Executes a deferred HdrOutput Mode=3 pop/blit after #334 UI capture.
-void FlushDeferredHdrOutput(Recording& work) noexcept;
-
-// Hook sites for native 5K stereo StaticScreenLayout rendering, deferred
-// HdrOutput Mode=3, in-3D-scene HUD projection, and 3D world-space overhead UI.
+// Hook sites for pure 5K eye capture before HdrOutput Mode=3, native 2D
+// transparent #334 HUD capture (Left Eye) / desktop mirror (Right Eye),
+// and frame-locked 3D world-space overhead unit UI (#328).
 std::span<const Site> GetKatanaStereoUiSites() noexcept;
 
 }  // namespace dwvr::stock_stereo_detail

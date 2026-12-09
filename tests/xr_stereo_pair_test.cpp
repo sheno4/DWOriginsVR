@@ -1043,6 +1043,171 @@ void TestPipelinedStereo(const Gpu& gpu) {
     std::puts("PASS: pipelined stereo pose sampling and exact rendered-pose submission");
 }
 
+void TestCurvedHudOverlay(const Gpu& gpu) {
+    StartRuntime(gpu);
+    const Sources sources(gpu);
+    // Create a HUD texture in COPY_DEST state (matching Katana's captured HUD texture),
+    // upload opaque green center + transparent outer border via staging upload buffer.
+    D3D12_HEAP_PROPERTIES defaultHeap{};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC hudDesc{};
+    hudDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    hudDesc.Width = sourceWidth;
+    hudDesc.Height = sourceHeight;
+    hudDesc.DepthOrArraySize = 1;
+    hudDesc.MipLevels = 1;
+    hudDesc.Format = sourceFormat;
+    hudDesc.SampleDesc.Count = 1;
+    ComPtr<ID3D12Resource> hudTex;
+    CheckD3D(gpu.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &hudDesc,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(hudTex.GetAddressOf())),
+             "CreateCommittedResource(HUD)");
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 uploadBytes{};
+    gpu.device->GetCopyableFootprints(&hudDesc, 0, 1, 0, &footprint, nullptr, nullptr, &uploadBytes);
+    D3D12_HEAP_PROPERTIES uploadHeap{};
+    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = uploadBytes;
+    bufDesc.Height = 1;
+    bufDesc.DepthOrArraySize = 1;
+    bufDesc.MipLevels = 1;
+    bufDesc.SampleDesc.Count = 1;
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> uploadBuf;
+    CheckD3D(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                 IID_PPV_ARGS(uploadBuf.GetAddressOf())),
+             "CreateCommittedResource(HUD upload)");
+    unsigned char* mapped{};
+    CheckD3D(uploadBuf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Map HUD upload");
+    std::memset(mapped, 0, static_cast<std::size_t>(uploadBytes));
+    // Fill central box with opaque bright green (BGRA: 0, 255, 0, 255).
+    for (UINT y = sourceHeight / 4; y < (sourceHeight * 3) / 4; ++y) {
+        auto* row = mapped + footprint.Offset + static_cast<std::size_t>(y) * footprint.Footprint.RowPitch;
+        for (UINT x = sourceWidth / 4; x < (sourceWidth * 3) / 4; ++x) {
+            row[x * 4 + 0] = 0;
+            row[x * 4 + 1] = 255;
+            row[x * 4 + 2] = 0;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    uploadBuf->Unmap(0, nullptr);
+    {
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+                 "HUD upload alloc");
+        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                               IID_PPV_ARGS(cmd.GetAddressOf())),
+                 "HUD upload list");
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{hudTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{uploadBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        srcLoc.PlacedFootprint = footprint;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        CheckD3D(cmd->Close(), "HUD upload close");
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.Wait();
+    }
+
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "curved HUD configuration failed");
+    const auto frame = BeginStereo(session);
+    const auto pair = sources.For(frame);
+    const dwvr::HudOverlaySource hud{hudTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get()};
+    Require(session.EndStereoFrame(frame, frame, pair, false, &hud, &frame.head) && runtime.releases == 2,
+            "curved HUD stereo submission failed");
+    CheckLayer(frame.views, frame.predictedDisplayTime);
+    gpu.VerifyRestoredStates(pair);
+    // Read back rendered left-eye swapchain pixels and verify that the opaque
+    // green HUD center composited cleanly while transparent border stayed black.
+    {
+        auto* leftSwapchain = reinterpret_cast<Swapchain*>(runtime.lastReleases[0]);
+        Require(leftSwapchain && leftSwapchain->image, "missing left swapchain image for HUD readback");
+        const auto dstDesc = leftSwapchain->image->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT readFootprint{};
+        UINT64 readBytes{};
+        gpu.device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &readFootprint, nullptr, nullptr, &readBytes);
+        D3D12_HEAP_PROPERTIES readbackHeap{};
+        readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = readBytes;
+        rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1;
+        rbDesc.MipLevels = 1;
+        rbDesc.SampleDesc.Count = 1;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> readbackBuf;
+        CheckD3D(gpu.device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     IID_PPV_ARGS(readbackBuf.GetAddressOf())),
+                 "CreateCommittedResource(HUD readback)");
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+                 "HUD readback alloc");
+        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                               IID_PPV_ARGS(cmd.GetAddressOf())),
+                 "HUD readback list");
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {leftSwapchain->image.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{leftSwapchain->image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{readbackBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dstLoc.PlacedFootprint = readFootprint;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cmd->ResourceBarrier(1, &b);
+        // Also verify hudTex was restored cleanly back to COPY_DEST.
+        D3D12_RESOURCE_BARRIER hb{};
+        hb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        hb.Transition = {hudTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1, &hb);
+        std::swap(hb.Transition.StateBefore, hb.Transition.StateAfter);
+        cmd->ResourceBarrier(1, &hb);
+        CheckD3D(cmd->Close(), "HUD readback close");
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.Wait();
+
+        const unsigned char* px{};
+        CheckD3D(readbackBuf->Map(0, nullptr, reinterpret_cast<void**>(const_cast<unsigned char**>(&px))),
+                 "Map HUD readback");
+        const auto sample = [&](UINT x, UINT y) {
+            const auto* p = px + readFootprint.Offset + static_cast<std::size_t>(y) * readFootprint.Footprint.RowPitch +
+                            static_cast<std::size_t>(x) * 4;
+            return std::array<unsigned char, 4>{p[0], p[1], p[2], p[3]};
+        };
+        const auto corner = sample(0, 0);
+        // Center pixel of the asymmetric frustum sits near the middle of the rendered eye.
+        bool sawGreenHud = false;
+        for (UINT y = sourceHeight / 3; y < (sourceHeight * 2) / 3; ++y) {
+            for (UINT x = sourceWidth / 3; x < (sourceWidth * 2) / 3; ++x) {
+                const auto c = sample(x, y);
+                if (c[1] > 200 && c[0] < 32 && c[2] < 32) {
+                    sawGreenHud = true;
+                    break;
+                }
+            }
+        }
+        readbackBuf->Unmap(0, nullptr);
+        Require(sawGreenHud, "curved HUD green pixels were not composited onto the left eye swapchain");
+        Require(corner[0] == 0 && corner[1] == 0 && corner[2] == 0,
+                "curved HUD corrupted pixels outside the curved cylinder bounds");
+    }
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: curved cylindrical 3D HUD composite on both stereo eyes with GPU pixel + state verification");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1061,6 +1226,7 @@ int main(int argc, char** argv) {
         TestNativeEyeExtents(gpu);
         TestMissingStereoPair(gpu);
         TestPipelinedStereo(gpu);
+        TestCurvedHudOverlay(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {

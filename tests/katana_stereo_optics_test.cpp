@@ -1,5 +1,7 @@
+#include "katana_hud_blend.hpp"
 #include "katana_stereo.hpp"
 #include "xr_blit.hpp"
+#include "xr_curved_hud.hpp"
 
 #include <DirectXMath.h>
 
@@ -1071,6 +1073,150 @@ bool TestNoHeaderCullingAndStereo3dUi() {
     return true;
 }
 
+bool TestCurvedHudMathAndBlendRemap() {
+    // 1. Verify Katana RT0 HUD alpha-coverage blend remapper.
+    if (RemapKatanaHudCoverageBlendMode(0x00150400u) != 0x00551400u) {
+        std::fprintf(stderr, "FAIL: Font_Blend 0x00150400 remap expected 0x00551400, got 0x%08x\n",
+                     RemapKatanaHudCoverageBlendMode(0x00150400u));
+        return false;
+    }
+    if (RemapKatanaHudCoverageBlendMode(0x00554400u) != 0x00551400u) {
+        std::fprintf(stderr, "FAIL: Case6/Blur 0x00554400 remap expected 0x00551400, got 0x%08x\n",
+                     RemapKatanaHudCoverageBlendMode(0x00554400u));
+        return false;
+    }
+    if (RemapKatanaHudCoverageBlendMode(0x00551100u) != 0x00551100u) {
+        std::fprintf(stderr, "FAIL: Premul 0x00551100 remap expected 0x00551100, got 0x%08x\n",
+                     RemapKatanaHudCoverageBlendMode(0x00551100u));
+        return false;
+    }
+    if (RemapKatanaHudCoverageBlendMode(0x00110400u) != 0x00110400u) {
+        std::fprintf(stderr, "FAIL: Additive 0x00110400 remap expected 0x00110400, got 0x%08x\n",
+                     RemapKatanaHudCoverageBlendMode(0x00110400u));
+        return false;
+    }
+    if (RemapKatanaHudCoverageBlendMode(0x00500100u) != 0x00001100u) {
+        std::fprintf(stderr, "FAIL: Opaque replace 0x00500100 remap expected 0x00001100, got 0x%08x\n",
+                     RemapKatanaHudCoverageBlendMode(0x00500100u));
+        return false;
+    }
+    {
+        std::array<std::byte, kKatanaPsoEntrySize> entry{};
+        entry[kKatanaPsoRt0WriteMaskOffset] = std::byte{0x07};
+        entry[kKatanaPsoBlendEnableOffset] = std::byte{0x01};
+        const std::uint32_t fontBlend = 0x00150400u;
+        std::memcpy(entry.data() + kKatanaPsoRt0BlendModeOffset, &fontBlend, sizeof(fontBlend));
+        if (!PatchKatanaHudCoveragePsoEntry(entry.data())) {
+            std::fprintf(stderr, "FAIL: PatchKatanaHudCoveragePsoEntry did not patch Font_Blend\n");
+            return false;
+        }
+        std::uint32_t patchedBlend{};
+        std::memcpy(&patchedBlend, entry.data() + kKatanaPsoRt0BlendModeOffset, sizeof(patchedBlend));
+        if (entry[kKatanaPsoRt0WriteMaskOffset] != std::byte{0x0f} || patchedBlend != 0x00551400u) {
+            std::fprintf(stderr, "FAIL: Patched PSO entry mismatch mask=0x%02x blend=0x%08x\n",
+                         static_cast<unsigned>(entry[kKatanaPsoRt0WriteMaskOffset]), patchedBlend);
+            return false;
+        }
+        // Alpha-only mask draw must remain untouched.
+        std::array<std::byte, kKatanaPsoEntrySize> alphaOnly{};
+        alphaOnly[kKatanaPsoRt0WriteMaskOffset] = std::byte{0x08};
+        alphaOnly[kKatanaPsoBlendEnableOffset] = std::byte{0x01};
+        std::memcpy(alphaOnly.data() + kKatanaPsoRt0BlendModeOffset, &fontBlend, sizeof(fontBlend));
+        if (PatchKatanaHudCoveragePsoEntry(alphaOnly.data())) {
+            std::fprintf(stderr, "FAIL: Alpha-only mask draw should not be patched\n");
+            return false;
+        }
+    }
+
+    // 2. Verify curved cylindrical HUD geometry, upright lock, world-lock under head turn,
+    //    and stereo binocular disparity.
+    const CurvedHudParams params{};
+    const auto makeEye = [](float x, float yawRad) {
+        XrView v{XR_TYPE_VIEW};
+        v.pose.orientation = {0.0f, std::sin(0.5f * yawRad), 0.0f, std::cos(0.5f * yawRad)};
+        v.pose.position = {x, 1.5f, 0.0f};
+        v.fov = {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg};
+        return v;
+    };
+    // Anchor pitched +30 deg and rolled -20 deg, looking along -Z.
+    const XMVECTOR pitchedAnchorQ = XMQuaternionRotationRollPitchYaw(30.0f * kDeg, 0.0f, -20.0f * kDeg);
+    XMFLOAT4 aq{};
+    XMStoreFloat4(&aq, pitchedAnchorQ);
+    const XrPosef anchor{{aq.x, aq.y, aq.z, aq.w}, {0.0f, 1.5f, 0.0f}};
+
+    const std::array<XrView, 2> forwardEyes{makeEye(-0.032f, 0.0f), makeEye(0.032f, 0.0f)};
+    CurvedHudConstants leftC{};
+    CurvedHudConstants rightC{};
+    if (!BuildCurvedHudConstants(anchor, forwardEyes, 0u, params, true, true, leftC) ||
+        !BuildCurvedHudConstants(anchor, forwardEyes, 1u, params, true, true, rightC)) {
+        std::fprintf(stderr, "FAIL: BuildCurvedHudConstants failed\n");
+        return false;
+    }
+
+    std::array<float, 3> wCenterL{}, ndcCenterL{};
+    std::array<float, 3> wCenterR{}, ndcCenterR{};
+    if (!EvaluateCurvedHudPoint(leftC, 0.5f, 0.5f, wCenterL, ndcCenterL) ||
+        !EvaluateCurvedHudPoint(rightC, 0.5f, 0.5f, wCenterR, ndcCenterR)) {
+        std::fprintf(stderr, "FAIL: EvaluateCurvedHudPoint center failed\n");
+        return false;
+    }
+    // Center sits strictly at (0, 1.5, -2.0) even though anchor had pitch+roll!
+    if (!Near(wCenterL[0], 0.0f, 1.0e-4f) || !Near(wCenterL[1], 1.5f, 1.0e-4f) ||
+        !Near(wCenterL[2], -params.distanceMeters, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD center (%g,%g,%g) not upright at (0, 1.5, -2.0)\n",
+                     wCenterL[0], wCenterL[1], wCenterL[2]);
+        return false;
+    }
+    // Crossed binocular stereo disparity: center appears right-of-center in left eye, left-of-center in right eye.
+    if (!(ndcCenterL[0] > 0.01f && ndcCenterR[0] < -0.01f && Near(ndcCenterL[0], -ndcCenterR[0], 1.0e-4f))) {
+        std::fprintf(stderr, "FAIL: Curved HUD stereo parallax wrong L=%g R=%g\n", ndcCenterL[0], ndcCenterR[0]);
+        return false;
+    }
+
+    // Edges wrap gently inward toward viewer by R*(1 - cos(halfArcAngle)) ~ 0.27m,
+    // and top/bottom are strictly upright along +Y.
+    std::array<float, 3> wTopLeft{}, ndcTopLeft{};
+    std::array<float, 3> wBotRight{}, ndcBotRight{};
+    if (!EvaluateCurvedHudPoint(leftC, 0.0f, 0.0f, wTopLeft, ndcTopLeft) ||
+        !EvaluateCurvedHudPoint(leftC, 1.0f, 1.0f, wBotRight, ndcBotRight)) {
+        std::fprintf(stderr, "FAIL: EvaluateCurvedHudPoint corners failed\n");
+        return false;
+    }
+    const float halfAngle = 0.5f * params.arcWidthMeters / params.cylinderRadiusMeters;
+    const float expectedWrap = params.cylinderRadiusMeters * (1.0f - std::cos(halfAngle));
+    const float expectedEdgeZ = -(params.distanceMeters - expectedWrap);
+    const float expectedEdgeX = params.cylinderRadiusMeters * std::sin(halfAngle);
+    if (!Near(wTopLeft[0], -expectedEdgeX, 1.0e-4f) ||
+        !Near(wTopLeft[1], 1.5f + 0.5f * params.heightMeters, 1.0e-4f) ||
+        !Near(wTopLeft[2], expectedEdgeZ, 1.0e-4f) ||
+        !Near(wBotRight[0], expectedEdgeX, 1.0e-4f) ||
+        !Near(wBotRight[1], 1.5f - 0.5f * params.heightMeters, 1.0e-4f) ||
+        !Near(wBotRight[2], expectedEdgeZ, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD edge wrap geometry mismatch\n");
+        return false;
+    }
+    // Visual horizontal FOV should be midway-to-slightly-larger (~66..73 deg).
+    const float horizFovDeg = 2.0f * std::atan2(expectedEdgeX, params.distanceMeters - expectedWrap) / kDeg;
+    if (!(horizFovDeg >= 65.0f && horizFovDeg <= 74.0f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD horizontal FOV %g deg outside target 65..74 deg\n", horizFovDeg);
+        return false;
+    }
+
+    // Turning HMD head +35 deg LEFT must shift the world-locked HUD to the RIGHT in screen space.
+    const std::array<XrView, 2> turnedEyes{makeEye(-0.032f, 35.0f * kDeg), makeEye(0.032f, 35.0f * kDeg)};
+    CurvedHudConstants turnedC{};
+    std::array<float, 3> wTurned{}, ndcTurned{};
+    if (!BuildCurvedHudConstants(anchor, turnedEyes, 0u, params, true, true, turnedC) ||
+        !EvaluateCurvedHudPoint(turnedC, 0.5f, 0.5f, wTurned, ndcTurned) ||
+        !Near(wTurned[0], wCenterL[0], 1.0e-4f) || !Near(wTurned[2], wCenterL[2], 1.0e-4f) ||
+        !(ndcTurned[0] > 0.65f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD followed head turn instead of staying world-locked (ndcX=%g)\n",
+                     ndcTurned[0]);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1084,6 +1230,7 @@ int main() {
     if (!TestCloseupRolledCameraAndDepthRange()) return 1;
     if (!TestHeadTrackedCullingAndFixedUiAndResolution()) return 1;
     if (!TestNoHeaderCullingAndStereo3dUi()) return 1;
+    if (!TestCurvedHudMathAndBlendRemap()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

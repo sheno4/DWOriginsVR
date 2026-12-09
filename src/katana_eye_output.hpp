@@ -37,9 +37,14 @@ std::optional<KatanaEyeColorTexture> ReadKatanaEyeColorPlane(
 // command address and ticket together identify the producer's pending marker.
 // The decoder owns the open command list for the duration of the callback.
 using KatanaEyeOutputMarkerCallback = void (*)(const void* commandAddress, std::uint8_t ticket,
-                                               const void* decoder, ID3D12GraphicsCommandList* list) noexcept;
+                                               void* decoder, ID3D12GraphicsCommandList* list) noexcept;
 
 bool InstallKatanaEyeOutputMarkers(HMODULE game, KatanaEyeOutputMarkerCallback callback) noexcept;
+
+// Enable or disable transparent HUD RT0 alpha-coverage PSO remapping for
+// draws targeting `surface` on `decoder`. Must be called on the decoder thread.
+void BeginKatanaHudCoverageCapture(void* decoder, const void* surface) noexcept;
+void EndKatanaHudCoverageCapture(void* decoder) noexcept;
 
 // Append from the owning writer thread at the graph boundary for this eye.
 // The caller pairs the returned address with the ticket before handing the

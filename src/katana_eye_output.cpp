@@ -1,7 +1,11 @@
 #include "katana_eye_output.hpp"
 
+#include "katana_hud_blend.hpp"
+#include "log.hpp"
+
 #include <safetyhook.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -37,17 +41,26 @@ constexpr std::size_t kWriterCursor = 0x4080;
 constexpr std::size_t kDecoderTargets = 0x20;
 constexpr std::size_t kDecoderTargetIndex = 0x2c;
 constexpr std::size_t kDecoderList = 0x560;
+constexpr std::size_t kDecoderDirtyFlags = 0x0f20;
+constexpr std::uint32_t kDecoderPsoDirtyBit = 0x10;
 constexpr std::size_t kTargetSetStride = 0x268;
 constexpr std::size_t kFirstColorSurface = 0x10;
 constexpr std::size_t kDrawFlush = 0x22509a0;
 constexpr std::size_t kDecoderTable = 0x3563020;
+constexpr std::size_t kPsoDirtyGateRva = 0x221f5d8;
+constexpr std::size_t kGetOrCreateGfxPsoRva = 0x221e990;
 constexpr std::uint32_t kDrawFlushOpcode = 0x71;
 constexpr std::uint32_t kMarkerMask = 0xff00ffff;
 constexpr std::uint32_t kMarkerBits = 0xd7000071;
 
 using DrawFlush = void (*)(void*, const std::byte**);
+using GetOrCreateGfxPso = void* (*)(void*, void*);
 std::atomic<DrawFlush> originalDrawFlush{};
+std::atomic<GetOrCreateGfxPso> originalGetOrCreateGfxPso{};
 std::atomic<KatanaEyeOutputMarkerCallback> markerCallback{};
+std::atomic<const void*> hudCoverageDecoder{};
+std::atomic<const void*> hudCoverageSurface{};
+thread_local bool tlLastDrawHudCoverage{};
 
 template <typename T>
 T Read(const void* object, std::size_t offset = 0) noexcept {
@@ -102,6 +115,97 @@ bool HasMarkerLayout(const std::byte* image) noexcept {
            Matches(image, 0x220ce70, initWriterEnd) && Matches(image, 0x22215b8, copyList) &&
            Matches(image, kDrawFlush, drawFlush) &&
            Read<const void*>(image, kDecoderTable + kDrawFlushOpcode * sizeof(void*)) == image + kDrawFlush;
+}
+
+const void* ReadBoundColorSurfaceFast(const void* decoder) noexcept {
+    if (decoder == nullptr) {
+        return nullptr;
+    }
+    const auto index = Read<std::int32_t>(decoder, kDecoderTargetIndex);
+    const auto* targets = Read<const std::byte*>(decoder, kDecoderTargets);
+    if (index < 0 || targets == nullptr) {
+        return nullptr;
+    }
+    const auto* entry = targets + static_cast<std::size_t>(index) * kTargetSetStride;
+    const auto attachments = Read<std::int32_t>(entry);
+    if (attachments < 1 || attachments > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+        return nullptr;
+    }
+    return Read<const void*>(entry, kFirstColorSurface);
+}
+
+bool IsHudCoverageTarget(const void* decoder) noexcept {
+    const void* activeDecoder = hudCoverageDecoder.load(std::memory_order_acquire);
+    if (activeDecoder == nullptr || decoder != activeDecoder) {
+        return false;
+    }
+    const void* activeSurface = hudCoverageSurface.load(std::memory_order_acquire);
+    return activeSurface != nullptr && ReadBoundColorSurfaceFast(decoder) == activeSurface;
+}
+
+void ForceHudCoveragePsoDirty(SafetyHookContext& ctx) noexcept {
+    auto* decoder = reinterpret_cast<void*>(ctx.rbx);
+    if (decoder == nullptr) {
+        return;
+    }
+    const bool want = IsHudCoverageTarget(decoder);
+    if (want != tlLastDrawHudCoverage) {
+        const auto flags = Read<std::uint32_t>(decoder, kDecoderDirtyFlags) | kDecoderPsoDirtyBit;
+        Write(decoder, kDecoderDirtyFlags, flags);
+        tlLastDrawHudCoverage = want;
+    }
+}
+
+void* HookGetOrCreateGfxPso(void* decoder, void* psoEntry) noexcept {
+    const auto orig = originalGetOrCreateGfxPso.load(std::memory_order_acquire);
+    if (decoder != nullptr && psoEntry != nullptr && IsHudCoverageTarget(decoder)) {
+        alignas(16) std::array<std::byte, kKatanaPsoEntrySize> patched{};
+        std::memcpy(patched.data(), psoEntry, patched.size());
+        if (PatchKatanaHudCoveragePsoEntry(patched.data())) {
+            return orig(decoder, patched.data());
+        }
+    }
+    return orig(decoder, psoEntry);
+}
+
+bool InstallHudCoverageHooks(std::byte* image) noexcept {
+    constexpr std::uint8_t kPsoDirtyGateBytes[]{
+        0xf6, 0x83, 0x20, 0x0f, 0x00, 0x00, 0x10, 0x74,
+        0x3a, 0x48, 0x8d, 0x93, 0xa0, 0x06, 0x00, 0x00,
+    };
+    constexpr std::uint8_t kGetOrCreateGfxPsoBytes[]{
+        0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c,
+        0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
+    };
+    if (!Matches(image, kPsoDirtyGateRva, kPsoDirtyGateBytes) ||
+        !Matches(image, kGetOrCreateGfxPsoRva, kGetOrCreateGfxPsoBytes)) {
+        Log("Katana HUD alpha-coverage PSO hook signatures did not match.");
+        return false;
+    }
+    try {
+        auto psoHook = std::make_unique<SafetyHookInline>(safetyhook::create_inline(
+            image + kGetOrCreateGfxPsoRva, &HookGetOrCreateGfxPso, SafetyHookInline::StartDisabled));
+        if (!*psoHook) {
+            return false;
+        }
+        originalGetOrCreateGfxPso.store(psoHook->original<GetOrCreateGfxPso>(), std::memory_order_release);
+        if (!psoHook->enable()) {
+            originalGetOrCreateGfxPso.store(nullptr, std::memory_order_release);
+            return false;
+        }
+        auto dirtyHook = std::make_unique<SafetyHookMid>(safetyhook::create_mid(
+            image + kPsoDirtyGateRva, &ForceHudCoveragePsoDirty, SafetyHookMid::StartDisabled));
+        if (!*dirtyHook || !dirtyHook->enable()) {
+            originalGetOrCreateGfxPso.store(nullptr, std::memory_order_release);
+            return false;
+        }
+        psoHook.release();
+        dirtyHook.release();
+        Log("Installed Katana transparent HUD alpha-coverage PSO hooks.");
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void DecodeDrawFlush(void* decoder, const std::byte** cursor) noexcept {
@@ -298,10 +402,35 @@ bool InstallKatanaEyeOutputMarkers(HMODULE game, KatanaEyeOutputMarkerCallback c
         }
         // The pinned module and the original trampoline remain live for decoding.
         hook.release();
+        InstallHudCoverageHooks(image);
         markerCallback.store(callback, std::memory_order_release);
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+void BeginKatanaHudCoverageCapture(void* decoder, const void* surface) noexcept {
+    if (decoder == nullptr || surface == nullptr || !originalGetOrCreateGfxPso.load(std::memory_order_acquire)) {
+        return;
+    }
+    hudCoverageSurface.store(surface, std::memory_order_release);
+    hudCoverageDecoder.store(decoder, std::memory_order_release);
+    tlLastDrawHudCoverage = false;
+    const auto flags = Read<std::uint32_t>(decoder, kDecoderDirtyFlags) | kDecoderPsoDirtyBit;
+    Write(decoder, kDecoderDirtyFlags, flags);
+}
+
+void EndKatanaHudCoverageCapture(void* decoder) noexcept {
+    if (decoder == nullptr) {
+        return;
+    }
+    const void* expected = decoder;
+    if (hudCoverageDecoder.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        hudCoverageSurface.store(nullptr, std::memory_order_release);
+        tlLastDrawHudCoverage = false;
+        const auto flags = Read<std::uint32_t>(decoder, kDecoderDirtyFlags) | kDecoderPsoDirtyBit;
+        Write(decoder, kDecoderDirtyFlags, flags);
     }
 }
 

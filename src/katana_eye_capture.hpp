@@ -19,6 +19,13 @@ bool BeginKatanaEyeCapture(const KatanaNativeViewPair& pair) noexcept;
 bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, void* writer,
                           const void* surface) noexcept;
 
+// Bracket the native 2D #334 StaticScreenLayout pass on the transparent-cleared
+// HUD surface so the decoder remaps RT0 alpha coverage and copies the final HUD.
+bool MarkKatanaHudCaptureBegin(const KatanaNativeViewPair& pair, void* writer,
+                               const void* surface) noexcept;
+bool MarkKatanaHudCaptureEnd(const KatanaNativeViewPair& pair, void* writer,
+                             const void* surface) noexcept;
+
 // Called after Katana executes this exact DIRECT list and signals its fence.
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept;
 

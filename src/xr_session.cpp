@@ -530,8 +530,9 @@ bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRen
 }
 
 bool XrSession::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
-    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing);
+                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
+                               const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor) {
+    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing, hudOverlay, hudAnchor);
 }
 
 bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,

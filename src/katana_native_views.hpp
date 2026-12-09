@@ -22,7 +22,14 @@ struct KatanaNativeViewPair {
     const void* scene{};
     const void* package{};
     std::array<const std::byte*, 2> views{};
-    bool operator==(const KatanaNativeViewPair&) const = default;
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    bool hasPose{};
+
+    bool operator==(const KatanaNativeViewPair& other) const noexcept {
+        return frameSerial == other.frameSerial && sceneEpoch == other.sceneEpoch &&
+               scene == other.scene && package == other.package && views == other.views;
+    }
 };
 
 struct KatanaScenePackage {
