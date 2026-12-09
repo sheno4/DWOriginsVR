@@ -1047,7 +1047,10 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
     StartRuntime(gpu);
     const Sources sources(gpu);
     // Create a HUD texture in COPY_DEST state (matching Katana's captured HUD texture),
-    // upload opaque green center + transparent outer border via staging upload buffer.
+    // Create dual-background HUD textures (black pass + mid-gray pass) matching
+    // Katana's lossless difference-matting #334 capture: outer border is untouched
+    // (0,0,0 on black pass; 128,128,128 on gray pass -> transparent), central box
+    // is opaque bright green (0,255,0 on both passes -> cov=1, green).
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC hudDesc{};
@@ -1058,11 +1061,16 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
     hudDesc.MipLevels = 1;
     hudDesc.Format = sourceFormat;
     hudDesc.SampleDesc.Count = 1;
-    ComPtr<ID3D12Resource> hudTex;
+    ComPtr<ID3D12Resource> hudBlackTex;
+    ComPtr<ID3D12Resource> hudGrayTex;
     CheckD3D(gpu.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &hudDesc,
                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                 IID_PPV_ARGS(hudTex.GetAddressOf())),
-             "CreateCommittedResource(HUD)");
+                                                 IID_PPV_ARGS(hudBlackTex.GetAddressOf())),
+             "CreateCommittedResource(HUD black)");
+    CheckD3D(gpu.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &hudDesc,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(hudGrayTex.GetAddressOf())),
+             "CreateCommittedResource(HUD gray)");
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 uploadBytes{};
@@ -1077,25 +1085,34 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
     bufDesc.MipLevels = 1;
     bufDesc.SampleDesc.Count = 1;
     bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ComPtr<ID3D12Resource> uploadBuf;
+    ComPtr<ID3D12Resource> uploadBlackBuf;
+    ComPtr<ID3D12Resource> uploadGrayBuf;
     CheckD3D(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                 IID_PPV_ARGS(uploadBuf.GetAddressOf())),
-             "CreateCommittedResource(HUD upload)");
-    unsigned char* mapped{};
-    CheckD3D(uploadBuf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Map HUD upload");
-    std::memset(mapped, 0, static_cast<std::size_t>(uploadBytes));
-    // Fill central box with opaque bright green (BGRA: 0, 255, 0, 255).
-    for (UINT y = sourceHeight / 4; y < (sourceHeight * 3) / 4; ++y) {
-        auto* row = mapped + footprint.Offset + static_cast<std::size_t>(y) * footprint.Footprint.RowPitch;
-        for (UINT x = sourceWidth / 4; x < (sourceWidth * 3) / 4; ++x) {
-            row[x * 4 + 0] = 0;
-            row[x * 4 + 1] = 255;
-            row[x * 4 + 2] = 0;
-            row[x * 4 + 3] = 255;
+                                                 IID_PPV_ARGS(uploadBlackBuf.GetAddressOf())),
+             "CreateCommittedResource(HUD black upload)");
+    CheckD3D(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                 IID_PPV_ARGS(uploadGrayBuf.GetAddressOf())),
+             "CreateCommittedResource(HUD gray upload)");
+    const auto fillHudBuffer = [&](ID3D12Resource* buf, unsigned char bgVal) {
+        unsigned char* mapped{};
+        CheckD3D(buf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Map HUD upload");
+        for (UINT y = 0; y < sourceHeight; ++y) {
+            auto* row = mapped + footprint.Offset + static_cast<std::size_t>(y) * footprint.Footprint.RowPitch;
+            for (UINT x = 0; x < sourceWidth; ++x) {
+                const bool inCenter = x >= sourceWidth / 4 && x < (sourceWidth * 3) / 4 &&
+                                      y >= sourceHeight / 4 && y < (sourceHeight * 3) / 4;
+                row[x * 4 + 0] = inCenter ? 0 : bgVal;
+                row[x * 4 + 1] = inCenter ? 255 : bgVal;
+                row[x * 4 + 2] = inCenter ? 0 : bgVal;
+                row[x * 4 + 3] = 255;
+            }
         }
-    }
-    uploadBuf->Unmap(0, nullptr);
+        buf->Unmap(0, nullptr);
+    };
+    fillHudBuffer(uploadBlackBuf.Get(), 0);
+    fillHudBuffer(uploadGrayBuf.Get(), 128);
     {
         ComPtr<ID3D12CommandAllocator> alloc;
         ComPtr<ID3D12GraphicsCommandList> cmd;
@@ -1104,10 +1121,15 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
         CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
                                                IID_PPV_ARGS(cmd.GetAddressOf())),
                  "HUD upload list");
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{hudTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{uploadBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-        srcLoc.PlacedFootprint = footprint;
-        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION srcBlack{uploadBlackBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        srcBlack.PlacedFootprint = footprint;
+        D3D12_TEXTURE_COPY_LOCATION dstBlack{hudBlackTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cmd->CopyTextureRegion(&dstBlack, 0, 0, 0, &srcBlack, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION srcGray{uploadGrayBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        srcGray.PlacedFootprint = footprint;
+        D3D12_TEXTURE_COPY_LOCATION dstGray{hudGrayTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cmd->CopyTextureRegion(&dstGray, 0, 0, 0, &srcGray, nullptr);
         CheckD3D(cmd->Close(), "HUD upload close");
         ID3D12CommandList* lists[] = {cmd.Get()};
         gpu.queue->ExecuteCommandLists(1, lists);
@@ -1119,13 +1141,14 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
             "curved HUD configuration failed");
     const auto frame = BeginStereo(session);
     const auto pair = sources.For(frame);
-    const dwvr::HudOverlaySource hud{hudTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get()};
+    const dwvr::HudOverlaySource hud{hudBlackTex.Get(), hudGrayTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                     D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get()};
     Require(session.EndStereoFrame(frame, frame, pair, false, &hud, &frame.head) && runtime.releases == 2,
             "curved HUD stereo submission failed");
     CheckLayer(frame.views, frame.predictedDisplayTime);
     gpu.VerifyRestoredStates(pair);
     // Read back rendered left-eye swapchain pixels and verify that the opaque
-    // green HUD center composited cleanly while transparent border stayed black.
+    // green HUD center composited cleanly while dual-background transparent border stayed black.
     {
         auto* leftSwapchain = reinterpret_cast<Swapchain*>(runtime.lastReleases[0]);
         Require(leftSwapchain && leftSwapchain->image, "missing left swapchain image for HUD readback");
@@ -1166,13 +1189,17 @@ void TestCurvedHudOverlay(const Gpu& gpu) {
         cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         cmd->ResourceBarrier(1, &b);
-        // Also verify hudTex was restored cleanly back to COPY_DEST.
-        D3D12_RESOURCE_BARRIER hb{};
-        hb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        hb.Transition = {hudTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(1, &hb);
-        std::swap(hb.Transition.StateBefore, hb.Transition.StateAfter);
-        cmd->ResourceBarrier(1, &hb);
+        // Also verify BOTH hudBlackTex and hudGrayTex were restored cleanly back to COPY_DEST.
+        std::array<D3D12_RESOURCE_BARRIER, 2> hb{};
+        hb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        hb[0].Transition = {hudBlackTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        hb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        hb[1].Transition = {hudGrayTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(static_cast<UINT>(hb.size()), hb.data());
+        for (auto& barrier : hb) {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        cmd->ResourceBarrier(static_cast<UINT>(hb.size()), hb.data());
         CheckD3D(cmd->Close(), "HUD readback close");
         ID3D12CommandList* lists[] = {cmd.Get()};
         gpu.queue->ExecuteCommandLists(1, lists);

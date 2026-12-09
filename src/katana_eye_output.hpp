@@ -41,11 +41,6 @@ using KatanaEyeOutputMarkerCallback = void (*)(const void* commandAddress, std::
 
 bool InstallKatanaEyeOutputMarkers(HMODULE game, KatanaEyeOutputMarkerCallback callback) noexcept;
 
-// Enable or disable transparent HUD RT0 alpha-coverage PSO remapping for
-// draws targeting `surface` on `decoder`. Must be called on the decoder thread.
-void BeginKatanaHudCoverageCapture(void* decoder, const void* surface) noexcept;
-void EndKatanaHudCoverageCapture(void* decoder) noexcept;
-
 // Append from the owning writer thread at the graph boundary for this eye.
 // The caller pairs the returned address with the ticket before handing the
 // packet to the decoder. A null result leaves the command stream untouched.

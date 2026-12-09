@@ -191,7 +191,8 @@ void XrSession::Impl::InvalidateSource() {
     DrainCopies();
     for (auto& copy : copies) {
         copy.source.Reset();
-        copy.hudSource.Reset();
+        copy.hudBlackSource.Reset();
+        copy.hudGraySource.Reset();
     }
     stereoAllocationFailed = false;
     menuRetryAfter = {};
@@ -260,7 +261,8 @@ std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() 
     for (auto& copy : copies) {
         if (copy.fenceValue <= completed) {
             copy.source.Reset();
-            copy.hudSource.Reset();
+            copy.hudBlackSource.Reset();
+            copy.hudGraySource.Reset();
             if (count < ready.size()) {
                 ready[count++] = &copy;
             }
@@ -309,18 +311,27 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         }
     }
 
-    ID3D12Resource* retainedHud = nullptr;
-    if (hudDraw && hudDraw->resource) {
-        if (curvedHud.Record(commands.list.Get(), commandSlot, destination, hudDraw->resource,
-                             hudDraw->sourceState, hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex)) {
-            retainedHud = hudDraw->resource;
+    ID3D12Resource* retainedHudBlack = nullptr;
+    ID3D12Resource* retainedHudGray = nullptr;
+    if (hudDraw && hudDraw->blackResource && hudDraw->grayResource) {
+        const CurvedHudParams hudParams{};
+        if (curvedHud.Record(commands.list.Get(), commandSlot, destination,
+                             hudDraw->blackResource, hudDraw->blackState,
+                             hudDraw->grayResource, hudDraw->grayState,
+                             hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex, hudParams)) {
+            retainedHudBlack = hudDraw->blackResource;
+            retainedHudGray = hudDraw->grayResource;
             if (!loggedCurvedHud) {
                 loggedCurvedHud = true;
-                const auto hudDesc = hudDraw->resource->GetDesc();
-                char msg[200]{};
+                const auto hudDesc = hudDraw->blackResource->GetDesc();
+                char msg[224]{};
                 std::snprintf(msg, sizeof(msg),
-                              "OpenXR compositing unified curved 3D HUD (%llux%u, dist=2.00m, arc=2.48x1.395m, R=2.80m).",
-                              static_cast<unsigned long long>(hudDesc.Width), hudDesc.Height);
+                              "OpenXR compositing dual-matted 4:3 curved 3D HUD (%llux%u, dist=%.2fm, arc=%.2fx%.2fm, R=%.2fm).",
+                              static_cast<unsigned long long>(hudDesc.Width), hudDesc.Height,
+                              static_cast<double>(hudParams.distanceMeters),
+                              static_cast<double>(hudParams.arcWidthMeters),
+                              static_cast<double>(hudParams.heightMeters),
+                              static_cast<double>(hudParams.cylinderRadiusMeters));
                 Log(msg);
             }
         }
@@ -332,7 +343,8 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
 
     commands.source = source;
-    commands.hudSource = retainedHud;
+    commands.hudBlackSource = retainedHudBlack;
+    commands.hudGraySource = retainedHudGray;
     ID3D12CommandList* list = commands.list.Get();
     queue->ExecuteCommandLists(1, &list);
     const auto value = lastFence + 1;
@@ -352,7 +364,8 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
             return false;
         }
         commands.source.Reset();
-        commands.hudSource.Reset();
+        commands.hudBlackSource.Reset();
+        commands.hudGraySource.Reset();
     }
     return true;
 }
@@ -593,7 +606,7 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
 }
 
 bool XrSession::Impl::ValidateHudOverlay(const HudOverlaySource* hudOverlay) const {
-    if (!hudOverlay || !hudOverlay->resource || !hudOverlay->producerQueue) {
+    if (!hudOverlay || !hudOverlay->blackResource || !hudOverlay->grayResource || !hudOverlay->producerQueue) {
         return false;
     }
     const auto boundQueue = ComIdentity(queue.Get());
@@ -601,15 +614,29 @@ bool XrSession::Impl::ValidateHudOverlay(const HudOverlaySource* hudOverlay) con
     if (!boundQueue || !boundDevice || ComIdentity(hudOverlay->producerQueue).Get() != boundQueue.Get()) {
         return false;
     }
-    const auto desc = hudOverlay->resource->GetDesc();
-    if (!HasValidRenderDimensions(desc) || !CompatibleColorFormat(desc.Format, format) ||
-        !SupportsStereoSourceState(desc, hudOverlay->sourceState) ||
-        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+    const auto blackId = ComIdentity(hudOverlay->blackResource);
+    const auto grayId = ComIdentity(hudOverlay->grayResource);
+    if (!blackId || !grayId || blackId.Get() == grayId.Get()) {
         return false;
     }
-    ComPtr<ID3D12Device> resourceDevice;
-    return SUCCEEDED(hudOverlay->resource->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()))) &&
-           resourceDevice && ComIdentity(resourceDevice.Get()).Get() == boundDevice.Get();
+    const auto blackDesc = hudOverlay->blackResource->GetDesc();
+    const auto grayDesc = hudOverlay->grayResource->GetDesc();
+    if (!HasValidRenderDimensions(blackDesc) || !HasValidRenderDimensions(grayDesc) ||
+        blackDesc.Width != grayDesc.Width || blackDesc.Height != grayDesc.Height ||
+        blackDesc.Format != grayDesc.Format || !CompatibleColorFormat(blackDesc.Format, format) ||
+        !SupportsStereoSourceState(blackDesc, hudOverlay->blackState) ||
+        !SupportsStereoSourceState(grayDesc, hudOverlay->grayState) ||
+        (blackDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+        (grayDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        return false;
+    }
+    ComPtr<ID3D12Device> blackDevice;
+    ComPtr<ID3D12Device> grayDevice;
+    return SUCCEEDED(hudOverlay->blackResource->GetDevice(IID_PPV_ARGS(blackDevice.GetAddressOf()))) &&
+           SUCCEEDED(hudOverlay->grayResource->GetDevice(IID_PPV_ARGS(grayDevice.GetAddressOf()))) &&
+           blackDevice && grayDevice &&
+           ComIdentity(blackDevice.Get()).Get() == boundDevice.Get() &&
+           ComIdentity(grayDevice.Get()).Get() == boundDevice.Get();
 }
 
 bool XrSession::Impl::MatchesPendingStereoFrame(const StereoFrame& frame) const {
@@ -654,8 +681,12 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
             HudDrawArgs hud1{};
             if (useHud) {
                 const XrPosef anchorPose = hudAnchor ? *hudAnchor : rendered.head;
-                hud0 = {hudOverlay->resource, hudOverlay->sourceState, anchorPose, rendered.views, 0u};
-                hud1 = {hudOverlay->resource, hudOverlay->sourceState, anchorPose, rendered.views, 1u};
+                hud0 = {hudOverlay->blackResource, hudOverlay->grayResource,
+                        hudOverlay->blackState, hudOverlay->grayState,
+                        anchorPose, rendered.views, 0u};
+                hud1 = {hudOverlay->blackResource, hudOverlay->grayResource,
+                        hudOverlay->blackState, hudOverlay->grayState,
+                        anchorPose, rendered.views, 1u};
             }
             copied = commands[1] &&
                      CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState, uv0,

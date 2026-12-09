@@ -74,7 +74,7 @@ struct Recording {
     std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
     bool worldPackage{};
     bool rightReflectionBindings{};
-    bool hudCaptureOpen{};
+    bool hudCaptured{};
 };
 
 enum class Stage : std::uint64_t {

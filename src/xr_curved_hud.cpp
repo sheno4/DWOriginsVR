@@ -4,6 +4,7 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -16,9 +17,11 @@ using Microsoft::WRL::ComPtr;
 
 constexpr UINT kCylinderColumns = 64u;
 constexpr UINT kCylinderVertexCount = (kCylinderColumns + 1u) * 2u;
+constexpr UINT kSrvsPerCommandSlot = 2u;
 
 constexpr char kCurvedHudShader[] = R"hlsl(
-Texture2D<float4> hudImage : register(t0);
+Texture2D<float4> hudBlackImage : register(t0);
+Texture2D<float4> hudGrayImage : register(t1);
 SamplerState linearClamp : register(s0);
 
 cbuffer CurvedHudCB : register(b0) {
@@ -64,16 +67,29 @@ VertexOutput vertexMain(uint vid : SV_VertexID) {
 }
 
 float4 pixelMain(VertexOutput input) : SV_Target {
-    float4 raw = hudImage.SampleLevel(linearClamp, input.uv, 0);
-    float cov = saturate(raw.a);
+    // Exact dual-background difference matting:
+    //   Pass 0 was cleared to 0xFF000000 (RGB=0, A=1) -> P0 = premul + add
+    //   Pass 1 was cleared to 0xFF808080 (RGB=128/255, A=1) -> P1 = premul + add + T * (128/255)
+    // Because Katana renders both passes with 100% stock PSOs and stock RT0.A,
+    // all DEST_ALPHA/INV_DEST_ALPHA masks, portraits, dialogue boxes, gauges,
+    // minimaps, and frosted-blur panels are recovered without artifacts.
+    float3 p0 = hudBlackImage.SampleLevel(linearClamp, input.uv, 0).rgb;
+    float3 p1 = hudGrayImage.SampleLevel(linearClamp, input.uv, 0).rgb;
+    float3 transmittance = saturate((p1 - p0) * (255.0f / 128.0f));
+    float maxTrans = max(transmittance.r, max(transmittance.g, transmittance.b));
+    float cov = saturate(1.0f - maxTrans);
+    float maxP0 = max(p0.r, max(p0.g, p0.b));
+    if (cov < 0.002f && maxP0 < 0.002f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     if (colorFlags.x > 0.5f && colorFlags.y > 0.5f) {
         // Exact sRGB-encoded premultiplied + additive conversion to linear RTV.
-        float3 baseSrgb = cov > 1.0e-4f ? saturate(raw.rgb / cov) : float3(0.0f, 0.0f, 0.0f);
-        float3 addSrgb = max(raw.rgb - baseSrgb * cov, 0.0f);
+        float3 baseSrgb = cov > 1.0e-4f ? saturate(p0 / cov) : float3(0.0f, 0.0f, 0.0f);
+        float3 addSrgb = max(p0 - baseSrgb * cov, 0.0f);
         float3 outLinear = SrgbToLinearExact(baseSrgb) * cov + SrgbToLinearExact(addSrgb);
         return float4(outLinear, cov);
     }
-    return float4(raw.rgb, cov);
+    return float4(p0, cov);
 }
 )hlsl";
 
@@ -179,7 +195,7 @@ bool CreateHudPipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetFo
                        ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline) {
     D3D12_DESCRIPTOR_RANGE range{};
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    range.NumDescriptors = 1;
+    range.NumDescriptors = kSrvsPerCommandSlot;
 
     std::array<D3D12_ROOT_PARAMETER, 2> parameters{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -261,7 +277,41 @@ bool CreateHudPipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetFo
                     "CreateGraphicsPipelineState");
 }
 
+float SrgbToLinearChannel(float c) noexcept {
+    const float clamped = std::clamp(c, 0.0f, 1.0f);
+    if (clamped < 0.04045f) {
+        return clamped / 12.92f;
+    }
+    return std::pow((clamped + 0.055f) / 1.055f, 2.4f);
+}
+
 }  // namespace
+
+std::array<float, 4> RecoverDualBackgroundHudSample(const std::array<float, 3>& blackSrgb,
+                                                    const std::array<float, 3>& graySrgb,
+                                                    bool convertSrgbToLinear) noexcept {
+    constexpr float kInvGrayBg = 255.0f / 128.0f;
+    std::array<float, 3> t{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        t[i] = std::clamp((graySrgb[i] - blackSrgb[i]) * kInvGrayBg, 0.0f, 1.0f);
+    }
+    const float maxTrans = std::max({t[0], t[1], t[2]});
+    const float cov = std::clamp(1.0f - maxTrans, 0.0f, 1.0f);
+    const float maxP0 = std::max({blackSrgb[0], blackSrgb[1], blackSrgb[2]});
+    if (cov < 0.002f && maxP0 < 0.002f) {
+        return {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    if (!convertSrgbToLinear) {
+        return {blackSrgb[0], blackSrgb[1], blackSrgb[2], cov};
+    }
+    std::array<float, 4> out{0.0f, 0.0f, 0.0f, cov};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const float base = cov > 1.0e-4f ? std::clamp(blackSrgb[i] / cov, 0.0f, 1.0f) : 0.0f;
+        const float add = std::max(blackSrgb[i] - base * cov, 0.0f);
+        out[i] = SrgbToLinearChannel(base) * cov + SrgbToLinearChannel(add);
+    }
+    return out;
+}
 
 bool BuildCurvedHudConstants(const XrPosef& anchor, const std::array<XrView, 2>& views,
                              std::uint32_t eyeIndex, const CurvedHudParams& params,
@@ -408,7 +458,7 @@ bool XrCurvedHud::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT ta
 
     const D3D12_DESCRIPTOR_HEAP_DESC srvHeap{
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        commandSlots,
+        commandSlots * kSrvsPerCommandSlot,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         nodeMask,
     };
@@ -431,19 +481,26 @@ bool XrCurvedHud::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT ta
 }
 
 bool XrCurvedHud::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
-                         ID3D12Resource* destination, ID3D12Resource* hudTexture,
-                         D3D12_RESOURCE_STATES hudState, const XrPosef& anchor,
-                         const std::array<XrView, 2>& views, std::uint32_t eyeIndex,
-                         const CurvedHudParams& params) {
-    if (!commands || !destination || !hudTexture || !device_ || !pipeline_ || !rootSignature_ ||
+                         ID3D12Resource* destination,
+                         ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                         ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState,
+                         const XrPosef& anchor, const std::array<XrView, 2>& views,
+                         std::uint32_t eyeIndex, const CurvedHudParams& params) {
+    if (!commands || !destination || !hudBlackTexture || !hudGrayTexture ||
+        hudBlackTexture == hudGrayTexture || !device_ || !pipeline_ || !rootSignature_ ||
         !srvHeap_ || !rtvHeap_ || commandSlot >= commandSlots_) {
         return false;
     }
 
-    const auto hudDesc = hudTexture->GetDesc();
+    const auto blackDesc = hudBlackTexture->GetDesc();
+    const auto grayDesc = hudGrayTexture->GetDesc();
+    if (blackDesc.Width != grayDesc.Width || blackDesc.Height != grayDesc.Height ||
+        blackDesc.Format != grayDesc.Format) {
+        return false;
+    }
     DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
     bool sourceIsSrgb = true;
-    if (!ResolveLinearHudSrvFormat(hudDesc.Format, srvFormat, sourceIsSrgb)) {
+    if (!ResolveLinearHudSrvFormat(blackDesc.Format, srvFormat, sourceIsSrgb)) {
         return false;
     }
 
@@ -458,9 +515,13 @@ bool XrCurvedHud::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
-    auto srvCpu = srvHeap_->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(srvStride_) * commandSlot;
-    device_->CreateShaderResourceView(hudTexture, &srv, srvCpu);
+    const auto baseSrvIndex = static_cast<SIZE_T>(commandSlot) * kSrvsPerCommandSlot;
+    auto srvCpu0 = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+    srvCpu0.ptr += static_cast<SIZE_T>(srvStride_) * baseSrvIndex;
+    auto srvCpu1 = srvCpu0;
+    srvCpu1.ptr += srvStride_;
+    device_->CreateShaderResourceView(hudBlackTexture, &srv, srvCpu0);
+    device_->CreateShaderResourceView(hudGrayTexture, &srv, srvCpu1);
 
     D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
     rtvDesc.Format = targetFormat_;
@@ -469,10 +530,18 @@ bool XrCurvedHud::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     rtvCpu.ptr += static_cast<SIZE_T>(rtvStride_) * commandSlot;
     device_->CreateRenderTargetView(destination, &rtvDesc, rtvCpu);
 
-    const bool transitionHud = (hudState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
-    if (transitionHud) {
-        const auto beforeDraw = TransitionHud(hudTexture, hudState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        commands->ResourceBarrier(1, &beforeDraw);
+    std::array<D3D12_RESOURCE_BARRIER, 2> beforeBarriers{};
+    UINT barrierCount = 0;
+    if ((hudBlackState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0) {
+        beforeBarriers[barrierCount++] =
+            TransitionHud(hudBlackTexture, hudBlackState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    if ((hudGrayState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0) {
+        beforeBarriers[barrierCount++] =
+            TransitionHud(hudGrayTexture, hudGrayState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    if (barrierCount > 0) {
+        commands->ResourceBarrier(barrierCount, beforeBarriers.data());
     }
 
     commands->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
@@ -481,7 +550,7 @@ bool XrCurvedHud::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     ID3D12DescriptorHeap* heap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &heap);
     auto srvGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<UINT64>(srvStride_) * commandSlot;
+    srvGpu.ptr += static_cast<UINT64>(srvStride_) * baseSrvIndex;
     commands->SetGraphicsRootDescriptorTable(0, srvGpu);
     commands->SetGraphicsRoot32BitConstants(1, static_cast<UINT>(sizeof(constants) / sizeof(UINT)), &constants, 0);
 
@@ -495,9 +564,11 @@ bool XrCurvedHud::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     commands->DrawInstanced(kCylinderVertexCount, 1, 0, 0);
 
-    if (transitionHud) {
-        const auto afterDraw = TransitionHud(hudTexture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, hudState);
-        commands->ResourceBarrier(1, &afterDraw);
+    if (barrierCount > 0) {
+        for (UINT i = 0; i < barrierCount; ++i) {
+            std::swap(beforeBarriers[i].Transition.StateBefore, beforeBarriers[i].Transition.StateAfter);
+        }
+        commands->ResourceBarrier(barrierCount, beforeBarriers.data());
     }
     return true;
 }

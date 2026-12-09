@@ -318,9 +318,12 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
     const std::span camera{reinterpret_cast<std::byte*>(ctx.rbp + 0xd0), KatanaCameraBasis{}.size()};
     const auto& frame = job.request->frame;
     if (slot == kKatanaEffectsLeftSlot) {
-        // This authored camera is head-relative and has its own depth range.
-        // Apply only the per-eye displacement from the head and each lens.
-        job.effectsCameras = KatanaEyeCameras::Build(camera, frame.head, frame.views, kUnitsPerMeter);
+        // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
+        // fixed 45 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
+        // authored projection and apply only head-relative IPD displacement so
+        // screen-edge VFX stay on the VR perimeter instead of shrinking to center.
+        job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
+            camera, frame.head, frame.views, kUnitsPerMeter);
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
         constexpr float zeroRoll = 0.0f;

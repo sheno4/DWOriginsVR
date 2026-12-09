@@ -37,8 +37,10 @@ struct EyeRenderSource {
 };
 
 struct HudOverlaySource {
-    ID3D12Resource* resource{};
-    D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+    ID3D12Resource* blackResource{};
+    ID3D12Resource* grayResource{};
+    D3D12_RESOURCE_STATES blackState{D3D12_RESOURCE_STATE_COMMON};
+    D3D12_RESOURCE_STATES grayState{D3D12_RESOURCE_STATE_COMMON};
     ID3D12CommandQueue* producerQueue{};
 };
 

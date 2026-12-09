@@ -205,7 +205,7 @@ public:
     }
 
     bool PublishNativeEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs,
-                           const KatanaEyeOutput& hud) {
+                           const std::array<KatanaEyeOutput, 2>& hud) {
         std::lock_guard lock(mutex_);
         return native_.PublishEyes(pair, outputs, hud, queue_);
     }
@@ -378,7 +378,7 @@ std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& 
 
 bool PublishKatanaStereoEyes(const KatanaNativeViewPair& pair,
                              const std::array<KatanaEyeOutput, 2>& outputs,
-                             const KatanaEyeOutput& hud) noexcept {
+                             const std::array<KatanaEyeOutput, 2>& hud) noexcept {
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
         try {
             return session->PublishNativeEyes(pair, outputs, hud);

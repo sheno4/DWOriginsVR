@@ -154,16 +154,6 @@ bool IsNodeClass(const void* record, const void* instance, std::uint32_t type) n
     return header && Read<std::uint32_t>(header, 0x10) == type;
 }
 
-void CloseHudCaptureIfOpen(Recording& work) noexcept {
-    if (!work.hudCaptureOpen) {
-        return;
-    }
-    work.hudCaptureOpen = false;
-    if (work.pair && work.writer && work.base.surface) {
-        MarkKatanaHudCaptureEnd(*work.pair, work.writer, work.base.surface);
-    }
-}
-
 bool IsDualViewRoot(const void* manager, const void* instance) noexcept {
     const auto* resource = Read<const void*>(manager, 0x120);
     const auto* graph = resource ? Read<const void*>(resource, 0x20) : nullptr;
@@ -274,7 +264,6 @@ void GuardRightChild(SafetyHookContext& ctx) noexcept {
     }
     if (work.pair && work.slot == 0) {
         ClearKatanaStereoUiPass();
-        CloseHudCaptureIfOpen(work);
         if (work.colorEyes == 0) {
             CaptureKatanaStereoEyeColor(work, 0u);
         }
@@ -390,7 +379,6 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         graph != recording.graph && recording.slot == 0) {
         // Fallback if a non-standard graph skipped #331/#334 on the left eye.
         ClearKatanaStereoUiPass();
-        CloseHudCaptureIfOpen(recording);
         if (recording.colorEyes == 0) {
             CaptureKatanaStereoEyeColor(recording, 0u);
         }
@@ -561,9 +549,7 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
 
     const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
-        // Finish transparent 2D HUD capture (Left Eye) and ensure pure eye capture
-        // ran even on any graph without #331 HdrOutput Mode=3.
-        CloseHudCaptureIfOpen(work);
+        // Ensure pure eye capture ran even on any graph without #331 HdrOutput Mode=3.
         if (work.colorEyes == eye) {
             CaptureKatanaStereoEyeColor(work, eye);
         }
@@ -597,7 +583,6 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         return;
     }
     ClearKatanaStereoUiPass();
-    CloseHudCaptureIfOpen(work);
     const auto currentEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (work.colorEyes == currentEye) {
         CaptureKatanaStereoEyeColor(work, currentEye);
@@ -878,6 +863,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         }
         if (chooseStock && !InstallKatanaXrResolution(game)) {
             Log("Katana did not install OpenXR runtime resolution override.");
+        }
+        if (chooseStock && !InstallKatanaStereoUiInlineHooks(game)) {
+            Log("Katana did not install dual-background 2D HUD matting hook.");
         }
         hooks.release();
         ready.store(true, std::memory_order_release);

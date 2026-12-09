@@ -1,10 +1,10 @@
-#include "katana_hud_blend.hpp"
 #include "katana_stereo.hpp"
 #include "xr_blit.hpp"
 #include "xr_curved_hud.hpp"
 
 #include <DirectXMath.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -1073,64 +1073,99 @@ bool TestNoHeaderCullingAndStereo3dUi() {
     return true;
 }
 
-bool TestCurvedHudMathAndBlendRemap() {
-    // 1. Verify Katana RT0 HUD alpha-coverage blend remapper.
-    if (RemapKatanaHudCoverageBlendMode(0x00150400u) != 0x00551400u) {
-        std::fprintf(stderr, "FAIL: Font_Blend 0x00150400 remap expected 0x00551400, got 0x%08x\n",
-                     RemapKatanaHudCoverageBlendMode(0x00150400u));
-        return false;
-    }
-    if (RemapKatanaHudCoverageBlendMode(0x00554400u) != 0x00551400u) {
-        std::fprintf(stderr, "FAIL: Case6/Blur 0x00554400 remap expected 0x00551400, got 0x%08x\n",
-                     RemapKatanaHudCoverageBlendMode(0x00554400u));
-        return false;
-    }
-    if (RemapKatanaHudCoverageBlendMode(0x00551100u) != 0x00551100u) {
-        std::fprintf(stderr, "FAIL: Premul 0x00551100 remap expected 0x00551100, got 0x%08x\n",
-                     RemapKatanaHudCoverageBlendMode(0x00551100u));
-        return false;
-    }
-    if (RemapKatanaHudCoverageBlendMode(0x00110400u) != 0x00110400u) {
-        std::fprintf(stderr, "FAIL: Additive 0x00110400 remap expected 0x00110400, got 0x%08x\n",
-                     RemapKatanaHudCoverageBlendMode(0x00110400u));
-        return false;
-    }
-    if (RemapKatanaHudCoverageBlendMode(0x00500100u) != 0x00001100u) {
-        std::fprintf(stderr, "FAIL: Opaque replace 0x00500100 remap expected 0x00001100, got 0x%08x\n",
-                     RemapKatanaHudCoverageBlendMode(0x00500100u));
-        return false;
+bool TestCurvedHudMathAndDualMatting() {
+    // 1. Verify dual-background difference matting recovery (matches HLSL pixel shader).
+    constexpr float kGray = 128.0f / 255.0f;
+    const auto srgbToLinear = [](float v) noexcept {
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
+    {
+        // Untouched transparent background: black=(0,0,0), gray=(kGray,kGray,kGray) => cov=0, rgb=0.
+        const auto res = RecoverDualBackgroundHudSample({0.0f, 0.0f, 0.0f}, {kGray, kGray, kGray}, true);
+        if (!Near(res[0], 0.0f, 1.0e-5f) || !Near(res[1], 0.0f, 1.0e-5f) ||
+            !Near(res[2], 0.0f, 1.0e-5f) || !Near(res[3], 0.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: Untouched background matting expected (0,0,0,0), got (%g,%g,%g,%g)\n",
+                         res[0], res[1], res[2], res[3]);
+            return false;
+        }
     }
     {
-        std::array<std::byte, kKatanaPsoEntrySize> entry{};
-        entry[kKatanaPsoRt0WriteMaskOffset] = std::byte{0x07};
-        entry[kKatanaPsoBlendEnableOffset] = std::byte{0x01};
-        const std::uint32_t fontBlend = 0x00150400u;
-        std::memcpy(entry.data() + kKatanaPsoRt0BlendModeOffset, &fontBlend, sizeof(fontBlend));
-        if (!PatchKatanaHudCoveragePsoEntry(entry.data())) {
-            std::fprintf(stderr, "FAIL: PatchKatanaHudCoveragePsoEntry did not patch Font_Blend\n");
+        // Opaque pure black shadow/outline: black=(0,0,0), gray=(0,0,0) => cov=1, rgb=0.
+        const auto res = RecoverDualBackgroundHudSample({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, true);
+        if (!Near(res[0], 0.0f, 1.0e-5f) || !Near(res[1], 0.0f, 1.0e-5f) ||
+            !Near(res[2], 0.0f, 1.0e-5f) || !Near(res[3], 1.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: Opaque pure black matting expected (0,0,0,1), got (%g,%g,%g,%g)\n",
+                         res[0], res[1], res[2], res[3]);
             return false;
         }
-        std::uint32_t patchedBlend{};
-        std::memcpy(&patchedBlend, entry.data() + kKatanaPsoRt0BlendModeOffset, sizeof(patchedBlend));
-        if (entry[kKatanaPsoRt0WriteMaskOffset] != std::byte{0x0f} || patchedBlend != 0x00551400u) {
-            std::fprintf(stderr, "FAIL: Patched PSO entry mismatch mask=0x%02x blend=0x%08x\n",
-                         static_cast<unsigned>(entry[kKatanaPsoRt0WriteMaskOffset]), patchedBlend);
+    }
+    {
+        // Opaque sRGB color: black == gray == (0.8, 0.4, 0.2) => cov=1, exact linear RGB.
+        const std::array<float, 3> c{0.8f, 0.4f, 0.2f};
+        const auto lin = RecoverDualBackgroundHudSample(c, c, true);
+        const auto raw = RecoverDualBackgroundHudSample(c, c, false);
+        if (!Near(lin[3], 1.0f, 1.0e-5f) ||
+            !Near(lin[0], srgbToLinear(c[0]), 1.0e-4f) ||
+            !Near(lin[1], srgbToLinear(c[1]), 1.0e-4f) ||
+            !Near(lin[2], srgbToLinear(c[2]), 1.0e-4f) ||
+            !Near(raw[0], c[0], 1.0e-5f) || !Near(raw[1], c[1], 1.0e-5f) ||
+            !Near(raw[2], c[2], 1.0e-5f) || !Near(raw[3], 1.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: Opaque color matting mismatch\n");
             return false;
         }
-        // Alpha-only mask draw must remain untouched.
-        std::array<std::byte, kKatanaPsoEntrySize> alphaOnly{};
-        alphaOnly[kKatanaPsoRt0WriteMaskOffset] = std::byte{0x08};
-        alphaOnly[kKatanaPsoBlendEnableOffset] = std::byte{0x01};
-        std::memcpy(alphaOnly.data() + kKatanaPsoRt0BlendModeOffset, &fontBlend, sizeof(fontBlend));
-        if (PatchKatanaHudCoveragePsoEntry(alphaOnly.data())) {
-            std::fprintf(stderr, "FAIL: Alpha-only mask draw should not be patched\n");
+    }
+    {
+        // Semi-transparent 50% alpha overlay blended in sRGB UNORM space.
+        const std::array<float, 3> src{0.6f, 0.3f, 0.9f};
+        const float alpha = 0.5f;
+        const std::array<float, 3> black{alpha * src[0], alpha * src[1], alpha * src[2]};
+        const std::array<float, 3> gray{
+            alpha * src[0] + (1.0f - alpha) * kGray,
+            alpha * src[1] + (1.0f - alpha) * kGray,
+            alpha * src[2] + (1.0f - alpha) * kGray,
+        };
+        const auto lin = RecoverDualBackgroundHudSample(black, gray, true);
+        const auto raw = RecoverDualBackgroundHudSample(black, gray, false);
+        if (!Near(lin[3], alpha, 1.0e-4f) ||
+            !Near(lin[0], srgbToLinear(src[0]) * alpha, 1.0e-4f) ||
+            !Near(lin[1], srgbToLinear(src[1]) * alpha, 1.0e-4f) ||
+            !Near(lin[2], srgbToLinear(src[2]) * alpha, 1.0e-4f) ||
+            !Near(raw[3], alpha, 1.0e-4f) ||
+            !Near(raw[0], black[0], 1.0e-4f) ||
+            !Near(raw[1], black[1], 1.0e-4f) ||
+            !Near(raw[2], black[2], 1.0e-4f)) {
+            std::fprintf(stderr, "FAIL: Semi-transparent 50%% matting mismatch cov=%g\n", lin[3]);
+            return false;
+        }
+    }
+    {
+        // Additive colored glow: red saturates on gray, blue stays unsaturated (T=1 => cov=0).
+        const std::array<float, 3> black{0.6f, 0.2f, 0.0f};
+        const std::array<float, 3> gray{1.0f, 0.2f + kGray, kGray};
+        const auto lin = RecoverDualBackgroundHudSample(black, gray, true);
+        if (!Near(lin[3], 0.0f, 1.0e-5f) ||
+            !Near(lin[0], srgbToLinear(black[0]), 1.0e-4f) ||
+            !Near(lin[1], srgbToLinear(black[1]), 1.0e-4f) ||
+            !Near(lin[2], 0.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: Additive glow matting mismatch (%g,%g,%g,%g)\n",
+                         lin[0], lin[1], lin[2], lin[3]);
             return false;
         }
     }
 
-    // 2. Verify curved cylindrical HUD geometry, upright lock, world-lock under head turn,
-    //    and stereo binocular disparity.
+    // 2. Verify enlarged 4:3 curved cylindrical HUD geometry, upright lock, world-lock
+    //    under head turn, and stereo binocular disparity.
     const CurvedHudParams params{};
+    if (!Near(params.arcWidthMeters / params.heightMeters, 4.0f / 3.0f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD aspect %g is not exact 4:3\n",
+                     params.arcWidthMeters / params.heightMeters);
+        return false;
+    }
+    if (params.arcWidthMeters < 2.48f * (4.0f / 3.0f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD width %g is smaller than +1/3 enlargement over 2.48m\n",
+                     params.arcWidthMeters);
+        return false;
+    }
     const auto makeEye = [](float x, float yawRad) {
         XrView v{XR_TYPE_VIEW};
         v.pose.orientation = {0.0f, std::sin(0.5f * yawRad), 0.0f, std::cos(0.5f * yawRad)};
@@ -1173,7 +1208,7 @@ bool TestCurvedHudMathAndBlendRemap() {
         return false;
     }
 
-    // Edges wrap gently inward toward viewer by R*(1 - cos(halfArcAngle)) ~ 0.27m,
+    // Edges wrap gently inward toward viewer by R*(1 - cos(halfArcAngle)) ~ 0.50m,
     // and top/bottom are strictly upright along +Y.
     std::array<float, 3> wTopLeft{}, ndcTopLeft{};
     std::array<float, 3> wBotRight{}, ndcBotRight{};
@@ -1195,10 +1230,10 @@ bool TestCurvedHudMathAndBlendRemap() {
         std::fprintf(stderr, "FAIL: Curved HUD edge wrap geometry mismatch\n");
         return false;
     }
-    // Visual horizontal FOV should be midway-to-slightly-larger (~66..73 deg).
+    // Enlarged 4:3 curved HUD horizontal FOV (~92.2 deg at 2.0m distance, R=2.65m).
     const float horizFovDeg = 2.0f * std::atan2(expectedEdgeX, params.distanceMeters - expectedWrap) / kDeg;
-    if (!(horizFovDeg >= 65.0f && horizFovDeg <= 74.0f)) {
-        std::fprintf(stderr, "FAIL: Curved HUD horizontal FOV %g deg outside target 65..74 deg\n", horizFovDeg);
+    if (!(horizFovDeg >= 88.0f && horizFovDeg <= 96.0f)) {
+        std::fprintf(stderr, "FAIL: Curved HUD horizontal FOV %g deg outside target 88..96 deg\n", horizFovDeg);
         return false;
     }
 
@@ -1217,6 +1252,154 @@ bool TestCurvedHudMathAndBlendRemap() {
     return true;
 }
 
+bool TestScreenEdgeVfxCameraAndOverheadConstantAngularSize() {
+    constexpr float kUnitsPerMeter = 100.0f;
+    // 1. Verify KatanaEyeCameras::BuildPreservingProjection keeps views[1]/views[7]
+    //    authored 45 deg 16:9 projection intact (zero optical shift) so screen-edge
+    //    VFX stay at the VR FOV edges instead of shrinking to the center.
+    KatanaCameraBasis vfxCam = MakeNativeReverseDepthCamera(1.0f, 10000.0f, 45.0f, 16.0f / 9.0f);
+    XMFLOAT4X4 origProj{};
+    std::memcpy(&origProj, vfxCam.data() + 0xc0, sizeof(origProj));
+    float origFov{};
+    float origAspect{};
+    std::memcpy(&origFov, vfxCam.data() + 0x148, sizeof(origFov));
+    std::memcpy(&origAspect, vfxCam.data() + 0x14c, sizeof(origAspect));
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.5f, 0.0f}};
+    const XMVECTOR turnedQ = XMQuaternionRotationRollPitchYaw(10.0f * kDeg, -25.0f * kDeg, 5.0f * kDeg);
+    XMFLOAT4 tq{};
+    XMStoreFloat4(&tq, turnedQ);
+    std::array<XrView, 2> wideEyes{};
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        wideEyes[eye].type = XR_TYPE_VIEW;
+        wideEyes[eye].pose.orientation = {tq.x, tq.y, tq.z, tq.w};
+        wideEyes[eye].pose.position = {eye == 0 ? -0.032f : 0.032f, 1.5f, 0.0f};
+        wideEyes[eye].fov = {
+            (eye == 0 ? -52.0f : -40.0f) * kDeg,
+            (eye == 0 ? 40.0f : 52.0f) * kDeg,
+            48.0f * kDeg,
+            -48.0f * kDeg,
+        };
+    }
+
+    const auto built = KatanaEyeCameras::BuildPreservingProjection(vfxCam, anchor, wideEyes, kUnitsPerMeter);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection failed for views[1] VFX camera\n");
+        return false;
+    }
+    std::array<KatanaCameraBasis, 2> outVfx{vfxCam, vfxCam};
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        if (!built->Write(eye, outVfx[eye])) {
+            std::fprintf(stderr, "FAIL: BuildPreservingProjection::Write failed for eye %zu\n", eye);
+            return false;
+        }
+        XMFLOAT4X4 p{};
+        std::memcpy(&p, outVfx[eye].data() + 0xc0, sizeof(p));
+        float fov{};
+        float aspect{};
+        std::memcpy(&fov, outVfx[eye].data() + 0x148, sizeof(fov));
+        std::memcpy(&aspect, outVfx[eye].data() + 0x14c, sizeof(aspect));
+        if (!Near(p._11, origProj._11, 1.0e-5f) || !Near(p._22, origProj._22, 1.0e-5f) ||
+            !Near(p._31, 0.0f, 1.0e-5f) || !Near(p._32, 0.0f, 1.0e-5f) ||
+            !Near(fov, origFov, 1.0e-5f) || !Near(aspect, origAspect, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: BuildPreservingProjection altered authored projection on eye %zu\n", eye);
+            return false;
+        }
+    }
+    // Left and right eye positions must differ by IPD (~6.4 Katana units at 100 units/m).
+    std::array<float, 3> eyePosL{}, eyePosR{};
+    std::memcpy(eyePosL.data(), outVfx[0].data() + 0x10, sizeof(eyePosL));
+    std::memcpy(eyePosR.data(), outVfx[1].data() + 0x10, sizeof(eyePosR));
+    const float ipdUnits = std::hypot(
+        eyePosR[0] - eyePosL[0],
+        std::hypot(eyePosR[1] - eyePosL[1], eyePosR[2] - eyePosL[2]));
+    if (!Near(ipdUnits, 6.4f, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection IPD shift=%g units expected 6.4\n", ipdUnits);
+        return false;
+    }
+
+    // 2. Verify #328 overhead billboard constant angular scale across BOTH battle (3m..35m)
+    //    and Overworld Map (150m..1500m) distances, matching the head-aligned fallback plane
+    //    with 0.00% size jump!
+    const KatanaCameraBasis native = MakeNativeReverseDepthCamera(10.0f, 250000.0f, 60.0f, 16.0f / 9.0f);
+    std::array<std::byte, 64> anchorViewBytes{};
+    std::memcpy(anchorViewBytes.data(), native.data() + 0x80, 64);
+    std::array<std::byte, 64> headToWorldBytes{};
+    if (!DeriveKatanaHeadToWorld(anchorViewBytes, anchor, wideEyes, kUnitsPerMeter, headToWorldBytes)) {
+        std::fprintf(stderr, "FAIL: DeriveKatanaHeadToWorld failed\n");
+        return false;
+    }
+    XMFLOAT4X4 headF{};
+    std::memcpy(&headF, headToWorldBytes.data(), sizeof(headF));
+    // Standard 1920x1080 Mode 1 Ortho SSL VP.
+    XMFLOAT4X4 vpOrthoF{};
+    vpOrthoF._11 = 2.0f / 1920.0f;
+    vpOrthoF._22 = 2.0f / 1080.0f;
+    vpOrthoF._33 = 1.0f;
+    vpOrthoF._44 = 1.0f;
+    std::array<std::byte, 64> vpOrthoBytes{};
+    std::memcpy(vpOrthoBytes.data(), &vpOrthoF, sizeof(vpOrthoF));
+
+    // Measure angular height of the head-aligned fallback plane.
+    constexpr float kFallbackDistM = 2.5f;
+    constexpr float kFallbackH = 2.0f * kFallbackDistM * kKatanaOverheadTanHalfY;
+    constexpr float kFallbackW = kFallbackH * kKatanaOverheadCanvasAspect;
+    std::array<std::byte, 64> fallbackAffineBytes{};
+    if (!BuildKatanaHeadAlignedPlaneTransform(vpOrthoBytes, headToWorldBytes, kUnitsPerMeter,
+                                              kFallbackDistM, kFallbackW, kFallbackH,
+                                              fallbackAffineBytes)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaHeadAlignedPlaneTransform failed\n");
+        return false;
+    }
+    XMFLOAT4X4 fallbackAffine{};
+    std::memcpy(&fallbackAffine, fallbackAffineBytes.data(), sizeof(fallbackAffine));
+    const XMMATRIX fbMat = XMLoadFloat4x4(&fallbackAffine);
+    const auto fbTop = XMVector4Transform(XMVectorSet(0.0f, 540.0f, 0.0f, 1.0f), fbMat);
+    const auto fbBot = XMVector4Transform(XMVectorSet(0.0f, -540.0f, 0.0f, 1.0f), fbMat);
+    const float fbWorldHeight = XMVectorGetX(XMVector3Length(XMVectorSubtract(fbTop, fbBot)));
+    const float fbAngularFullHeight = fbWorldHeight / (kFallbackDistM * kUnitsPerMeter);
+    if (!Near(fbAngularFullHeight, 2.0f * kKatanaOverheadTanHalfY, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: Fallback plane angular height %g != %g\n",
+                     fbAngularFullHeight, 2.0f * kKatanaOverheadTanHalfY);
+        return false;
+    }
+
+    // Check battle and Overworld Map distances: 3m, 10m, 35m, 150m, 450m, 1500m!
+    constexpr std::array<float, 6> kDistancesMeters{3.0f, 10.0f, 35.0f, 150.0f, 450.0f, 1500.0f};
+    const float fwdX = -headF._31;
+    const float fwdY = -headF._32;
+    const float fwdZ = -headF._33;
+    for (const float distM : kDistancesMeters) {
+        const float distUnits = distM * kUnitsPerMeter;
+        const std::array<float, 3> worldPos{
+            headF._41 + fwdX * distUnits,
+            headF._42 + fwdY * distUnits,
+            headF._43 + fwdZ * distUnits,
+        };
+        const float nudgeM = std::clamp(distM * 0.02f, 0.18f, 3.0f);
+        std::array<std::byte, 64> bbBytes{};
+        if (!BuildKatanaWorldBillboardTransform(vpOrthoBytes, 0.0f, 0.0f, worldPos,
+                                                headToWorldBytes, kUnitsPerMeter, nudgeM, bbBytes)) {
+            std::fprintf(stderr, "FAIL: BuildKatanaWorldBillboardTransform rejected distance %gm\n", distM);
+            return false;
+        }
+        XMFLOAT4X4 bbF{};
+        std::memcpy(&bbF, bbBytes.data(), sizeof(bbF));
+        const XMMATRIX bbMat = XMLoadFloat4x4(&bbF);
+        const auto bbTop = XMVector4Transform(XMVectorSet(0.0f, 540.0f, 0.0f, 1.0f), bbMat);
+        const auto bbBot = XMVector4Transform(XMVectorSet(0.0f, -540.0f, 0.0f, 1.0f), bbMat);
+        const float bbWorldHeight = XMVectorGetX(XMVector3Length(XMVectorSubtract(bbTop, bbBot)));
+        const float actualDistUnits = (distM - nudgeM) * kUnitsPerMeter;
+        const float bbAngularFullHeight = bbWorldHeight / actualDistUnits;
+        if (!Near(bbAngularFullHeight, fbAngularFullHeight, 1.0e-4f)) {
+            std::fprintf(stderr, "FAIL: Overhead billboard angular size jumped at %gm: %g vs fallback %g\n",
+                         distM, bbAngularFullHeight, fbAngularFullHeight);
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1230,7 +1413,8 @@ int main() {
     if (!TestCloseupRolledCameraAndDepthRange()) return 1;
     if (!TestHeadTrackedCullingAndFixedUiAndResolution()) return 1;
     if (!TestNoHeaderCullingAndStereo3dUi()) return 1;
-    if (!TestCurvedHudMathAndBlendRemap()) return 1;
+    if (!TestCurvedHudMathAndDualMatting()) return 1;
+    if (!TestScreenEdgeVfxCameraAndOverheadConstantAngularSize()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

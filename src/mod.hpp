@@ -39,12 +39,12 @@ bool TrySupplyKatanaNativeViews(const void* scene) noexcept;
 std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePackage& frame) noexcept;
 std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& pair) noexcept;
 
-// The recorder has enqueued both eye writes (and optional transparent HUD) and
-// retained their final resources. The Katana Present callback will close the
-// corresponding OpenXR frame.
+// The recorder has enqueued both eye writes (and optional dual-background HUD
+// pair: [0] = black bg, [1] = gray bg) and retained their final resources.
+// The Katana Present callback will close the corresponding OpenXR frame.
 bool PublishKatanaStereoEyes(const KatanaNativeViewPair& pair,
                              const std::array<KatanaEyeOutput, 2>& outputs,
-                             const KatanaEyeOutput& hud = {}) noexcept;
+                             const std::array<KatanaEyeOutput, 2>& hud = {}) noexcept;
 #endif
 
 }

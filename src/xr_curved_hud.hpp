@@ -11,10 +11,17 @@ namespace dwvr {
 
 struct CurvedHudParams {
     float distanceMeters{2.0f};         // Distance from head center to cylinder center
-    float arcWidthMeters{2.48f};        // Arc width (~69.5 deg horizontal FOV at 2.0 m)
-    float heightMeters{1.395f};         // Exact 16:9 height (2.48 / 1.395 = 16 / 9)
-    float cylinderRadiusMeters{2.80f};  // Gentle inward wrap (~0.27 m at left/right edges)
+    float arcWidthMeters{3.36f};        // Arc width (+35.5% > +1/3 over 2.48 m; ~93.2 deg H FOV, +34.3% angle)
+    float heightMeters{2.52f};          // Exact 4:3 height (3.36 / 2.52 = 4 / 3; ~64.4 deg V FOV)
+    float cylinderRadiusMeters{2.65f};  // Gentle inward wrap (~0.51 m at left/right edges)
 };
+
+// Recovers premultiplied RGB + opacity coverage (outRgba[0..3]) from a pair of
+// identical 2D HUD renders captured over opaque black (0xFF000000) and opaque
+// mid-gray (0xFF808080, 128/255). Matches the GPU pixel shader exactly.
+std::array<float, 4> RecoverDualBackgroundHudSample(const std::array<float, 3>& blackSrgb,
+                                                    const std::array<float, 3>& graySrgb,
+                                                    bool convertSrgbToLinear) noexcept;
 
 struct CurvedHudConstants {
     std::array<float, 4> vpRow0{};
@@ -46,14 +53,15 @@ class XrCurvedHud {
 public:
     bool Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetFormat, UINT commandSlots);
 
-    // Draws the transparent 2D HUD onto `destination` (already in RENDER_TARGET
-    // state) using a 64-column tessellated curved cylinder mesh. Restores
-    // `hudTexture` to `hudState` before returning.
+    // Draws the dual-background matted 2D HUD onto `destination` (already in
+    // RENDER_TARGET state) using a 64-column tessellated curved cylinder mesh.
+    // Restores both HUD textures to their original states before returning.
     bool Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
-                ID3D12Resource* destination, ID3D12Resource* hudTexture,
-                D3D12_RESOURCE_STATES hudState, const XrPosef& anchor,
-                const std::array<XrView, 2>& views, std::uint32_t eyeIndex,
-                const CurvedHudParams& params = {});
+                ID3D12Resource* destination,
+                ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState,
+                const XrPosef& anchor, const std::array<XrView, 2>& views,
+                std::uint32_t eyeIndex, const CurvedHudParams& params = {});
 
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;

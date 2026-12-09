@@ -78,6 +78,15 @@ public:
                                                const std::array<XrView, 2>& eyes,
                                                float unitsPerMeter) noexcept;
 
+    // Applies only per-eye view displacement while preserving the camera's
+    // authored projection (p._11/p._22/fov/aspect) with zero optical offset.
+    // Used for screen-edge VFX cameras (views[1]/views[7]) so border effects
+    // stay on the perimeter of the VR FOV instead of shrinking into the center.
+    static std::optional<KatanaEyeCameras> BuildPreservingProjection(std::span<const std::byte> nativeCamera,
+                                                                     const XrPosef& anchor,
+                                                                     const std::array<XrView, 2>& eyes,
+                                                                     float unitsPerMeter) noexcept;
+
     // Apply only the optical fields to the engine's own camera storage.
     bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;
     bool MatchesView(std::size_t eye, std::span<const std::byte> view) const noexcept;
@@ -136,10 +145,26 @@ bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<std::byte, 64> outAffineBytes,
                                     std::array<float, 3>* outPlaneCenter = nullptr) noexcept;
 
+// Constant angular scale for #328 world-space overhead unit UI billboards and
+// their head-aligned fallback plane so apparent size never jumps across
+// battle or overworld map distances.
+inline constexpr float kKatanaOverheadTanHalfY = 0.38f;
+inline constexpr float kKatanaOverheadCanvasAspect = 16.0f / 9.0f;
+
+// Builds a row-vector 4x4 affine matrix mapping Katana StaticScreenLayout canvas
+// space onto a roll-free upright plane facing the player's current HMD head pose
+// at `distanceMeters`, used as the angular-size-matched fallback for #328.
+bool BuildKatanaHeadAlignedPlaneTransform(std::span<const std::byte, 64> vpOrigBytes,
+                                          std::span<const std::byte, 64> headToWorldBytes,
+                                          float unitsPerMeter, float distanceMeters,
+                                          float widthMeters, float heightMeters,
+                                          std::span<std::byte, 64> outAffineBytes,
+                                          std::array<float, 3>* outPlaneCenter = nullptr) noexcept;
+
 // Builds a row-vector 4x4 affine matrix mapping a unit's overhead UI cluster
 // (centered at canvas NDC pivotNdcX/Y) directly into 3D world space at worldPos
-// using a roll-free upright head-facing basis, preserving 16:9 glyph/bar proportions
-// for both Mode 1 Ortho and Mode 0 Perspective VP_orig.
+// using a roll-free upright head-facing basis, preserving constant angular scale
+// and 16:9 glyph/bar proportions across all battle and overworld distances.
 bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigBytes,
                                         float pivotNdcX, float pivotNdcY,
                                         const std::array<float, 3>& worldPos,

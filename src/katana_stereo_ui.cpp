@@ -6,12 +6,16 @@
 #include "log.hpp"
 
 #include <Windows.h>
+#include <safetyhook.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <span>
 
 namespace dwvr::stock_stereo_detail {
@@ -20,14 +24,19 @@ namespace {
 constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
 static_assert(kUnitsPerMeter > 0.0f);
 
-constexpr float kHudDistanceMeters = 2.0f;
-constexpr float kHudWidthMeters = 2.48f;
-constexpr float kHudHeightMeters = 1.395f;
-constexpr float kOverheadNudgeTowardHeadMeters = 0.18f;
-constexpr ULONGLONG kOverheadMarkerTtlMs = 100;
+constexpr float kOverheadFallbackDistanceMeters = 2.5f;
+constexpr float kOverheadFallbackHeightMeters =
+    2.0f * kOverheadFallbackDistanceMeters * kKatanaOverheadTanHalfY;
+constexpr float kOverheadFallbackWidthMeters =
+    kOverheadFallbackHeightMeters * kKatanaOverheadCanvasAspect;
+constexpr float kOverheadMinNudgeMeters = 0.18f;
+constexpr float kOverheadMaxNudgeMeters = 3.0f;
+constexpr ULONGLONG kOverheadMarkerTtlMs = 200;
+constexpr std::size_t kMaxOverheadMarkers = 512;
 
 constexpr std::size_t kSslUploadWorldMatRva = 0x9040a0;
 constexpr std::size_t kHdrOutputMode3Rva = 0x1cadd8c;
+constexpr std::size_t kSslDispatchRva = 0x1eee600;
 constexpr std::size_t kSslViewIdRva = 0x1fe3556;
 constexpr std::size_t kSslUploadVpRva = 0x2261983;
 constexpr std::size_t kSslDrawBatchMainRva = 0x27f6fec;
@@ -36,6 +45,12 @@ constexpr std::size_t kSslDrawBatchRva = 0x27fa07c;
 constexpr std::size_t kSslUploadMat1Rva = 0x27fb802;
 constexpr std::size_t kWorldToScreenRva = 0x184fdf0;
 
+constexpr std::size_t kWriterScissorEnableOffset = 0x2b09;
+constexpr std::size_t kWriterRingBeginOffset = 0x4070;
+constexpr std::size_t kWriterRingEndOffset = 0x4078;
+constexpr std::size_t kWriterCursorOffset = 0x4080;
+constexpr std::uint32_t kDisableScissorOpcode = 0x00000014u;
+
 constexpr std::uintptr_t kSslSetRootCamReturnRva = 0x27f1f86;
 constexpr std::uintptr_t kSslRenderRootReturnRva = 0x27f2ea7;
 constexpr std::uintptr_t kSslDrawListReturnRva = 0x27f3b6f;
@@ -43,6 +58,11 @@ constexpr std::uintptr_t kSslSubPopReturnRva = 0x27f5fb1;
 
 constexpr std::uintptr_t kW2sDrawPriorityReturnRva = 0x1defeb;
 constexpr std::uintptr_t kW2sOverheadFeetReturnRva = 0x17e88d0;
+
+constexpr std::uint8_t kSslDispatchBytes[]{
+    0x48, 0x89, 0x5c, 0x24, 0x10, 0x4c, 0x89, 0x4c,
+    0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41,
+};
 
 constexpr std::uint8_t kHdrOutputMode3Bytes[]{
     0x0f, 0xb6, 0xca, 0x83, 0xe9, 0x01, 0x0f, 0x84,
@@ -108,18 +128,100 @@ struct StereoUiPass {
     std::array<std::byte, 64> hudAffine{};
     std::array<float, 3> hudPlaneCenter{};
     std::array<std::byte, 64> lastBlurElemMat{};
-    std::array<OverheadMarker, 128> rawMarkers{};
-    std::array<PassOverheadMarker, 128> markers{};
+    std::array<OverheadMarker, kMaxOverheadMarkers> rawMarkers{};
+    std::array<PassOverheadMarker, kMaxOverheadMarkers> markers{};
     std::size_t markerCount{};
 };
 
+using SslDispatchFn = int (*)(void*, void*, std::uint32_t, void*, std::uint32_t);
+std::atomic<SslDispatchFn> originalSslDispatch{};
+
 SRWLOCK markerLock = SRWLOCK_INIT;
-std::array<OverheadMarker, 256> sharedMarkers{};
-std::size_t nextMarkerSlot{};
+std::array<OverheadMarker, kMaxOverheadMarkers> sharedMarkers{};
 
 thread_local StereoUiPass uiPass{};
+thread_local std::uint64_t tlFrameSnapshotSerial{};
+thread_local std::array<OverheadMarker, kMaxOverheadMarkers> tlFrameSnapshotMarkers{};
+thread_local std::size_t tlFrameSnapshotCount{};
 thread_local alignas(16) std::array<std::byte, 64> tlEyeViewProj{};
 thread_local alignas(16) std::array<std::byte, 64> tlWorldElemMat{};
+
+void DisableWriterScissorForClear(void* writer) noexcept {
+    if (!writer || Read<std::uint8_t>(writer, kWriterScissorEnableOffset) == 0u) {
+        return;
+    }
+    const auto begin = Read<std::uintptr_t>(writer, kWriterRingBeginOffset);
+    const auto end = Read<std::uintptr_t>(writer, kWriterRingEndOffset);
+    const auto cursor = Read<std::uintptr_t>(writer, kWriterCursorOffset);
+    if (!begin || cursor < begin || end < cursor || end - cursor < sizeof(std::uint32_t) ||
+        cursor % alignof(std::uint32_t) != 0) {
+        return;
+    }
+    constexpr std::uint8_t kDisabled = 0u;
+    std::memcpy(static_cast<std::byte*>(writer) + kWriterScissorEnableOffset, &kDisabled, sizeof(kDisabled));
+    std::memcpy(reinterpret_cast<void*>(cursor), &kDisableScissorOpcode, sizeof(kDisableScissorOpcode));
+    const auto nextCursor = cursor + sizeof(std::uint32_t);
+    std::memcpy(static_cast<std::byte*>(writer) + kWriterCursorOffset, &nextCursor, sizeof(nextCursor));
+}
+
+int HookSslDispatch(void* package, void* renderMgr, std::uint32_t viewId, void* param4,
+                    std::uint32_t isDepthTested) noexcept {
+    const auto orig = originalSslDispatch.load(std::memory_order_acquire);
+    if (!orig) {
+        return 0;
+    }
+    auto& work = recording;
+    const bool captureDualHud =
+        ready.load(std::memory_order_acquire) && work.pair && work.slot == 0u && work.colorEyes == 1u &&
+        !work.hudCaptured && isDepthTested == 0u && package == work.scene.package && work.writer &&
+        work.context && gameImage;
+    if (!captureDualHud) {
+        return orig(package, renderMgr, viewId, param4, isDepthTested);
+    }
+
+    const auto startColor = GetColorBinding(work.writer);
+    if (!startColor || startColor->depth != work.base.depth || startColor->surface != work.base.surface) {
+        return orig(package, renderMgr, viewId, param4, isDepthTested);
+    }
+
+    using ClearFn = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
+    const auto clearBindings =
+        reinterpret_cast<ClearFn>(const_cast<std::byte*>(gameImage) + kClearBindings);
+
+    // Pass 1: Clear work.base.surface to opaque black (0xFF000000: RGB=0, A=1.0)
+    // and execute #334 with 100% stock Katana PSOs and RT0.A alpha masks.
+    DisableWriterScissorForClear(work.writer);
+    const bool clearedBlack = clearBindings(work.context, 0x0fu, 0xff000000u, 1.0f, 0u);
+    const int result = orig(package, renderMgr, viewId, param4, isDepthTested);
+    if (!clearedBlack) {
+        return result;
+    }
+    const auto afterBlackColor = GetColorBinding(work.writer);
+    if (!afterBlackColor || afterBlackColor->depth != work.base.depth ||
+        afterBlackColor->surface != work.base.surface) {
+        return result;
+    }
+    if (!MarkKatanaHudCapturePass(*work.pair, 0u, work.writer, work.base.surface)) {
+        return result;
+    }
+
+    // Pass 2: Clear work.base.surface to opaque mid-gray (0xFF808080: RGB=128/255, A=1.0)
+    // and execute the exact same #334 draw list unmodified for exact difference matting.
+    DisableWriterScissorForClear(work.writer);
+    if (clearBindings(work.context, 0x0fu, 0xff808080u, 1.0f, 0u)) {
+        orig(package, renderMgr, viewId, param4, isDepthTested);
+        const auto afterGrayColor = GetColorBinding(work.writer);
+        if (afterGrayColor && afterGrayColor->depth == work.base.depth &&
+            afterGrayColor->surface == work.base.surface &&
+            MarkKatanaHudCapturePass(*work.pair, 1u, work.writer, work.base.surface)) {
+            work.hudCaptured = true;
+            if (FirstReport(Stage::TransparentHudCaptureActive)) {
+                Log("Katana enabled lossless dual-background (black/gray) 2D #334 HUD capture for curved 4:3 VR composition.");
+            }
+        }
+    }
+    return result;
+}
 
 bool SameColorBinding(const ColorBinding& a, const ColorBinding& b) noexcept {
     return a.depth == b.depth && a.surface == b.surface;
@@ -168,10 +270,15 @@ bool IsOverheadAnchorReturn(std::uintptr_t returnRva) noexcept {
 
 void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, float ndcY) noexcept {
     const auto now = GetTickCount64();
-    constexpr float kDedupRadiusUnitsSq = 100.0f;  // 10 cm at 100 units/m
+    constexpr float kDedupRadiusUnitsSq = 2500.0f;  // 50 cm at 100 units/m
     AcquireSRWLockExclusive(&markerLock);
-    for (auto& entry : sharedMarkers) {
-        if (entry.tickMs != 0 && now - entry.tickMs <= kOverheadMarkerTtlMs) {
+    std::size_t fallbackSlot = 0;
+    ULONGLONG oldestTick = UINT64_MAX;
+    bool foundFree = false;
+    for (std::size_t i = 0; i < sharedMarkers.size(); ++i) {
+        auto& entry = sharedMarkers[i];
+        const bool alive = entry.tickMs != 0 && now - entry.tickMs <= kOverheadMarkerTtlMs;
+        if (alive) {
             const float dx = entry.worldPos[0] - worldPos[0];
             const float dy = entry.worldPos[1] - worldPos[1];
             const float dz = entry.worldPos[2] - worldPos[2];
@@ -180,10 +287,16 @@ void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, floa
                 ReleaseSRWLockExclusive(&markerLock);
                 return;
             }
+            if (!foundFree && entry.tickMs < oldestTick) {
+                oldestTick = entry.tickMs;
+                fallbackSlot = i;
+            }
+        } else if (!foundFree) {
+            foundFree = true;
+            fallbackSlot = i;
         }
     }
-    sharedMarkers[nextMarkerSlot] = {worldPos, ndcX, ndcY, now};
-    nextMarkerSlot = (nextMarkerSlot + 1) % sharedMarkers.size();
+    sharedMarkers[fallbackSlot] = {worldPos, ndcX, ndcY, now};
     ReleaseSRWLockExclusive(&markerLock);
 }
 
@@ -283,26 +396,10 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
 
     // Flag != 0 (#328 StaticScreenLayout) is the hardware depth-tested bucket
     // for 3D-anchored overhead unit UI inside the 5K stereo scene.
-    // Flag == 0 (#334 StaticScreenLayout) is ALL regular 2D HUD and menus.
+    // Flag == 0 (#334 StaticScreenLayout) is ALL regular 2D HUD and menus,
+    // captured via lossless dual-background matting inside HookSslDispatch.
     const bool isDepthTestedPass = ctx.rsi && (ReadAt<std::uint32_t>(ctx.rsi + 0x134) & 0x0Fu) != 0u;
     if (!isDepthTestedPass) {
-        // Left Eye (#334): clear the base surface to transparent RGBA (0,0,0,0)
-        // and let #334 draw 100% natively in 2D with RT0 coverage remapping.
-        // Right Eye (#334): draws normally onto the right-eye desktop mirror.
-        if (work.slot == 0u && work.colorEyes == 1u && !work.hudCaptureOpen && gameImage && work.writer) {
-            const auto color = GetColorBinding(work.writer);
-            if (color && color->depth == work.base.depth && color->surface == work.base.surface) {
-                using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
-                const bool cleared = reinterpret_cast<Clear>(const_cast<std::byte*>(gameImage) + kClearBindings)(
-                    work.context, 0x0fu, 0x00000000u, 1.0f, 0u);
-                if (cleared && MarkKatanaHudCaptureBegin(*work.pair, work.writer, work.base.surface)) {
-                    work.hudCaptureOpen = true;
-                    if (FirstReport(Stage::TransparentHudCaptureActive)) {
-                        Log("Katana enabled unified transparent 2D #334 HUD capture for curved 3D VR composition.");
-                    }
-                }
-            }
-        }
         return;
     }
 
@@ -329,7 +426,17 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     std::memcpy(uiPass.eyeViewProj.data(), eyeViewObj + 0x100, uiPass.eyeViewProj.size());
     uiPass.eye = eye;
     uiPass.isDepthTestedPass = true;
-    uiPass.markerCount = SnapshotOverheadMarkers(uiPass.rawMarkers);
+    // Lock ONE marker snapshot per stereo frame so Left (slot 0) and Right
+    // (slot 6) always match identical 3D unit overhead positions with zero flicker.
+    const auto frameSerial = work.pair->frameSerial;
+    if (eye == 0u || frameSerial == 0u || tlFrameSnapshotSerial != frameSerial) {
+        tlFrameSnapshotCount = SnapshotOverheadMarkers(tlFrameSnapshotMarkers);
+        tlFrameSnapshotSerial = frameSerial;
+    }
+    uiPass.markerCount = tlFrameSnapshotCount;
+    for (std::size_t i = 0; i < uiPass.markerCount; ++i) {
+        uiPass.rawMarkers[i] = tlFrameSnapshotMarkers[i];
+    }
     uiPass.active = true;
 }
 
@@ -364,20 +471,29 @@ void OverrideStaticScreenLayoutViewProj(SafetyHookContext& ctx) noexcept {
         std::array<float, 16> vpF{};
         std::memcpy(vpF.data(), uiPass.vpOrig.data(), sizeof(vpF));
         uiPass.vpOrigRefW = vpF[15];
-        if (!BuildKatanaInSceneHudTransform(uiPass.vpOrig, uiPass.anchorView, uiPass.headToWorld,
-                                            kUnitsPerMeter, kHudDistanceMeters, kHudWidthMeters,
-                                            kHudHeightMeters, uiPass.hudAffine, &uiPass.hudPlaneCenter)) {
+        if (!BuildKatanaHeadAlignedPlaneTransform(uiPass.vpOrig, uiPass.headToWorld, kUnitsPerMeter,
+                                                  kOverheadFallbackDistanceMeters, kOverheadFallbackWidthMeters,
+                                                  kOverheadFallbackHeightMeters, uiPass.hudAffine,
+                                                  &uiPass.hudPlaneCenter)) {
             uiPass.hasVpOrig = false;
             return;
         }
+        std::array<float, 16> headF{};
+        std::memcpy(headF.data(), uiPass.headToWorld.data(), sizeof(headF));
         for (std::size_t i = 0; i < uiPass.markerCount; ++i) {
             const auto& raw = uiPass.rawMarkers[i];
             auto& baked = uiPass.markers[i];
             baked.ndcX = raw.ndcX;
             baked.ndcY = raw.ndcY;
+            const float dx = raw.worldPos[0] - headF[12];
+            const float dy = raw.worldPos[1] - headF[13];
+            const float dz = raw.worldPos[2] - headF[14];
+            const float distMeters = std::sqrt(dx * dx + dy * dy + dz * dz) / kUnitsPerMeter;
+            const float nudgeMeters =
+                std::clamp(distMeters * 0.02f, kOverheadMinNudgeMeters, kOverheadMaxNudgeMeters);
             baked.valid = BuildKatanaWorldBillboardTransform(
                 uiPass.vpOrig, raw.ndcX, raw.ndcY, raw.worldPos, uiPass.headToWorld,
-                kUnitsPerMeter, kOverheadNudgeTowardHeadMeters, baked.billboardAffine, &baked.pivotOrigin);
+                kUnitsPerMeter, nudgeMeters, baked.billboardAffine, &baked.pivotOrigin);
         }
         uiPass.hasVpOrig = true;
     }
@@ -526,6 +642,38 @@ constexpr std::array kStereoUiSites{
 
 void ClearKatanaStereoUiPass() noexcept {
     uiPass = {};
+}
+
+bool InstallKatanaStereoUiInlineHooks(HMODULE game) noexcept {
+    if (!game) {
+        return false;
+    }
+    if (originalSslDispatch.load(std::memory_order_acquire) != nullptr) {
+        return true;
+    }
+    auto* image = reinterpret_cast<std::byte*>(game);
+    if (std::memcmp(image + kSslDispatchRva, kSslDispatchBytes, sizeof(kSslDispatchBytes)) != 0) {
+        Log("Katana dual-background HUD hook skipped due to different instructions at SSL_Dispatch.");
+        return false;
+    }
+    try {
+        auto hook = std::make_unique<SafetyHookInline>(safetyhook::create_inline(
+            image + kSslDispatchRva, &HookSslDispatch, SafetyHookInline::StartDisabled));
+        if (!*hook) {
+            return false;
+        }
+        originalSslDispatch.store(hook->original<SslDispatchFn>(), std::memory_order_release);
+        if (!hook->enable()) {
+            originalSslDispatch.store(nullptr, std::memory_order_release);
+            return false;
+        }
+        hook.release();
+        Log("Installed Katana dual-background (black/gray) 2D #334 HUD matting hook.");
+        return true;
+    } catch (...) {
+        originalSslDispatch.store(nullptr, std::memory_order_release);
+        return false;
+    }
 }
 
 std::span<const Site> GetKatanaStereoUiSites() noexcept {

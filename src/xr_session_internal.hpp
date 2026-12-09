@@ -205,13 +205,16 @@ struct XrSession::Impl {
         xr_detail::ComPtr<ID3D12CommandAllocator> allocator;
         xr_detail::ComPtr<ID3D12GraphicsCommandList> list;
         xr_detail::ComPtr<ID3D12Resource> source;
-        xr_detail::ComPtr<ID3D12Resource> hudSource;
+        xr_detail::ComPtr<ID3D12Resource> hudBlackSource;
+        xr_detail::ComPtr<ID3D12Resource> hudGraySource;
         std::uint64_t fenceValue{};
     };
 
     struct HudDrawArgs {
-        ID3D12Resource* resource{};
-        D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+        ID3D12Resource* blackResource{};
+        ID3D12Resource* grayResource{};
+        D3D12_RESOURCE_STATES blackState{D3D12_RESOURCE_STATE_COMMON};
+        D3D12_RESOURCE_STATES grayState{D3D12_RESOURCE_STATE_COMMON};
         XrPosef anchor{};
         std::array<XrView, 2> views{};
         std::uint32_t eyeIndex{};
