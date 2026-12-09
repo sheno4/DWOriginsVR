@@ -119,9 +119,11 @@ void PrepareCamera(SafetyHookContext& context) noexcept {
     if (request.phase == Phase::Armed && GetTickCount64() <= request.deadline) {
         // The recorded gameplay family uses this far plane. The menu and the
         // fixed auxiliary cameras in the same run used different values.
+        float nearPlane = 0.0f;
         float farPlane = 0.0f;
+        std::memcpy(&nearPlane, camera + (cameraFarOffset - sizeof(float)), sizeof(nearPlane));
         std::memcpy(&farPlane, camera + cameraFarOffset, sizeof(farPlane));
-        if (farPlane == 250000.0f) {
+        if (IsKatanaGameplayDepthRange(nearPlane, farPlane)) {
             const bool isLeft = request.frame.eye == 0;
             if (isLeft) {
                 std::memcpy(request.basis.data(), camera, request.basis.size());

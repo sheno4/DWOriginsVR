@@ -31,6 +31,8 @@ inline constexpr std::size_t kSceneOlderCameraHistory = 0x1c2a0;
 inline constexpr std::size_t kPackageCameraHistory = 0x950;
 inline constexpr std::size_t kPackageOlderCameraHistory = 0x3350;
 inline constexpr std::size_t kStaticTerrainVtable = 0x353ebb0;
+inline constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
+static_assert(kUnitsPerMeter > 0.0f);
 
 using TrackingClock = std::chrono::steady_clock;
 inline constexpr auto kMaxTrackingAge = std::chrono::milliseconds(250);
@@ -72,11 +74,17 @@ struct Job {
 enum class RegistrationStage : std::uint32_t {
     PlaceableRegistration,
     WorldRegistration,
+    WorldPostHiddenRegistration,
     WorldOpacityParity,
     StaticTerrainRegistration,
     SceneLightRegistration,
     SceneSubmitRegistration,
     FrustumCheckRegistration,
+    ShadowMaskRegistration,
+    OldEffectMergeMask,
+    ViewLightBuildSynced,
+    HeadCullingFrustum,
+    HeadCullingSoldiers,
     RightHiddenMaskCleared,
     RightEffectsRegistration,
 };
@@ -113,6 +121,7 @@ void MarkInFlightStereoPackage(std::uintptr_t scene, std::uintptr_t package) noe
 void ClearInFlightStereoPackage(std::uintptr_t package) noexcept;
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept;
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept;
+bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept;
 bool FirstRegistrationReport(RegistrationStage stage) noexcept;
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,

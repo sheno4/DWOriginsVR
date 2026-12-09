@@ -29,9 +29,13 @@ inline constexpr auto kBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 inline constexpr auto kRetryDelay = std::chrono::seconds(2);
 inline constexpr XrDuration kMaxImageWait = 5'000'000;
 inline constexpr XrDuration kMaxCachedAge = 60'000'000;
-inline constexpr float kMenuDistanceMeters = 1.4f;
-inline constexpr float kMenuMaxWidthMeters = 1.6f;
-inline constexpr float kMenuMaxHeightMeters = 0.95f;
+inline constexpr XrDuration kMaxStereoReprojectAge = 250'000'000;
+inline constexpr float kMenuDistanceMeters = 1.8f;
+inline constexpr float kMenuMaxWidthMeters = 2.0f;
+inline constexpr float kMenuMaxHeightMeters = 1.15f;
+inline constexpr float kUiDistanceMeters = 1.8f;
+inline constexpr float kUiMaxWidthMeters = 2.1f;
+inline constexpr float kUiMaxHeightMeters = 1.2f;
 inline constexpr XrViewStateFlags kValidViews =
     XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
 inline constexpr XrSpaceLocationFlags kValidLocation =
@@ -86,6 +90,30 @@ inline bool HasEyeDimensions(const D3D12_RESOURCE_DESC& desc, const XrExtent2Di&
     return extent.width > 0 && extent.height > 0 &&
            HasCopyDimensions(desc, static_cast<std::uint32_t>(extent.width),
                              static_cast<std::uint32_t>(extent.height));
+}
+
+inline bool HasAcceptedEyeDimensions(const D3D12_RESOURCE_DESC& desc, const XrExtent2Di& eyeExtent,
+                                     std::uint32_t desktopWidth, std::uint32_t desktopHeight) {
+    if (HasEyeDimensions(desc, eyeExtent) || HasCopyDimensions(desc, desktopWidth, desktopHeight)) {
+        return true;
+    }
+    const auto aligned = ComputeXrRenderExtent(eyeExtent);
+    return aligned.width > 0 && aligned.height > 0 && HasEyeDimensions(desc, aligned);
+}
+
+inline bool HasValidRenderDimensions(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           desc.Width > 0 && desc.Width <= 4096 && desc.Height > 0 && desc.Height <= 4096 &&
+           desc.DepthOrArraySize == 1 && desc.MipLevels == 1 &&
+           desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
+}
+
+inline bool CompatibleColorFormat(DXGI_FORMAT candidate, DXGI_FORMAT configured) {
+    if (candidate == configured) {
+        return true;
+    }
+    const auto candFamily = TypelessFormat(candidate);
+    return candFamily != DXGI_FORMAT_UNKNOWN && candFamily == TypelessFormat(configured);
 }
 
 inline ComPtr<IUnknown> ComIdentity(IUnknown* object) {
@@ -188,6 +216,7 @@ struct XrSession::Impl {
     XrSpace viewSpace{XR_NULL_HANDLE};
     std::array<StereoPair, 2> stereoPairs;
     Swapchain menuSwapchain;
+    Swapchain uiSwapchain;
     std::optional<std::size_t> displayedPair;
     std::optional<IncompletePair> incompletePair;
     Mode mode{Mode::None};
@@ -202,6 +231,7 @@ struct XrSession::Impl {
     bool loggedStereo{};
     bool loggedSymmetricCrop{};
     bool loggedMenu{};
+    bool loggedUiOverlay{};
     std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
@@ -209,8 +239,8 @@ struct XrSession::Impl {
     std::optional<StereoFrame> pendingStereo;
     std::uint64_t trackingOrigin{};
 
-    // Three in-flight stereo pairs, with one command slot per eye.
-    std::array<CopyCommands, 6> copies;
+    // Three in-flight stereo frames, with command slots for left eye, right eye, and UI overlay.
+    std::array<CopyCommands, 9> copies;
     xr_detail::ComPtr<ID3D12Fence> fence;
     std::uint64_t lastFence{};
     bool signalFailed{};
@@ -247,23 +277,27 @@ struct XrSession::Impl {
     bool PrepareStereoSubmission();
     std::optional<XrExtent2Di> GetMenuExtent();
     bool PrepareMenuSubmission();
+    bool PrepareUiSubmission();
     void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                        const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing);
-    bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu);
+                        const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
+                        const EyeRenderSource* uiOverlay = nullptr,
+                        const XrPosef* uiAnchor = nullptr);
+    bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,
+                      const XrPosef* menuAnchor = nullptr);
     bool MatchesPendingStereoFrame(const StereoFrame& frame) const;
     bool HasUnchangedStereoFrame(const StereoFrame& frame) const;
     bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
-    bool FinishFrame(const StereoPair* pair = nullptr, const XrCompositionLayerQuad* menu = nullptr);
+    bool FinishFrame(const StereoPair* pair = nullptr, const XrCompositionLayerQuad* quad = nullptr);
     bool CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
                  D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect = {});
     bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
                             D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                            const XrBlitUvRect& uvRect = {});
-    std::array<CopyCommands*, 2> GetReadyCopies();
+                            const XrBlitUvRect& uvRect = {}, XrBlitMode blitMode = XrBlitMode::Opaque);
+    std::array<CopyCommands*, 3> GetReadyCopies();
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
                    D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                   const XrBlitUvRect& uvRect = {});
+                   const XrBlitUvRect& uvRect = {}, XrBlitMode blitMode = XrBlitMode::Opaque);
     void ClearHistory();
     const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };

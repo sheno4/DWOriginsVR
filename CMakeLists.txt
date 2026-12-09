@@ -100,6 +100,7 @@ if(DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT)
         src/katana_stereo_sky.cpp
         src/katana_stock_stereo.cpp
         src/katana_view_handoff.cpp
+        src/katana_xr_resolution.cpp
         src/native_stereo_session.cpp
     )
 endif()

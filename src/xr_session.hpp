@@ -84,16 +84,20 @@ public:
 
     // Ends the active OpenXR frame using sources rendered for a pipelined
     // StereoFrame sample (supplying its exact rendered eye poses and FOVs).
+    // An optional gameplay HUD overlay is composited as Layer 1 fixed straight ahead.
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                         const std::array<EyeRenderSource, 2>& sources,
-                        bool repeatOnMissing = false);
+                        bool repeatOnMissing = false,
+                        const EyeRenderSource* uiOverlay = nullptr,
+                        const XrPosef* uiAnchor = nullptr);
 
-    // End the tracked frame with a head-locked menu using the final game
-    // back buffer in PRESENT state on the bound queue. A successful copy
-    // releases the buffer before returning so DXGI can replace the chain.
-    // A null source ends the frame without submitting a layer.
+    // End the tracked frame with a fixed straight-ahead menu panel in localSpace
+    // using the final game back buffer in PRESENT state on the bound queue.
+    // A successful copy releases the buffer before returning so DXGI can replace
+    // the chain. A null source ends the frame without submitting a layer.
     // True means OpenXR accepted the menu layer.
-    bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu);
+    bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,
+                      const XrPosef* menuAnchor = nullptr);
 
     void DiscardStereoHistory();
     void InvalidateSource();

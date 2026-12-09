@@ -4,6 +4,7 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,11 @@ VertexOutput vertexMain(uint vertex : SV_VertexID) {
 float4 pixelMain(VertexOutput input) : SV_Target {
     return sourceImage.SampleLevel(linearClamp, uvRect.xy + input.uv * uvRect.zw, 0);
 }
+
+float4 pixelMainUi(VertexOutput input) : SV_Target {
+    float4 s = sourceImage.SampleLevel(linearClamp, uvRect.xy + input.uv * uvRect.zw, 0);
+    return float4(s.rgb, saturate(1.0 - s.a));
+}
 )hlsl";
 
 bool Check(HRESULT result, const char* operation) {
@@ -70,8 +76,9 @@ bool Compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& code) {
     return false;
 }
 
-bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
-                    ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline) {
+bool CreatePipelines(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
+                     ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline,
+                     ComPtr<ID3D12PipelineState>& uiPipeline) {
     D3D12_DESCRIPTOR_RANGE range{};
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = 1;
@@ -114,7 +121,9 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
 
     ComPtr<ID3DBlob> vertex;
     ComPtr<ID3DBlob> pixel;
-    if (!Compile("vertexMain", "vs_5_0", vertex) || !Compile("pixelMain", "ps_5_0", pixel)) {
+    ComPtr<ID3DBlob> pixelUi;
+    if (!Compile("vertexMain", "vs_5_0", vertex) || !Compile("pixelMain", "ps_5_0", pixel) ||
+        !Compile("pixelMainUi", "ps_5_0", pixelUi)) {
         return false;
     }
 
@@ -148,8 +157,28 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
     info.DepthStencilState.FrontFace = stencil;
     info.DepthStencilState.BackFace = stencil;
 
-    return Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(pipeline.GetAddressOf())),
-                 "CreateGraphicsPipelineState");
+    if (!Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(pipeline.GetAddressOf())),
+               "CreateGraphicsPipelineState(Opaque)")) {
+        return false;
+    }
+    info.PS = {pixelUi->GetBufferPointer(), pixelUi->GetBufferSize()};
+    return Check(device->CreateGraphicsPipelineState(&info, IID_PPV_ARGS(uiPipeline.GetAddressOf())),
+                 "CreateGraphicsPipelineState(UiTransmittance)");
+}
+
+DXGI_FORMAT ResolveSrvFormat(DXGI_FORMAT storageFormat, DXGI_FORMAT fallbackView) noexcept {
+    switch (storageFormat) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        default:
+            return fallbackView != DXGI_FORMAT_UNKNOWN ? fallbackView : storageFormat;
+    }
 }
 
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
@@ -203,18 +232,75 @@ XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept {
     return rect;
 }
 
-bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceStorage,
-                        DXGI_FORMAT sourceView, DXGI_FORMAT target, UINT width, UINT height,
-                        UINT commandSlots) {
-    device_ = device;
-    target_ = target;
-    if (!CreatePipeline(device, nodeMask, target, rootSignature_, pipeline_)) {
+XrPosef ComputeFixedUiQuadPose(const XrPosef& anchor, float distanceMeters) noexcept {
+    const float qx = anchor.orientation.x;
+    const float qy = anchor.orientation.y;
+    const float qz = anchor.orientation.z;
+    const float qw = anchor.orientation.w;
+    float fx = 0.0f;
+    float fz = -1.0f;
+    if (std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qz) && std::isfinite(qw)) {
+        const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (normSq > 1.0e-6f) {
+            const float invNorm = 1.0f / std::sqrt(normSq);
+            const float nx = qx * invNorm;
+            const float ny = qy * invNorm;
+            const float nz = qz * invNorm;
+            const float nw = qw * invNorm;
+            // Local forward (0, 0, -1) rotated by anchor orientation, projected onto XZ.
+            const float rx = -2.0f * (nx * nz + nw * ny);
+            const float rz = -(1.0f - 2.0f * (nx * nx + ny * ny));
+            const float horizLen = std::hypot(rx, rz);
+            if (std::isfinite(horizLen) && horizLen > 1.0e-4f) {
+                fx = rx / horizLen;
+                fz = rz / horizLen;
+            }
+        }
+    }
+    const float yaw = std::atan2(-fx, -fz);
+    const float halfYaw = 0.5f * yaw;
+    const float dist = (std::isfinite(distanceMeters) && distanceMeters > 0.1f) ? distanceMeters : 2.0f;
+    const float px = std::isfinite(anchor.position.x) ? anchor.position.x : 0.0f;
+    const float py = std::isfinite(anchor.position.y) ? anchor.position.y : 0.0f;
+    const float pz = std::isfinite(anchor.position.z) ? anchor.position.z : 0.0f;
+    return {
+        {0.0f, std::sin(halfYaw), 0.0f, std::cos(halfYaw)},
+        {px + fx * dist, py, pz + fz * dist},
+    };
+}
+
+XrExtent2Di ComputeXrRenderExtent(const XrExtent2Di& recommended, std::uint32_t maxWidth,
+                                  std::uint32_t maxHeight) noexcept {
+    if (recommended.width <= 0 || recommended.height <= 0) {
+        return {0, 0};
+    }
+    static constexpr std::uint32_t kMinExtent = 640;
+    static constexpr std::uint32_t kHardMaxExtent = 4096;
+    const auto alignAndClamp = [](std::int32_t value, std::uint32_t maxDim) noexcept -> std::int32_t {
+        const std::uint32_t cap = std::min(maxDim, kHardMaxExtent) & ~7u;
+        const std::uint32_t upper = cap >= kMinExtent ? cap : kMinExtent;
+        const auto raw = static_cast<std::uint32_t>(value);
+        const std::uint32_t clamped = std::clamp(raw, kMinExtent, upper);
+        const std::uint32_t aligned = ((clamped + 4u) & ~7u);
+        return static_cast<std::int32_t>(std::clamp(aligned, kMinExtent, upper));
+    };
+    return {
+        alignAndClamp(recommended.width, maxWidth),
+        alignAndClamp(recommended.height, maxHeight),
+    };
+}
+
+bool XrBlit::EnsureStaging(std::size_t slotIndex, UINT width, UINT height, DXGI_FORMAT storageFormat) {
+    if (slotIndex >= staging_.size() || !device_ || width == 0 || height == 0) {
         return false;
     }
-
+    auto& slot = staging_[slotIndex];
+    if (slot.resource && slot.width == width && slot.height == height && slot.format == storageFormat) {
+        return true;
+    }
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = nodeMask == 0 ? 1 : nodeMask;
+    heap.CreationNodeMask = nodeMask_ == 0 ? 1 : nodeMask_;
     heap.VisibleNodeMask = heap.CreationNodeMask;
 
     D3D12_RESOURCE_DESC texture{};
@@ -223,17 +309,51 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
     texture.Height = height;
     texture.DepthOrArraySize = 1;
     texture.MipLevels = 1;
-    texture.Format = sourceStorage;
+    texture.Format = storageFormat;
     texture.SampleDesc.Count = 1;
     texture.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    if (!Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+
+    ComPtr<ID3D12Resource> next;
+    if (!Check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(staging_.GetAddressOf())),
+                                                IID_PPV_ARGS(next.GetAddressOf())),
                "CreateCommittedResource")) {
         return false;
     }
+    if (slot.resource) {
+        retiredStaging_.push_back(std::move(slot.resource));
+    }
+    slot.resource = std::move(next);
+    slot.width = width;
+    slot.height = height;
+    slot.format = storageFormat;
 
-    const D3D12_DESCRIPTOR_HEAP_DESC srvHeap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = ResolveSrvFormat(storageFormat, sourceView_);
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    auto cpuHandle = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+    cpuHandle.ptr += static_cast<SIZE_T>(srvStride_) * slotIndex;
+    device_->CreateShaderResourceView(slot.resource.Get(), &srv, cpuHandle);
+    return true;
+}
+
+bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceStorage,
+                        DXGI_FORMAT sourceView, DXGI_FORMAT target, UINT width, UINT height,
+                        UINT commandSlots) {
+    device_ = device;
+    nodeMask_ = nodeMask;
+    sourceView_ = sourceView;
+    target_ = target;
+    staging_ = {};
+    retiredStaging_.clear();
+    if (!CreatePipelines(device, nodeMask, target, rootSignature_, pipeline_, uiPipeline_)) {
+        return false;
+    }
+
+    const D3D12_DESCRIPTOR_HEAP_DESC srvHeap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                           static_cast<UINT>(staging_.size()),
                                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, nodeMask};
     const D3D12_DESCRIPTOR_HEAP_DESC rtvHeap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, commandSlots,
                                            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, nodeMask};
@@ -244,31 +364,46 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
         return false;
     }
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format = sourceView;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    device->CreateShaderResourceView(staging_.Get(), &srv, srvHeap_->GetCPUDescriptorHandleForHeapStart());
+    srvStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     rtvStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    return true;
+    return EnsureStaging(0, width, height, sourceStorage);
 }
 
-void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
+bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                     ID3D12Resource* destination, ID3D12Resource* source,
                     D3D12_RESOURCE_STATES sourceState,
-                    const XrBlitUvRect& uvRect) const {
+                    const XrBlitUvRect& uvRect,
+                    XrBlitMode mode) {
     static_assert(sizeof(XrBlitUvRect) == 4 * sizeof(UINT));
+    if (!commands || !destination || !source) {
+        return false;
+    }
+    const auto srcDesc = source->GetDesc();
+    const auto srcWidth = static_cast<UINT>(srcDesc.Width);
+    const auto srcHeight = srcDesc.Height;
+    const auto srcFormat = srcDesc.Format;
+    std::size_t slotIndex = mode == XrBlitMode::UiTransmittanceAlpha ? 1u : 0u;
+    for (std::size_t i = 0; i < staging_.size(); ++i) {
+        if (staging_[i].resource && staging_[i].width == srcWidth && staging_[i].height == srcHeight &&
+            staging_[i].format == srcFormat) {
+            slotIndex = i;
+            break;
+        }
+    }
+    if (!EnsureStaging(slotIndex, srcWidth, srcHeight, srcFormat)) {
+        return false;
+    }
+    auto* staging = staging_[slotIndex].resource.Get();
     if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         const auto beforeCopy = Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         commands->ResourceBarrier(1, &beforeCopy);
     }
-    commands->CopyResource(staging_.Get(), source);
+    commands->CopyResource(staging, source);
     if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         const auto restoreSource = Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
         commands->ResourceBarrier(1, &restoreSource);
     }
-    const auto beforeDraw = Transition(staging_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+    const auto beforeDraw = Transition(staging, D3D12_RESOURCE_STATE_COPY_DEST,
                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     commands->ResourceBarrier(1, &beforeDraw);
 
@@ -279,11 +414,13 @@ void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     output.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     device_->CreateRenderTargetView(destination, &output, rtv);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    commands->SetPipelineState(pipeline_.Get());
+    commands->SetPipelineState(mode == XrBlitMode::UiTransmittanceAlpha ? uiPipeline_.Get() : pipeline_.Get());
     commands->SetGraphicsRootSignature(rootSignature_.Get());
     ID3D12DescriptorHeap* srvHeap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &srvHeap);
-    commands->SetGraphicsRootDescriptorTable(0, srvHeap_->GetGPUDescriptorHandleForHeapStart());
+    auto srvGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += static_cast<UINT64>(srvStride_) * slotIndex;
+    commands->SetGraphicsRootDescriptorTable(0, srvGpu);
     commands->SetGraphicsRoot32BitConstants(1, 4, &uvRect, 0);
     const auto desc = destination->GetDesc();
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(desc.Width),
@@ -297,9 +434,10 @@ void XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     commands->DrawInstanced(3, 1, 0, 0);
 
     // Queue ordering serializes the staging texture across command slots.
-    const auto afterDraw = Transition(staging_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    const auto afterDraw = Transition(staging, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                       D3D12_RESOURCE_STATE_COPY_DEST);
     commands->ResourceBarrier(1, &afterDraw);
+    return true;
 }
 
 }  // namespace dwvr

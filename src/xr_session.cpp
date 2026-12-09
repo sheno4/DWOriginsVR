@@ -1,4 +1,7 @@
 #include "xr_session_internal.hpp"
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+#include "katana_xr_resolution.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -124,6 +127,13 @@ bool XrSession::Impl::ConfigureComposition(XrSystemId system) {
         }
         eyeExtents[i] = {static_cast<std::int32_t>(eyeWidth), static_cast<std::int32_t>(eyeHeight)};
     }
+#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+    const auto xrRenderExtent = ComputeXrRenderExtent(eyeExtents[0]);
+    if (xrRenderExtent.width > 0 && xrRenderExtent.height > 0) {
+        SetKatanaXrRenderExtent(static_cast<std::uint32_t>(xrRenderExtent.width),
+                                static_cast<std::uint32_t>(xrRenderExtent.height));
+    }
+#endif
     canSubmit = TypelessFormat(format) != DXGI_FORMAT_UNKNOWN;
     return true;
 }
@@ -378,14 +388,15 @@ std::optional<StereoFrame> XrSession::Impl::SampleNextStereoViews(std::uint64_t 
     return result;
 }
 
-bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLayerQuad* menu) {
+bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLayerQuad* quad) {
     if (!frameBegun) {
         return false;
     }
     std::array<XrCompositionLayerProjectionView, 2> views;
     views.fill(XrCompositionLayerProjectionView{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader* layer{};
+    std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
+    std::uint32_t layerCount = 0;
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.displayTime = frameState.predictedDisplayTime;
@@ -400,30 +411,35 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
         projection.space = localSpace;
         projection.viewCount = static_cast<std::uint32_t>(views.size());
         projection.views = views.data();
-        layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
-    } else if (menu && !reopen) {
-        layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(menu);
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
     }
-    if (layer) {
-        info.layerCount = 1;
-        info.layers = &layer;
+    if (quad && !reopen) {
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(quad);
+    }
+    if (layerCount > 0) {
+        info.layerCount = layerCount;
+        info.layers = layers.data();
     }
 
     frameBegun = false;
     pendingEye.reset();
     pendingStereo.reset();
     const bool accepted = CheckSession(xrEndFrame(session, &info), "xrEndFrame");
-    if (accepted && layer) {
-        if (menu && !loggedMenu) {
+    if (accepted && layerCount > 0) {
+        if (pair && quad && !loggedUiOverlay) {
+            loggedUiOverlay = true;
+            Log("OpenXR accepted fixed straight-ahead gameplay HUD overlay layer.");
+        } else if (!pair && quad && !loggedMenu) {
             loggedMenu = true;
-            Log("OpenXR accepted a head-locked game menu layer.");
-        } else if (pair && !loggedStereo) {
+            Log("OpenXR accepted a fixed straight-ahead game menu layer.");
+        }
+        if (pair && !loggedStereo) {
             loggedStereo = true;
             Log(mode == Mode::SameFrame ? "OpenXR accepted a same-frame stereo projection layer."
                                         : "OpenXR accepted an alternating-frame stereo projection layer.");
         }
     }
-    return accepted && ((!pair && !menu) || layer);
+    return accepted && ((!pair && !quad) || layerCount > 0);
 }
 
 XrSession::XrSession() = default;
@@ -512,12 +528,14 @@ bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRen
 }
 
 bool XrSession::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
-                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing) {
-    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing);
+                               const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
+                               const EyeRenderSource* uiOverlay, const XrPosef* uiAnchor) {
+    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing, uiOverlay, uiAnchor);
 }
 
-bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu) {
-    return impl_ && impl_->EndMenuFrame(frame, presentedMenu);
+bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,
+                             const XrPosef* menuAnchor) {
+    return impl_ && impl_->EndMenuFrame(frame, presentedMenu, menuAnchor);
 }
 
 void XrSession::DiscardStereoHistory() {

@@ -19,6 +19,11 @@ bool BeginKatanaEyeCapture(const KatanaNativeViewPair& pair) noexcept;
 bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, void* writer,
                           const void* surface) noexcept;
 
+// Mark the optional gameplay HUD/UI overlay captured on slot 0 after [334] UI_Node.
+// Non-fatal if unavailable; 3D stereo eyes still publish independently.
+bool MarkKatanaUiCapture(const KatanaNativeViewPair& pair, void* writer,
+                         const void* surface) noexcept;
+
 // Called after Katana executes this exact DIRECT list and signals its fence.
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept;
 

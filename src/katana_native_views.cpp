@@ -40,8 +40,6 @@ constexpr std::size_t kHdriProviderVtable = 0x3362d20;
 constexpr std::size_t kSkyMaterialSource = 0x2408;
 constexpr std::size_t kCloudMaterial = 0x23e0;
 constexpr std::size_t kCloudDetailMaterial = 0x23e8;
-constexpr float kUnitsPerMeter = static_cast<float>(DWORIGINSVR_KATANA_UNITS_PER_METRE);
-static_assert(kUnitsPerMeter > 0.0f);
 
 // These sites are in the same native view-production job. The constructor
 // runs inside the job's synchronous view-build call, before any culling.
@@ -366,7 +364,8 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
     // this site, then passes the same camera to its frame view constructor.
     const std::span storage{camera, KatanaCameraBasis{}.size()};
     if (slot == 0 && !job.cameras) {
-        if (Read<float>(reinterpret_cast<std::uintptr_t>(camera) + 0x144) != 250000.0f) {
+        if (!IsKatanaGameplayDepthRange(Read<float>(reinterpret_cast<std::uintptr_t>(camera) + 0x140),
+                                        Read<float>(reinterpret_cast<std::uintptr_t>(camera) + 0x144))) {
             return;
         }
         job.package = ctx.rsi;
@@ -388,7 +387,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             }
         }
     }
-    if (job.cameras && job.package == ctx.rsi && job.cameras->Write(slot == 0 ? 0 : 1, storage)) {
+    if (job.cameras && job.package == ctx.rsi && job.cameras->Write(slot == 0 ? 0 : 1, {camera, 0x162})) {
         constexpr float zeroRoll = 0.0f;
         std::memcpy(camera + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
         job.cameraMask |= 1u << slot;
@@ -569,7 +568,7 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
     const auto view = package ? Read<std::uintptr_t>(package + kViewSlots) : 0;
     bool publishedPair = false;
     bool currentRequest = false;
-    if (view && Read<float>(view + 0x144) == 250000.0f) {
+    if (view && IsKatanaGameplayDepthRange(Read<float>(view + 0x140), Read<float>(view + 0x144))) {
         const bool publishedBothViews =
             (job.cameraMask & kEyeMask) == kEyeMask && package == job.package &&
             job.views[0] && job.views[1] && job.views[0] != job.views[1] &&

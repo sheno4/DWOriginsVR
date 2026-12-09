@@ -20,6 +20,7 @@ using Microsoft::WRL::ComPtr;
 constexpr std::uint64_t kCaptureFenceValue = 1;
 constexpr std::size_t kCaptureSlots = 6;
 constexpr std::size_t kMarkerTickets = std::numeric_limits<std::uint8_t>::max();
+constexpr std::uint32_t kUiMarkerEye = 2;
 
 struct EyeCopy {
     ComPtr<IUnknown> listIdentity;
@@ -39,8 +40,10 @@ struct Capture {
     XrExtent2Di gameExtent{};
     std::array<XrExtent2Di, 2> renderExtents{};
     std::array<EyeCopy, 2> eyes;
+    EyeCopy ui;
     std::uint32_t markedEyes{};
     std::uint32_t decodedEyes{};
+    bool uiMarked{};
     bool published{};
     bool abandoned{};
 };
@@ -76,6 +79,7 @@ private:
 struct ReadyEyes {
     KatanaNativeViewPair pair;
     std::array<ComPtr<ID3D12Resource>, 2> textures;
+    ComPtr<ID3D12Resource> uiTexture;
     ComPtr<ID3D12CommandQueue> queue;
 };
 
@@ -128,22 +132,26 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         if (capture.pair.frameSerial == 0) {
             continue;
         }
-        for (auto& eye : capture.eyes) {
-            if (!eye.fence) {
-                continue;
+        auto reclaimCopy = [&](EyeCopy& copy) {
+            if (!copy.fence) {
+                return;
             }
             // UINT64_MAX from a removed device also permits release.
-            if (eye.fence->GetCompletedValue() >= kCaptureFenceValue) {
-                eye = {};
-            } else if (retrySignal && eye.submittedQueue && !eye.fenced) {
-                SignalCopy(state, eye);
+            if (copy.fence->GetCompletedValue() >= kCaptureFenceValue) {
+                copy = {};
+            } else if (retrySignal && copy.submittedQueue && !copy.fenced) {
+                SignalCopy(state, copy);
             }
+        };
+        for (auto& eye : capture.eyes) {
+            reclaimCopy(eye);
         }
+        reclaimCopy(capture.ui);
         if (&capture == state.active && !capture.abandoned) {
             continue;
         }
         const bool stale = state.newestSerial > capture.pair.frameSerial + 3;
-        if (!capture.eyes[0].fence && !capture.eyes[1].fence &&
+        if (!capture.eyes[0].fence && !capture.eyes[1].fence && !capture.ui.fence &&
             (capture.published || capture.abandoned || stale)) {
             if (&capture == state.active) {
                 state.active = nullptr;
@@ -176,6 +184,9 @@ bool HasPendingCopyOnList(const CaptureState& state, const Capture& current, IUn
                 return true;
             }
         }
+        if (capture.ui.listIdentity.Get() == identity && !capture.ui.submittedQueue) {
+            return true;
+        }
     }
     return false;
 }
@@ -200,9 +211,32 @@ ComPtr<ID3D12Resource> CreateCaptureTexture(const Capture& capture, ID3D12Resour
     return result;
 }
 
-bool MatchesExtent(const D3D12_RESOURCE_DESC& desc, const XrExtent2Di& extent) noexcept {
-    return extent.width > 0 && extent.height > 0 &&
-           desc.Width == static_cast<UINT64>(extent.width) && desc.Height == static_cast<UINT>(extent.height);
+bool CompatibleColorFormat(DXGI_FORMAT candidate, DXGI_FORMAT expected) noexcept {
+    if (candidate == expected) {
+        return true;
+    }
+    const auto family = [](DXGI_FORMAT fmt) noexcept -> int {
+        switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return 1;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return 2;
+        default:
+            return 0;
+        }
+    };
+    const int f = family(candidate);
+    return f != 0 && f == family(expected);
+}
+
+bool ValidCaptureExtent(const D3D12_RESOURCE_DESC& desc) noexcept {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           desc.Width >= 320 && desc.Width <= 4096 && desc.Height >= 240 && desc.Height <= 4096 &&
+           desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1;
 }
 
 bool RecordEye(CaptureState& state, Capture& capture, const PendingMarker& marker,
@@ -218,8 +252,7 @@ bool RecordEye(CaptureState& state, Capture& capture, const PendingMarker& marke
         return false;
     }
     const auto desc = source->resource->GetDesc();
-    if (desc.Format != capture.format ||
-        (!MatchesExtent(desc, capture.gameExtent) && !MatchesExtent(desc, capture.renderExtents[marker.eye]))) {
+    if (!CompatibleColorFormat(desc.Format, capture.format) || !ValidCaptureExtent(desc)) {
         return false;
     }
     copy.destination = CreateCaptureTexture(capture, source->resource.Get());
@@ -229,6 +262,10 @@ bool RecordEye(CaptureState& state, Capture& capture, const PendingMarker& marke
         return false;
     }
     copy.source = std::move(source->resource);
+    if (marker.eye == kUiMarkerEye) {
+        capture.ui = std::move(copy);
+        return true;
+    }
     capture.eyes[marker.eye] = std::move(copy);
     ++capture.decodedEyes;
     return true;
@@ -249,6 +286,12 @@ void OnMarker(const void* command, std::uint8_t ticket, const void* decoder,
     const auto marker = std::exchange(entry, {});
     auto* capture = FindCaptureBySerial(*installed, marker.frameSerial);
     if (capture == nullptr || capture->abandoned || capture->published) {
+        return;
+    }
+    if (marker.eye == kUiMarkerEye) {
+        if (!capture->ui.destination) {
+            RecordEye(*installed, *capture, marker, decoder, list);
+        }
         return;
     }
     if (marker.eye != capture->decodedEyes || !RecordEye(*installed, *capture, marker, decoder, list)) {
@@ -353,6 +396,30 @@ bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, v
     return true;
 }
 
+bool MarkKatanaUiCapture(const KatanaNativeViewPair& pair, void* writer,
+                         const void* surface) noexcept {
+    auto* installed = captureState.load(std::memory_order_acquire);
+    if (installed == nullptr || writer == nullptr || surface == nullptr) {
+        return false;
+    }
+    ScopeLock lock(installed->lock);
+    auto* capture = installed->active;
+    if (capture == nullptr || capture->pair != pair || capture->markedEyes != 1 || capture->uiMarked) {
+        return false;
+    }
+    const auto ticket = ReserveTicket(*installed);
+    if (ticket == 0) {
+        return false;
+    }
+    const auto* command = AppendKatanaEyeOutputMarker(writer, ticket);
+    if (command == nullptr) {
+        return false;
+    }
+    installed->markers[ticket] = {command, surface, pair.frameSerial, kUiMarkerEye};
+    capture->uiMarked = true;
+    return true;
+}
+
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept {
     auto* installed = captureState.load(std::memory_order_acquire);
     if (installed == nullptr || queue == nullptr || list == nullptr) {
@@ -397,14 +464,28 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     }
                 }
             }
+            if (capture.ui.listIdentity && !capture.ui.submittedQueue) {
+                if (!identity && FAILED(list->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())))) {
+                    return;
+                }
+                if (capture.ui.listIdentity.Get() == identity.Get() && SameDevice(queue, capture)) {
+                    capture.ui.submittedQueue = queue;
+                    SignalCopy(*installed, capture.ui);
+                }
+            }
             if (!capture.abandoned && !capture.published && capture.eyes[0].fenced && capture.eyes[1].fenced) {
                 capture.published = true;
                 if (&capture == installed->active) {
                     installed->active = nullptr;
                 }
+                ComPtr<ID3D12Resource> uiTex;
+                if (capture.ui.fenced && capture.ui.submittedQueue.Get() == capture.queue.Get()) {
+                    uiTex = capture.ui.destination;
+                }
                 readyList[readyCount++] = {
                     capture.pair,
                     {capture.eyes[0].destination, capture.eyes[1].destination},
+                    std::move(uiTex),
                     capture.queue,
                 };
             }
@@ -418,9 +499,12 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
             {ready.textures[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
             {ready.textures[1].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
         }};
+        const KatanaEyeOutput uiOutput{
+            ready.uiTexture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get(),
+        };
         // The session rechecks the exact frame and retains both outputs for the
         // XR transfer. Publication runs outside the capture lock.
-        PublishKatanaStereoEyes(ready.pair, outputs);
+        PublishKatanaStereoEyes(ready.pair, outputs, ready.uiTexture ? &uiOutput : nullptr);
     }
 }
 

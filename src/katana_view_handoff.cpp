@@ -131,7 +131,22 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
     const auto leftView = Read<std::uintptr_t>(packageAddress + kViewSlots);
     const auto rightView = Read<std::uintptr_t>(packageAddress + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot);
     return leftView != 0 && rightView != 0 && leftView != rightView &&
-           Read<float>(leftView + 0x144) == 250000.0f && Read<float>(rightView + 0x144) == 250000.0f;
+           IsKatanaGameplayDepthRange(Read<float>(leftView + 0x140), Read<float>(leftView + 0x144)) &&
+           IsKatanaGameplayDepthRange(Read<float>(rightView + 0x140), Read<float>(rightView + 0x144));
+}
+
+bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept {
+    if (!ready.load(std::memory_order_acquire) || selectedScene.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    AcquireSRWLockShared(&handoff);
+    const bool valid = tracking.has_value() && (TrackingClock::now() - tracking->sampledAt) <= kMaxTrackingAge;
+    if (valid) {
+        outAnchor = tracking->anchor;
+        outEyes = tracking->frame.views;
+    }
+    ReleaseSRWLockShared(&handoff);
+    return valid;
 }
 
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept {
@@ -308,7 +323,7 @@ std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager, co
     ReleaseSRWLockShared(&handoff);
     if (!result) {
         const auto view = Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(package) + kViewSlots);
-        if (view && Read<float>(view + 0x144) == 250000.0f) {
+        if (view && IsKatanaGameplayDepthRange(Read<float>(view + 0x140), Read<float>(view + 0x144))) {
             statPackagesMissing.fetch_add(1, std::memory_order_relaxed);
             if (FirstHandoffReport(HandoffStage::ScenePackageMissing)) {
                 char message[144]{};

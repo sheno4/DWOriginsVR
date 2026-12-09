@@ -254,6 +254,159 @@ void ExtendFrustumCheckEax(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RegisterRightWorldPostHidden(SafetyHookContext& ctx) noexcept {
+    // 0x1419D22D0 applies hidden-flag and distance-cull masking to all seven
+    // traversal masks [rbp+3b88..3bb8], clearing slot 0 while leaving slot 6 set.
+    const std::array<std::uintptr_t, 7> addresses{
+        ctx.rbp + 0x3b88, ctx.rbp + 0x3b90, ctx.rbp + 0x3b98, ctx.rbp + 0x3ba0,
+        ctx.rbp + 0x3ba8, ctx.rbp + 0x3bb0, ctx.rbp + 0x3bb8,
+    };
+    if (MirrorMaskSlotsExact(Read<std::uintptr_t>(ctx.rbp + 0x70), addresses) &&
+        FirstRegistrationReport(RegistrationStage::WorldPostHiddenRegistration)) {
+        Log("Katana re-mirrored world traversal masks after hidden/distance culling.");
+    }
+}
+
+void ExtendShadowMaskLoop(SafetyHookContext& ctx) noexcept {
+    ExtendRegisterMask(ctx.rax, ctx.rsi, RegistrationStage::ShadowMaskRegistration,
+                       "Katana mirrored shadow-renderer view mask checks to the native right view.");
+}
+
+void MirrorOldEffectMergeMask(SafetyHookContext& ctx) noexcept {
+    const auto scene = selectedScene.load(std::memory_order_acquire);
+    const auto mask = static_cast<std::uint32_t>(ctx.rdi);
+    if (!NeedsExactMirror(mask, true) || !HasPreparedStereoViews(scene)) {
+        return;
+    }
+    const bool includeEffects = HasPreparedRightEffects(scene);
+    bool clearedHidden = false;
+    bool addedEffects = false;
+    const auto updated = ExactMirrorMask(mask, includeEffects, clearedHidden, addedEffects);
+    if (updated != mask) {
+        ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xffffffffu}) | updated;
+        MaybeLogMirrorExtras(clearedHidden, addedEffects);
+        if (FirstRegistrationReport(RegistrationStage::OldEffectMergeMask)) {
+            Log("Katana mirrored OldEffect merge view masks to the native right view.");
+        }
+    }
+}
+
+void SyncRightViewLightBuildPost(SafetyHookContext& ctx) noexcept {
+    if (static_cast<std::uint32_t>(ctx.rsi) != kKatanaStereoRightSlot || !ctx.r13 ||
+        !HasPreparedStereoViews(ctx.r14)) {
+        return;
+    }
+    const auto leftView = Read<std::uintptr_t>(ctx.r13 + kViewSlots);
+    const auto rightView = Read<std::uintptr_t>(ctx.r13 + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot);
+    if (!leftView || !rightView || leftView == rightView) {
+        return;
+    }
+    bool synced = false;
+    // Sync non-owning frame-arena directional/sky light entries read by 35+ passes.
+    for (const std::size_t lightOffset : {std::size_t{0x3c68}, std::size_t{0x3c70}}) {
+        const auto leftLight = Read<std::uintptr_t>(leftView + lightOffset);
+        const auto rightLight = Read<std::uintptr_t>(rightView + lightOffset);
+        if (leftLight != 0 && rightLight == 0) {
+            std::memcpy(reinterpret_cast<void*>(rightView + lightOffset), &leftLight, sizeof(leftLight));
+            synced = true;
+        }
+    }
+    // Sync directional-shadow enable flag bit 31 on [view+0x3d0].
+    constexpr std::size_t kLightFlagsOffset = 0x3d0;
+    constexpr std::uint32_t kLightEnableBit = 0x80000000u;
+    const auto leftFlags = Read<std::uint32_t>(leftView + kLightFlagsOffset);
+    const auto rightFlags = Read<std::uint32_t>(rightView + kLightFlagsOffset);
+    const auto desiredFlags = (rightFlags & ~kLightEnableBit) | (leftFlags & kLightEnableBit);
+    if (desiredFlags != rightFlags) {
+        std::memcpy(reinterpret_cast<void*>(rightView + kLightFlagsOffset), &desiredFlags, sizeof(desiredFlags));
+        synced = true;
+    }
+    // Sync light cache count/index pair (+0x3a6c/+0x3a70) when right built zero.
+    const auto leftCount = Read<std::uint32_t>(leftView + 0x3a70);
+    const auto rightCount = Read<std::uint32_t>(rightView + 0x3a70);
+    if (leftCount != 0 && rightCount == 0) {
+        const auto leftIndex = Read<std::uint32_t>(leftView + 0x3a6c);
+        std::memcpy(reinterpret_cast<void*>(rightView + 0x3a6c), &leftIndex, sizeof(leftIndex));
+        std::memcpy(reinterpret_cast<void*>(rightView + 0x3a70), &leftCount, sizeof(leftCount));
+        synced = true;
+    }
+    if (synced && FirstRegistrationReport(RegistrationStage::ViewLightBuildSynced)) {
+        Log("Katana synchronized ViewLightBuild directional/sky light entries to slot 6.");
+    }
+}
+
+void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ctx.rdx || !ctx.rsp) {
+        return;
+    }
+    const auto image = reinterpret_cast<std::uintptr_t>(GetNativeViewImage());
+    if (!image) {
+        return;
+    }
+    const auto returnAddr = Read<std::uintptr_t>(ctx.rsp);
+    if (returnAddr < image) {
+        return;
+    }
+    const auto returnRva = returnAddr - image;
+    // Verified visual culling-manager camera copy return sites ([cullMgr+0x30/0x1F0]).
+    // Gameplay camera storage and stick-input heading remain completely untouched.
+    constexpr std::array<std::uintptr_t, 20> kCullingCopyReturns{
+        0x3689d0, 0x4072b0, 0x4072c7, 0x40eff9, 0x40f010, 0x40fccb, 0x40fce2,
+        0x9e3297, 0x9efd18, 0x9efd2f, 0x9f02d9, 0x9f02f0, 0x9f112e, 0x9f1145,
+        0xc62316, 0xc6232d, 0xc66ab1, 0xc66ac8, 0xc67199, 0xc671b0,
+    };
+    bool matched = false;
+    for (const auto expected : kCullingCopyReturns) {
+        if (returnRva == expected) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    if (!TryGetActiveHeadTracking(anchor, eyes)) {
+        return;
+    }
+    thread_local alignas(16) std::array<std::byte, 0x1c0> headCullCamera{};
+    std::memcpy(headCullCamera.data(), reinterpret_cast<const void*>(ctx.rdx), headCullCamera.size());
+    if (ApplyKatanaHeadCullingCamera(headCullCamera, anchor, eyes, kUnitsPerMeter)) {
+        ctx.rdx = reinterpret_cast<std::uintptr_t>(headCullCamera.data());
+        if (FirstRegistrationReport(RegistrationStage::HeadCullingFrustum)) {
+            Log("Katana updated visual frustum culling cameras to follow VR head pose.");
+        }
+    }
+}
+
+void ApplyHeadTrackedSoldierVisibility(SafetyHookContext& ctx) noexcept {
+    if (!ctx.rsp) {
+        return;
+    }
+    const auto image = reinterpret_cast<std::uintptr_t>(GetNativeViewImage());
+    if (!image) {
+        return;
+    }
+    // ProjectWorldPoint (0x17B23F0) frame: push rdi (+8) + sub rsp, 0x3A40 => return at [rsp+0x3A48].
+    // Restrict strictly to soldier visibility caller 0x10DBDE3 (return 0x10DBDE8).
+    constexpr std::size_t kReturnOffset = 0x3a48;
+    constexpr std::uintptr_t kSoldierVisibilityReturnRva = 0x10dbde8;
+    if (Read<std::uintptr_t>(ctx.rsp + kReturnOffset) != image + kSoldierVisibilityReturnRva) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    if (!TryGetActiveHeadTracking(anchor, eyes)) {
+        return;
+    }
+    auto* localCamera = reinterpret_cast<std::byte*>(ctx.rsp + 0x80);
+    if (ApplyKatanaHeadCullingCamera({localCamera, 0x1c0}, anchor, eyes, kUnitsPerMeter) &&
+        FirstRegistrationReport(RegistrationStage::HeadCullingSoldiers)) {
+        Log("Katana updated battlefield soldier visibility culling to follow VR head pose.");
+    }
+}
+
 // Provider dispatchers (call qword ptr [reg+30h]) — all 9 sites in DWORIGINS.exe.
 constexpr std::uint8_t kWorkerReg1Bytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0xf1, 0x3d, 0x0e, 0x02};
 constexpr std::uint8_t kWorkerReg2Bytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0xde, 0x3c, 0x0e, 0x02};
@@ -274,6 +427,24 @@ constexpr std::uint8_t kDirectionalMaskBytes[]{0x4d, 0x8d, 0x47, 0x18, 0x0f, 0x8
 constexpr std::uint8_t kDirectionalAltMaskBytes[]{0x4c, 0x8b, 0xb0, 0x10, 0x86, 0x01, 0x00, 0x0f, 0x84, 0xc6, 0x00, 0x00, 0x00};
 constexpr std::uint8_t kFrustumR15Bytes[]{0x44, 0x23, 0xb8, 0x70, 0x98, 0x01, 0x00, 0x0f, 0x84, 0xfe, 0x00, 0x00};
 constexpr std::uint8_t kFrustumEaxBytes[]{0x44, 0x23, 0xf8, 0x0f, 0x84, 0xf8, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x84};
+constexpr std::uint8_t kPostHiddenCullBytes[]{
+    0xf6, 0x83, 0xe8, 0x02, 0x00, 0x00, 0x01, 0x0f, 0x84, 0xad, 0x00, 0x00, 0x00, 0x8b, 0x85, 0xb8,
+};
+constexpr std::uint8_t kShadowMaskLoopBytes[]{
+    0x23, 0xb0, 0x70, 0x98, 0x01, 0x00, 0x0f, 0x84, 0x09, 0x01, 0x00, 0x00, 0x0f, 0x1f, 0x40, 0x00,
+};
+constexpr std::uint8_t kOldEffectMergeBytes[]{
+    0x44, 0x8b, 0xe7, 0x48, 0x89, 0xac, 0x24, 0x28, 0x01, 0x00, 0x00, 0x44, 0x23, 0xa4, 0x24, 0x48,
+};
+constexpr std::uint8_t kViewLightBuildPostBytes[]{
+    0x83, 0x7c, 0x24, 0x50, 0x00, 0x49, 0x8b, 0x44, 0xde, 0x08, 0x4d, 0x8b, 0xac, 0xf5, 0x58, 0x01,
+};
+constexpr std::uint8_t kFrustumCopyEntryBytes[]{
+    0x48, 0x83, 0xec, 0x28, 0xe8, 0xb7, 0xf5, 0xff, 0xff, 0x0f, 0x28, 0x92, 0x70, 0x01, 0x00, 0x00,
+};
+constexpr std::uint8_t kProjectWorldPtPostBytes[]{
+    0x48, 0x8b, 0x05, 0x5e, 0x26, 0x44, 0x02, 0x48, 0x8b, 0x88, 0xf0, 0x00, 0x00, 0x00, 0x48, 0x8b,
+};
 
 // Verified 8-byte entry prologues for all 39 Scene::Submit* functions (Build 21711288).
 constexpr std::uint8_t kSub_1cfb910[]{0x4c, 0x89, 0x4c, 0x24, 0x20, 0x55, 0x56, 0x57};
@@ -327,15 +498,21 @@ constexpr std::array kRegistrationSites{
     Site{0x1d1f043, kGroupRegBytes, &RegisterRightPlaceables},
     Site{0x1d2ff62, kFilteredRegBytes, &RegisterRightPlaceables},
     Site{0x19eb99c, kCameraFxRegBytes, &RegisterRightPlaceables},
-    // World traversal, static terrain, lights, early frustum checks.
+    // World traversal, static terrain, lights, early frustum checks, head culling.
     Site{0x19c7042, kWorldRegBytes, &RegisterRightWorld},
     Site{0x19c70a8, kWorldOpacityBytes, &MirrorRightWorldOpacity},
+    Site{0x19c7252, kPostHiddenCullBytes, &RegisterRightWorldPostHidden},
     Site{0x1f554de, kStaticTerrainMaskBytes, &RegisterRightStaticTerrain},
     Site{0x1d04b30, kSceneLightMaskBytes, &RegisterRightLightsRcx},
     Site{0x1dfe097, kDirectionalMaskBytes, &RegisterRightLightsRbx},
     Site{0x1dfe225, kDirectionalAltMaskBytes, &RegisterRightLightsRax},
     Site{0x1f56a81, kFrustumR15Bytes, &ExtendFrustumCheckR15},
     Site{0x1d236af, kFrustumEaxBytes, &ExtendFrustumCheckEax},
+    Site{0x1e08d30, kShadowMaskLoopBytes, &ExtendShadowMaskLoop},
+    Site{0x1a1bd1c, kOldEffectMergeBytes, &MirrorOldEffectMergeMask},
+    Site{0x1d00e54, kViewLightBuildPostBytes, &SyncRightViewLightBuildPost},
+    Site{0x3617e0, kFrustumCopyEntryBytes, &ApplyHeadTrackedCullingFrustum},
+    Site{0x17b2463, kProjectWorldPtPostBytes, &ApplyHeadTrackedSoldierVisibility},
     // Scene::Submit* Group 1 (terrain, roads/splines/decals, sky/env, static nature).
     Site{0x1cfb910, kSub_1cfb910, &ExtendSubmitR8},
     Site{0x1cfba20, kSub_1cfba20, &ExtendSubmitR8},

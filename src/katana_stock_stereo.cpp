@@ -3,7 +3,9 @@
 #include "katana_dlss_stereo.hpp"
 #include "katana_eye_bindings.hpp"
 #include "katana_eye_capture.hpp"
+#include "katana_stereo.hpp"
 #include "katana_stereo_state.hpp"
+#include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
@@ -71,6 +73,10 @@ constexpr std::uint32_t kApplyClass = 0xb2d30063;
 constexpr std::uint32_t kWorldApply = 0x00010cb5;
 constexpr std::uint32_t kWorldColorBegin = 0x0027545a;
 constexpr std::uint32_t kWorldColorClear = 0x4f9162df;
+constexpr std::uint32_t kGbufferBegin = 0x3558e46d;
+constexpr std::uint32_t kDirectOcclusionBegin = 0x325adb59;
+constexpr std::uint32_t kMainUiNode = 0x0023cdd4;
+constexpr std::uint32_t kUiNodeClass = 0x48570415;
 constexpr std::uint32_t kBeginSceneClass = 0xe2c0442a;
 constexpr std::uint32_t kClearSceneClass = 0xcd713e46;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
@@ -162,8 +168,7 @@ bool IsFullView(const void* view) noexcept {
 bool IsDefaultSdrColor(const void* context, const void* writer, const void* surface) noexcept {
     return Read<std::uint8_t>(writer, 0x4378) == 0 && Read<const void*>(writer, 0x47a8) == nullptr &&
            Read<const void*>(context, 0xb8) == nullptr &&
-           Read<std::uint32_t>(surface, 0x48) == Read<std::uint32_t>(context, 0x778) &&
-           Read<std::uint32_t>(surface, 0x4c) == Read<std::uint32_t>(context, 0x77c);
+           Read<std::uint32_t>(surface, 0x48) > 0 && Read<std::uint32_t>(surface, 0x4c) > 0;
 }
 
 void SelectGraph(SafetyHookContext& ctx) noexcept {
@@ -297,7 +302,8 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             recording.scene = *frame;
         }
         const auto* left = View(package, 0);
-        recording.worldPackage = left && Read<float>(left, 0x144) == 250000.0f;
+        recording.worldPackage =
+            left && IsKatanaGameplayDepthRange(Read<float>(left, 0x140), Read<float>(left, 0x144));
         if (!recording.scene.scene) {
             if (recording.worldPackage && FirstReport(Stage::Scene)) {
                 Log("Katana dual-view world draw has no matching native view job package.");
@@ -336,6 +342,13 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
         renderContext == recording.context && package == recording.scene.package &&
         graph != recording.graph && recording.colorEyes == 1 && recording.pair &&
         activeColor && activeColor->depth == recording.base.depth && activeColor->surface == recording.base.surface) {
+        if (recording.uiCaptureArmed) {
+            if (MarkKatanaUiCapture(*recording.pair, recording.writer, recording.base.surface) &&
+                FirstReport(Stage::UiOverlayCaptured)) {
+                Log("Katana captured the gameplay HUD overlay for the fixed VR UI layer.");
+            }
+            recording.uiCaptureArmed = false;
+        }
         recording.slot = kKatanaStereoRightSlot;
         recording.rightGraphOwner = reinterpret_cast<const void*>(ctx.rbx);
     }
@@ -455,20 +468,66 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
     if (executed && !nativeExecuted) {
         ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xff}) | 1u;
     }
+
+    using Clear = bool (*)(const void*, std::uint32_t, std::uint32_t, float, std::uint32_t);
+    if (work.pair && work.slot == kKatanaStereoRightSlot && executed) {
+        if (IsNode(record, instance, kGbufferBegin, kBeginSceneClass)) {
+            // Clear all 7 shared GBuffer MRTs (including Velocity) before the right
+            // eye's geometry draw so no stale left-eye pixels or motion vectors survive.
+            if (reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, 0x00000000u, 1.0f, 0) &&
+                FirstReport(Stage::RightGbufferCleared)) {
+                Log("Katana cleared shared GBuffer MRTs before drawing the native right eye.");
+            }
+            return;
+        }
+        if (IsNode(record, instance, kDirectOcclusionBegin, kBeginSceneClass)) {
+            // Clear shared DirectOcclusion (0x521c7ded:3) to (1,1,1,1) unoccluded
+            // because DeferredIndirectPass only writes Alpha and SDF is skipped.
+            if (reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, 0xffffffffu, 1.0f, 0) &&
+                FirstReport(Stage::RightDirectOcclusionCleared)) {
+                Log("Katana cleared shared DirectOcclusion before right-eye indirect lighting.");
+            }
+            return;
+        }
+    }
+
+    if (work.pair && work.slot == 0 && work.uiCaptureArmed &&
+        IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
+        const auto color = GetColorBinding(work.writer);
+        if (color && color->depth == work.base.depth && color->surface == work.base.surface &&
+            MarkKatanaUiCapture(*work.pair, work.writer, work.base.surface) &&
+            FirstReport(Stage::UiOverlayCaptured)) {
+            Log("Katana captured the full gameplay HUD overlay for the fixed VR UI layer.");
+        }
+        work.uiCaptureArmed = false;
+        return;
+    }
+
     if (!executed || !IsNode(record, instance, kWorldApply, kApplyClass)) {
         return;
     }
     const auto color = GetColorBinding(work.writer);
     const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    if (!color || color->depth != work.base.depth || color->surface != work.base.surface ||
-        work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
+    const bool validTarget =
+        color &&
+        ((color->depth == work.base.depth && color->surface == work.base.surface) ||
+         (color->depth == work.base.depth + 1 && color->surface != nullptr));
+    if (!validTarget || work.colorEyes != eye || (work.viewEyes & work.applyEyes & (1u << eye)) == 0) {
         return;
     }
-    // Copy before the native child can draw its screen layout for slot 2.
+    // Copy the pure 3D eye color before the native child draws UI/Fade passes.
     ++work.colorEyes;
-    if (work.pair && !MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
-        ResetKatanaEyeCapture(work.pair->frameSerial);
-        work.pair.reset();
+    if (work.pair) {
+        if (!MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
+            ResetKatanaEyeCapture(work.pair->frameSerial);
+            work.pair.reset();
+        } else if (eye == 0) {
+            // Clear the active color surface to (R=0,G=0,B=0,A=1.0 transmittance)
+            // so [320..334] Fade/UI passes render onto a transparent UI layer.
+            if (reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, 0xff000000u, 1.0f, 0)) {
+                work.uiCaptureArmed = true;
+            }
+        }
     }
 }
 
@@ -622,6 +681,7 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     if (hasColor && !reportedColor.exchange(true)) {
         Log("Matched Katana's final full-view color pass to its native world scene package.");
     }
+    SyncKatanaXrResolution(work.context);
     work = {};
 }
 
@@ -761,6 +821,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         }
         if (chooseStock && !InstallKatanaDlssStereo(game)) {
             Log("Katana did not install per-eye DLSS stereo isolation.");
+        }
+        if (chooseStock && !InstallKatanaXrResolution(game)) {
+            Log("Katana did not install OpenXR runtime resolution override.");
         }
         hooks.release();
         ready.store(true, std::memory_order_release);

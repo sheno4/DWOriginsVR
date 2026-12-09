@@ -169,11 +169,11 @@ void EnableVolFogRightPointShadow(SafetyHookContext& ctx) noexcept {
 }
 
 void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
-    if (!recording.pair) {
+    if (!recording.pair || !ctx.rbx) {
         return;
     }
     const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    const auto* statePtr = reinterpret_cast<const void*>(ctx.r14);
+    const auto* statePtr = ReadAt<const void*>(ctx.rbx + 0x28);
     lastVolFogStates[eye] = statePtr;
     const bool sharedBetweenEyes =
         !statePtr ||
@@ -188,6 +188,83 @@ void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
     } else if (lastVolFogStates[0] && lastVolFogStates[1] && FirstReport(Stage::VolFogSeparateStateKept)) {
         Log("Katana confirmed private per-eye volumetric fog history volumes; native temporal accumulation preserved.");
     }
+}
+
+void ClearCheckSkip10(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair) {
+        return;
+    }
+    // CheckSkipType=10 sets bit 31 of r10d on frame 1 and permanently skips
+    // SSSS, Refraction, TranslucentSpecular, and RLR clears on subsequent runs.
+    if ((ctx.r10 & 0x80000000u) != 0) {
+        ctx.r10 &= ~std::uintptr_t{0x80000000u};
+        if (FirstReport(Stage::CheckSkip10Cleared)) {
+            Log("Katana cleared CheckSkipType=10 one-shot latch so per-eye buffer clears always run.");
+        }
+    }
+}
+
+void BypassCheckSkip12(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || !gameImage || reinterpret_cast<const void*>(ctx.r8) != recording.context) {
+        return;
+    }
+    // CheckSkipType=12 skips HdrOutput Mode=3 and main UI_Node (0x0023cdd4)
+    // whenever [context+0x788] has the nested DualView bit set. Jump to the
+    // no-skip target (0x1CA0B78) so both eye blit and HUD capture execute.
+    ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + 0x1ca0b78);
+    if (FirstReport(Stage::CheckSkip12Bypassed)) {
+        Log("Katana enabled HdrOutput Mode=3 and main HUD pass inside nested DualView.");
+    }
+}
+
+void FallbackRightDecalRoad(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot ||
+        static_cast<std::uint32_t>(ctx.rdx) != kKatanaStereoRightSlot || !ctx.rcx) {
+        return;
+    }
+    const auto kind = static_cast<std::uint32_t>(ctx.r8);
+    if (kind > 3u) {
+        return;
+    }
+    const auto* rightView = View(reinterpret_cast<const void*>(ctx.rcx), kKatanaStereoRightSlot);
+    const std::size_t ptrOffset = 0x3c88u + static_cast<std::size_t>(kind) * sizeof(void*);
+    if (!rightView || Read<const void*>(rightView, ptrOffset) == nullptr) {
+        ctx.rdx = 0;
+        if (FirstReport(Stage::DecalRoadFallback)) {
+            Log("Katana fell back to slot 0 road/decal targets for the native right eye.");
+        }
+    }
+}
+
+void MirrorVfxSlotOpacity(SafetyHookContext& ctx, std::uint32_t slot, std::uintptr_t flagsPtr,
+                          std::uintptr_t effectObj) noexcept {
+    if (!recording.pair || !flagsPtr || !effectObj) {
+        return;
+    }
+    if ((ReadAt<std::uint32_t>(flagsPtr + 0x24) & 0x80u) == 0) {
+        return;
+    }
+    std::size_t sourceOffset = 0;
+    if (slot == kKatanaStereoRightSlot) {
+        sourceOffset = 0x648;
+    } else if (slot == kKatanaEffectsRightSlot) {
+        sourceOffset = 0x648 + sizeof(float);
+    } else {
+        return;
+    }
+    ctx.xmm0.f32[0] = ReadAt<float>(effectObj + sourceOffset);
+    if (FirstReport(Stage::VfxSlotOpacityMirrored)) {
+        Log("Katana mirrored per-view-slot VFX opacity from primary eye to right eye.");
+    }
+}
+
+void MirrorVfxSlotOpacityA(SafetyHookContext& ctx) noexcept {
+    MirrorVfxSlotOpacity(ctx, static_cast<std::uint32_t>(ctx.rcx), ctx.rdx, ctx.r9);
+}
+
+void MirrorVfxSlotOpacityB(SafetyHookContext& ctx) noexcept {
+    MirrorVfxSlotOpacity(ctx, static_cast<std::uint32_t>(ctx.rbp), ctx.rbx, ctx.rsi);
 }
 
 void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
@@ -221,10 +298,11 @@ void FixApplyAspect(SafetyHookContext& ctx) noexcept {
         return;
     }
     const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
+    constexpr float kSixteenByNine = 16.0f / 9.0f;
     const float current = ReadAt<float>(ctx.rbp - 0x0c);
-    // Replace only the RT_w/RT_h viewport-aspect mode (eax == 2), leaving
-    // constant modes (1.0f / 3.333f) intact.
-    if (std::fabs(current - rtAspect) <= 1.0e-4f) {
+    // Replace both RT_w/RT_h and hardcoded 16:9 viewport-aspect modes with the
+    // true VR eye aspect, leaving constant modes (1.0f / 3.333f) intact.
+    if (std::fabs(current - rtAspect) <= 1.0e-4f || std::fabs(current - kSixteenByNine) <= 1.0e-4f) {
         const float value = *aspect;
         std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x0c), &value, sizeof(value));
         if (FirstReport(Stage::ApplyAspectFixed)) {
@@ -551,6 +629,21 @@ constexpr std::uint8_t kMeshletResolveLodSlotBytes[]{
 constexpr std::uint8_t kMeshletHiZSlotBytes[]{
     0x89, 0x44, 0x24, 0x60, 0x83, 0xf8, 0x20, 0x0f, 0x83, 0x96, 0x03, 0x00, 0x00, 0x4d, 0x8b, 0xb4,
 };
+constexpr std::uint8_t kCheckSkip10Bytes[]{
+    0x41, 0x8b, 0x80, 0xc0, 0x81, 0x16, 0x00, 0x41, 0x8b, 0xd2, 0x0f, 0xba, 0xf2, 0x1f, 0x24, 0x88,
+};
+constexpr std::uint8_t kCheckSkip12Bytes[]{
+    0x41, 0x83, 0xb8, 0x88, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x8d, 0xfe, 0x01, 0x00, 0x00, 0xe9, 0xee,
+};
+constexpr std::uint8_t kDecalRoadBytes[]{
+    0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0xc2, 0x48, 0x8b, 0x9c, 0xc1, 0x58, 0x01, 0x00, 0x00,
+};
+constexpr std::uint8_t kVfxSlotOpacityABytes[]{
+    0x49, 0x8b, 0x47, 0x18, 0xf3, 0x0f, 0x11, 0x80, 0x08, 0x03, 0x00, 0x00, 0x41, 0xc6, 0x06, 0x00,
+};
+constexpr std::uint8_t kVfxSlotOpacityBBytes[]{
+    0x49, 0x8b, 0x47, 0x18, 0x48, 0x8d, 0xaf, 0x00, 0x01, 0x00, 0x00, 0xf3, 0x0f, 0x11, 0x80, 0x08,
+};
 
 constexpr std::array kShadowFxSites{
     Site{0x1ef1433, kShadowCascadeCacheOob, &FixRightShadowCascadeCache},
@@ -579,6 +672,11 @@ constexpr std::array kShadowFxSites{
     Site{0x1fbbf3a, kTemporalReflectionMerge, &SkipRightTemporalReflectionMerge},
     Site{0x1fcf75f, kApplyExposure, &MatchApplyExposure},
     Site{0x1fcdf29, kToneMapScale, &MatchToneMapScale},
+    Site{0x1ca0911, kCheckSkip10Bytes, &ClearCheckSkip10},
+    Site{0x1ca096c, kCheckSkip12Bytes, &BypassCheckSkip12},
+    Site{0x1ec7c00, kDecalRoadBytes, &FallbackRightDecalRoad},
+    Site{0x2190f0a, kVfxSlotOpacityABytes, &MirrorVfxSlotOpacityA},
+    Site{0x2191463, kVfxSlotOpacityBBytes, &MirrorVfxSlotOpacityB},
 };
 
 }  // namespace

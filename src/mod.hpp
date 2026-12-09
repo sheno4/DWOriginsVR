@@ -40,9 +40,11 @@ std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePack
 std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& pair) noexcept;
 
 // The recorder has enqueued both eye writes and retained their final resources.
+// An optional gameplay HUD overlay may accompany the stereo pair.
 // The Katana Present callback will close the corresponding OpenXR frame.
 bool PublishKatanaStereoEyes(const KatanaNativeViewPair& pair,
-                             const std::array<KatanaEyeOutput, 2>& outputs) noexcept;
+                             const std::array<KatanaEyeOutput, 2>& outputs,
+                             const KatanaEyeOutput* uiOverlay = nullptr) noexcept;
 #endif
 
 }

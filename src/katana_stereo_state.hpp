@@ -72,6 +72,7 @@ struct Recording {
     std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
     bool worldPackage{};
     bool rightReflectionBindings{};
+    bool uiCaptureArmed{};
 };
 
 enum class Stage : std::uint64_t {
@@ -115,6 +116,14 @@ enum class Stage : std::uint64_t {
     ApplyAspectFixed = 1ull << 39,
     GlareAspectFixed = 1ull << 40,
     SunProjPosIsolated = 1ull << 41,
+    RightGbufferCleared = 1ull << 42,
+    RightDirectOcclusionCleared = 1ull << 43,
+    CheckSkip10Cleared = 1ull << 44,
+    CheckSkip12Bypassed = 1ull << 45,
+    GetSkyLightFallback = 1ull << 46,
+    DecalRoadFallback = 1ull << 47,
+    VfxSlotOpacityMirrored = 1ull << 48,
+    UiOverlayCaptured = 1ull << 49,
 };
 
 struct Site {

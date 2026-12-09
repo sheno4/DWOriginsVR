@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numbers>
 
 namespace dwvr {
@@ -541,6 +542,145 @@ bool TestSunProjBankPerEyeIsolation() {
     return true;
 }
 
+bool TestCloseupRolledCameraAndDepthRange() {
+    // Verify depth-range predicate accepts battle, world map, and close-up/cutscene ranges,
+    // while rejecting 2D UI/HUD and invalid ranges.
+    if (!IsKatanaGameplayDepthRange(10.0f, 250000.0f) ||
+        !IsKatanaGameplayDepthRange(5.0f, 30000.0f) ||
+        !IsKatanaGameplayDepthRange(1.0f, 1500.0f)) {
+        std::fprintf(stderr, "FAIL: valid gameplay/close-up depth range rejected\n");
+        return false;
+    }
+    if (IsKatanaGameplayDepthRange(0.0f, 250000.0f) ||
+        IsKatanaGameplayDepthRange(10.0f, 500.0f) ||
+        IsKatanaGameplayDepthRange(2000.0f, 1000.0f) ||
+        IsKatanaGameplayDepthRange(std::numeric_limits<float>::quiet_NaN(), 250000.0f)) {
+        std::fprintf(stderr, "FAIL: invalid or UI depth range accepted\n");
+        return false;
+    }
+
+    // Build a rolled close-up camera where baseView != view and farPlane = 15000.
+    auto native = MakeNativeReverseDepthCamera(5.0f, 15000.0f);
+    XMFLOAT4X4 viewMat{};
+    std::memcpy(&viewMat, native.data() + 0x80, sizeof(viewMat));
+    const XMMATRIX rolledView = XMLoadFloat4x4(&viewMat) * XMMatrixRotationZ(18.0f * kDeg);
+    XMFLOAT4X4 rolledF{};
+    XMStoreFloat4x4(&rolledF, rolledView);
+    std::memcpy(native.data() + 0x80, &rolledF, sizeof(rolledF));  // baseView != view!
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+    }};
+
+    const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: rolled close-up camera (baseView != view) was rejected\n");
+        return false;
+    }
+
+    std::array<std::byte, 0x170> fullCam{};
+    std::memcpy(fullCam.data(), native.data(), native.size());
+    const float initRoll = 0.42f;
+    std::memcpy(fullCam.data() + 0x150, &initRoll, sizeof(initRoll));
+    fullCam[0x160] = std::byte{1};
+    fullCam[0x161] = std::byte{1};
+    if (!built->Write(0, fullCam)) {
+        std::fprintf(stderr, "FAIL: KatanaEyeCameras::Write failed on rolled close-up\n");
+        return false;
+    }
+    float outRoll = 1.0f;
+    std::memcpy(&outRoll, fullCam.data() + 0x150, sizeof(outRoll));
+    if (outRoll != 0.0f || fullCam[0x160] != std::byte{0} || fullCam[0x161] != std::byte{0}) {
+        std::fprintf(stderr, "FAIL: Write did not clear roll (+0x150) and dirty flags (+0x160/+0x161)\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestHeadTrackedCullingAndFixedUiAndResolution() {
+    auto native = MakeNativeReverseDepthCamera();
+    std::array<std::byte, 0x1c0> cullCam{};
+    std::memcpy(cullCam.data(), native.data(), native.size());
+    cullCam[0x160] = std::byte{1};
+    cullCam[0x161] = std::byte{1};
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    // Rotate head 90 degrees left (+Y CCW) so head looks along -X instead of -Z.
+    const float halfYaw = 45.0f * kDeg;
+    const XrQuaternionf yaw90{0.0f, std::sin(halfYaw), 0.0f, std::cos(halfYaw)};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {yaw90, {0.0f, 0.0f, +0.032f}},
+         {-50.0f * kDeg, 40.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {yaw90, {0.0f, 0.0f, -0.032f}},
+         {-40.0f * kDeg, 50.0f * kDeg, 42.0f * kDeg, -48.0f * kDeg}},
+    }};
+
+    if (!ApplyKatanaHeadCullingCamera(cullCam, anchor, eyes, 100.0f, 1.30f)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaHeadCullingCamera failed\n");
+        return false;
+    }
+    XMFLOAT4 eyePos{}, atPos{};
+    XMFLOAT4X4 proj{};
+    std::memcpy(&eyePos, cullCam.data() + 0x10, sizeof(eyePos));
+    std::memcpy(&atPos, cullCam.data() + 0x20, sizeof(atPos));
+    std::memcpy(&proj, cullCam.data() + 0xc0, sizeof(proj));
+    // Native forward was -Z; turning head +90 deg CCW around +Y makes head look toward -X.
+    const float dx = atPos.x - eyePos.x;
+    const float dz = atPos.z - eyePos.z;
+    if (dx >= -50.0f || std::fabs(dz) > 1.0e-2f) {
+        std::fprintf(stderr, "FAIL: head-tracked culling camera did not turn 90 deg left: dir=(%g, %g)\n", dx, dz);
+        return false;
+    }
+    const float expectedTanX = std::tan(50.0f * kDeg) * 1.30f;
+    if (proj._31 != 0.0f || proj._32 != 0.0f || !Near(proj._11, 1.0f / expectedTanX, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: head-tracked culling FOV padding mismatch: _11=%g expected=%g\n",
+                     proj._11, 1.0f / expectedTanX);
+        return false;
+    }
+    if (cullCam[0x160] != std::byte{0} || cullCam[0x161] != std::byte{0}) {
+        std::fprintf(stderr, "FAIL: head-tracked culling camera did not clear dirty flags\n");
+        return false;
+    }
+
+    // Verify ComputeFixedUiQuadPose strips pitch & roll and places quad straight ahead at anchor Y.
+    const auto tiltedQ = XMQuaternionRotationRollPitchYaw(25.0f * kDeg, 90.0f * kDeg, -15.0f * kDeg);
+    XMFLOAT4 tq{};
+    XMStoreFloat4(&tq, tiltedQ);
+    const XrPosef tiltedAnchor{{tq.x, tq.y, tq.z, tq.w}, {1.0f, 1.65f, 2.0f}};
+    const auto uiPose = ComputeFixedUiQuadPose(tiltedAnchor, 2.0f);
+    if (!Near(uiPose.orientation.x, 0.0f, 1.0e-5f) || !Near(uiPose.orientation.z, 0.0f, 1.0e-5f) ||
+        !Near(uiPose.position.y, 1.65f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: ComputeFixedUiQuadPose did not keep UI upright at anchor height\n");
+        return false;
+    }
+    const float horizDist = std::hypot(uiPose.position.x - 1.0f, uiPose.position.z - 2.0f);
+    if (!Near(horizDist, 2.0f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: ComputeFixedUiQuadPose horizontal distance=%g expected 2.0\n", horizDist);
+        return false;
+    }
+
+    // Verify ComputeXrRenderExtent aligns to 8 and clamps [640..4096].
+    const auto aligned = ComputeXrRenderExtent({2211, 2405});
+    if ((aligned.width % 8) != 0 || (aligned.height % 8) != 0 || aligned.width != 2208 || aligned.height != 2408) {
+        std::fprintf(stderr, "FAIL: ComputeXrRenderExtent({2211,2405}) got %dx%d\n", aligned.width, aligned.height);
+        return false;
+    }
+    const auto clampedLow = ComputeXrRenderExtent({300, 400});
+    const auto clampedHigh = ComputeXrRenderExtent({6000, 5000});
+    const auto invalidExt = ComputeXrRenderExtent({0, 1080});
+    if (clampedLow.width != 640 || clampedLow.height != 640 ||
+        clampedHigh.width != 4096 || clampedHigh.height != 4096 ||
+        invalidExt.width != 0 || invalidExt.height != 0) {
+        std::fprintf(stderr, "FAIL: ComputeXrRenderExtent clamp/invalid checks failed\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -551,6 +691,8 @@ int main() {
     if (!TestProjectionJitterMatching()) return 1;
     if (!TestCommittedCameraHistory()) return 1;
     if (!TestSunProjBankPerEyeIsolation()) return 1;
+    if (!TestCloseupRolledCameraAndDepthRange()) return 1;
+    if (!TestHeadTrackedCullingAndFixedUiAndResolution()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

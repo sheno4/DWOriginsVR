@@ -92,6 +92,16 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
                     const XrView& eye, float unitsPerMeter,
                     const KatanaCameraBasis* sharedBasis = nullptr) noexcept;
 
+// Checks whether a camera's near/far depth range represents a 3D gameplay,
+// world-map, or close-up/cutscene perspective camera (rather than 2D UI).
+bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept;
+
+// Updates a visual culling camera copy to follow the cyclopean VR head pose
+// with a conservative wide symmetric union FOV covering both eyes.
+bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& anchor,
+                                  const std::array<XrView, 2>& eyes, float unitsPerMeter,
+                                  float fovPadding = 1.30f) noexcept;
+
 // NatureSky has already moved the eye. Translate its target and matrices by
 // the same amount, preserving the existing stereo orientation and projection.
 bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept;

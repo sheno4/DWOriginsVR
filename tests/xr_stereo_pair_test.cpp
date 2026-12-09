@@ -179,7 +179,7 @@ struct Submission {
 struct Runtime {
     ID3D12Device* device{};
     ID3D12CommandQueue* queue{};
-    std::array<Swapchain, 5> swapchains{};
+    std::array<Swapchain, 6> swapchains{};
     int swapchainCreates{};
     int swapchainDestroys{};
     int failSwapchainCreate{};
@@ -518,17 +518,22 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info)
     }
     runtime.frameOpen = false;
     Submission result{info->displayTime, info->layerCount};
-    if (info->layerCount == 1 && info->layers && info->layers[0]) {
-        const auto* header = info->layers[0];
-        if (header->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-            const auto& layer = *reinterpret_cast<const XrCompositionLayerProjection*>(header);
-            result.space = layer.space;
-            result.viewCount = layer.viewCount;
-            if (layer.viewCount == result.views.size()) {
-                std::copy_n(layer.views, result.views.size(), result.views.begin());
+    if (info->layerCount > 0 && info->layers) {
+        for (std::uint32_t i = 0; i < info->layerCount; ++i) {
+            const auto* header = info->layers[i];
+            if (!header) {
+                continue;
             }
-        } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
-            result.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(header);
+            if (header->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                const auto& layer = *reinterpret_cast<const XrCompositionLayerProjection*>(header);
+                result.space = layer.space;
+                result.viewCount = layer.viewCount;
+                if (layer.viewCount == result.views.size()) {
+                    std::copy_n(layer.views, result.views.size(), result.views.begin());
+                }
+            } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+                result.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(header);
+            }
         }
     }
     runtime.submissions.push_back(result);
@@ -757,8 +762,9 @@ void TestCopyCapacity(const Gpu& gpu) {
         Require(runtime.releases == 1, "unpaired AFR eye did not use one copy slot");
         CheckEmptyEnded(0);
 
-        // One AFR eye and two complete pairs occupy five of the six outstanding copies.
-        for (int pair = 0; pair < 2; ++pair) {
+        // One AFR eye and four complete pairs occupy all nine outstanding copies
+        // (leaving 0 slots so the next stereo pair is rejected without acquiring).
+        for (int pair = 0; pair < 4; ++pair) {
             const auto frame = BeginStereo(session);
             Require(session.EndStereoFrame(frame, sources.For(frame)), "available slots did not accept a full pair");
             CheckLayer(frame.views, frame.predictedDisplayTime);
@@ -766,9 +772,9 @@ void TestCopyCapacity(const Gpu& gpu) {
         const auto frame = BeginStereo(session);
         const auto previousEnds = runtime.submissions.size();
         const auto previousAcquisitions = runtime.acquisitions;
-        Require(!session.EndStereoFrame(frame, sources.For(frame)), "one available copy slot accepted a stereo pair");
+        Require(!session.EndStereoFrame(frame, sources.For(frame)), "exhausted copy slots accepted a stereo pair");
         CheckEmptyEnded(previousEnds);
-        Require(runtime.acquisitions == previousAcquisitions, "one available copy slot acquired an image");
+        Require(runtime.acquisitions == previousAcquisitions, "exhausted copy slots acquired an image");
     }
     gpu.Wait();
     const auto recovery = BeginStereo(session);
@@ -817,7 +823,9 @@ void TestMenuSubmission(const Gpu& gpu) {
     const auto releases = runtime.releases;
     menuTexture->AddRef();
     const auto menuReferences = menuTexture->Release();
-    Require(session.EndMenuFrame(frame, menuTexture.Get()), "the desktop-size texture did not submit the menu");
+    const XrPosef fixedAnchor{{0, 0, 0, 1}, {0, 0, 0}};
+    Require(session.EndMenuFrame(frame, menuTexture.Get(), &fixedAnchor),
+            "the desktop-size texture did not submit the menu");
     menuTexture->AddRef();
     Require(menuTexture->Release() == menuReferences, "menu submission retained the game back buffer");
     Require(runtime.submissions.size() == menuEnds + 1 && runtime.acquisitions == acquisitions + 1 &&
@@ -826,10 +834,10 @@ void TestMenuSubmission(const Gpu& gpu) {
     Require(submitted.layerCount == 1 && submitted.quad && submitted.viewCount == 0 &&
             submitted.displayTime == frame.predictedDisplayTime, "the menu did not submit just one quad at display time");
     const auto& quad = *submitted.quad;
-    Require(quad.space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_VIEW) &&
-            quad.eyeVisibility == XR_EYE_VISIBILITY_BOTH, "the menu quad was not head-locked and visible to both eyes");
+    Require(quad.space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) &&
+            quad.eyeVisibility == XR_EYE_VISIBILITY_BOTH, "the menu quad was not fixed in localSpace for both eyes");
     Require(quad.pose.position.z < 0.0f && Equal(quad.pose, {{0, 0, 0, 1}, {0, 0, quad.pose.position.z}}),
-            "the menu was not centered directly in front of the viewer");
+            "the menu was not anchored straight ahead of the reference anchor");
     const auto& image = quad.subImage;
     Require(image.swapchain == runtime.lastReleases[1] && image.imageArrayIndex == 0 &&
             image.imageRect.offset.x == 0 && image.imageRect.offset.y == 0 &&
@@ -846,8 +854,19 @@ void TestMenuSubmission(const Gpu& gpu) {
     CheckEmptyEnded(menuEnds + 1);
 
     const auto afterMenu = BeginStereo(session);
-    Require(session.EndStereoFrame(afterMenu, sources.For(afterMenu)), "the menu did not return to stereo");
-    CheckLayer(afterMenu.views, afterMenu.predictedDisplayTime);
+    const auto uiTexture = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
+                                       D3D12_RESOURCE_STATE_COPY_DEST);
+    const dwvr::EyeRenderSource uiSource{uiTexture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, gpu.queue.Get(),
+                                         1, afterMenu.serial, 2};
+    Require(session.EndStereoFrame(afterMenu, afterMenu, sources.For(afterMenu), false, &uiSource, &fixedAnchor),
+            "stereo submission with fixed gameplay UI overlay failed");
+    const auto& withUi = runtime.submissions.back();
+    Require(withUi.layerCount == 2 && withUi.viewCount == 2 && withUi.quad.has_value(),
+            "stereo frame with UI overlay did not submit 2 layers (projection + UI quad)");
+    Require(withUi.quad->space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) &&
+            (withUi.quad->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0,
+            "gameplay UI overlay was not fixed in localSpace with premultiplied alpha blend");
+    gpu.Wait();
 
     const auto rejected = BeginStereo(session);
     const auto previousEnds = runtime.submissions.size();
@@ -971,7 +990,9 @@ void TestMissingStereoPair(const Gpu& gpu) {
     Require(!session.EndStereoFrame(incomplete, oneSource, true), "one eye was accepted as an eye pair");
     CheckEmptyEnded(ends);
 
+    runtime.step = 260'000'000;
     const auto expired = BeginStereo(session);
+    runtime.step = runtime.period;
     ends = runtime.submissions.size();
     Require(!session.EndStereoFrame(expired, {}, true), "expired reprojection counted as a new eye pair");
     CheckEmptyEnded(ends);

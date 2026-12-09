@@ -51,11 +51,23 @@ void ResolveRightLightingInput(SafetyHookContext& ctx) noexcept {
     if (static_cast<std::uint32_t>(ctx.rdx) != kKatanaStereoRightSlot || !recording.pair) {
         return;
     }
-    // Get the input for the two ViewSetting exposure calls and NatureSky draw.
-    // Other routines using this accessor keep their native per-view result.
-    const auto* caller = ReadAt<const void*>(ctx.rsp);
-    if (caller == gameImage + 0x1ca3113 || caller == gameImage + 0x1ca3984 || caller == gameImage + 0x1ee1f16) {
-        SupplyRightSkyLight(ctx.rcx, ctx.rax);
+    // Supply slot 0's directional sky light to every lighting/fog/water consumer
+    // when slot 6 has no direct entry.
+    SupplyRightSkyLight(ctx.rcx, ctx.rax);
+}
+
+void FallbackGetSkyLightByMask(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || !work.pair->views[0] ||
+        reinterpret_cast<const void*>(ctx.rcx) != work.pair->views[1]) {
+        return;
+    }
+    // GetSkyLightByMask (0x1EA5360) is a read-only light-list query used by
+    // StaticNature HeightFog/SSFog, water, and atmospheric scattering passes.
+    // Querying views[0] keeps L/R fog and water lighting identical.
+    ctx.rcx = reinterpret_cast<std::uintptr_t>(work.pair->views[0]);
+    if (FirstReport(Stage::GetSkyLightFallback)) {
+        Log("Katana redirected right-eye GetSkyLightByMask queries to primary view light list.");
     }
 }
 
@@ -250,6 +262,9 @@ constexpr std::uint8_t kSkyDrawResult[]{0x4c, 0x8b, 0x75, 0x90, 0x8b, 0xd8, 0x4c
 constexpr std::uint8_t kSkySplitComposite[]{0xe8, 0x36, 0x76, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kSkySingleComposite[]{0xe8, 0xe3, 0x75, 0x73, 0x00, 0x44, 0x8b, 0x4d, 0x98};
 constexpr std::uint8_t kLightingInput[]{0x48, 0x85, 0xc0, 0x74, 0x05, 0x48, 0x8b, 0x40, 0x08, 0xc3};
+constexpr std::uint8_t kGetSkyLightByMaskBytes[]{
+    0x45, 0x33, 0xc9, 0x44, 0x8b, 0xda, 0x33, 0xc0, 0xf0, 0x44, 0x0f, 0xb1, 0x89, 0x9c, 0x3a, 0x00,
+};
 constexpr std::uint8_t kNatureSkyUpdateProj[]{
     0x0f, 0x28, 0x85, 0xf0, 0x1c, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x30, 0x1d, 0x00, 0x00,
 };
@@ -282,6 +297,7 @@ constexpr std::array kSkySites{
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
     Site{0x1ee4568, kSkySingleComposite, &ObserveSkyComposite},
     Site{0x1ef7306, kLightingInput, &ResolveRightLightingInput},
+    Site{0x1ea5360, kGetSkyLightByMaskBytes, &FallbackGetSkyLightByMask},
 };
 
 }  // namespace

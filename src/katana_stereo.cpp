@@ -55,17 +55,6 @@ bool IsFinite(const XMFLOAT4X4& matrix) noexcept {
     return true;
 }
 
-bool MatchesBaseView(const XMFLOAT4X4& baseView, const XMFLOAT4X4& view) noexcept {
-    for (std::size_t row = 0; row < 4; ++row) {
-        for (std::size_t column = 0; column < 4; ++column) {
-            if (baseView.m[row][column] != view.m[row][column]) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 bool IsRigid(const XMFLOAT4X4& view, const XMMATRIX& matrix) noexcept {
     if (!IsFinite(view) || view._14 != 0.0f || view._24 != 0.0f ||
         view._34 != 0.0f || view._44 != 1.0f) {
@@ -175,8 +164,20 @@ void StoreXyz(XMFLOAT4& target, FXMVECTOR value) noexcept {
 
 bool IsUsableView(const CameraFields& fields) noexcept {
     return IsFinite(fields.eye) && IsFinite(fields.at) && IsFinite(fields.up) &&
-           IsFinite(fields.viewProjection) && MatchesBaseView(fields.baseView, fields.view) &&
-           IsRigid(fields.view, XMLoadFloat4x4(&fields.view));
+           IsFinite(fields.viewProjection) && IsRigid(fields.view, XMLoadFloat4x4(&fields.view));
+}
+
+void ClearCameraRollAndDirtyFlags(std::span<std::byte> camera) noexcept {
+    constexpr std::size_t kCameraRollOffset = 0x150;
+    constexpr std::size_t kCameraDirtyFlagOffset = 0x160;
+    if (camera.size() >= kCameraRollOffset + sizeof(float)) {
+        constexpr float zeroRoll = 0.0f;
+        std::memcpy(camera.data() + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
+    }
+    if (camera.size() >= kCameraDirtyFlagOffset + 2) {
+        camera[kCameraDirtyFlagOffset] = std::byte{0};
+        camera[kCameraDirtyFlagOffset + 1] = std::byte{0};
+    }
 }
 
 }  // namespace
@@ -253,13 +254,118 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
     std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
     std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
                 sizeof(fields.verticalFov) + sizeof(fields.aspect));
-    // Zero camera->roll (+0x150) when present so Camera::BuildView (0x23bfc70)
-    // reproduces fields.view from (eye, at, up) without double-applying roll.
-    constexpr std::size_t kCameraRollOffset = 0x150;
-    if (camera.size() >= kCameraRollOffset + sizeof(float)) {
-        constexpr float zeroRoll = 0.0f;
-        std::memcpy(camera.data() + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
+    // Zero camera->roll (+0x150) and view/proj dirty flags (+0x160/+0x161) when
+    // present so Camera::BuildView reproduces fields.view without double-applying roll.
+    ClearCameraRollAndDirtyFlags(camera);
+    return true;
+}
+
+bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept {
+    return std::isfinite(nearPlane) && std::isfinite(farPlane) && nearPlane > 0.0f &&
+           farPlane >= 1000.0f && farPlane > nearPlane;
+}
+
+bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& anchor,
+                                  const std::array<XrView, 2>& eyes, float unitsPerMeter,
+                                  float fovPadding) noexcept {
+    if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
+        !std::isfinite(fovPadding) || fovPadding < 1.0f || fovPadding > 3.0f) {
+        return false;
     }
+
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
+        return false;
+    }
+    const XMMATRIX nativeView = XMLoadFloat4x4(&fields.view);
+    const auto eyeToTarget = XMVectorSubtract(XMLoadFloat4(&fields.at), XMLoadFloat4(&fields.eye));
+    const float distance = XMVectorGetX(XMVector3Length(eyeToTarget));
+    if (!std::isfinite(distance) || distance <= 0.0f) {
+        return false;
+    }
+
+    XMVECTOR anchorRotation{};
+    XMVECTOR anchorPosition{};
+    XMVECTOR leftRotation{};
+    XMVECTOR leftPosition{};
+    XMVECTOR rightRotation{};
+    XMVECTOR rightPosition{};
+    if (!ReadPose(anchor, unitsPerMeter, anchorRotation, anchorPosition) ||
+        !ReadPose(eyes[0].pose, unitsPerMeter, leftRotation, leftPosition) ||
+        !ReadPose(eyes[1].pose, unitsPerMeter, rightRotation, rightPosition)) {
+        return false;
+    }
+
+    constexpr float rightAngle = std::numbers::pi_v<float> / 2.0f;
+    const auto validAngle = [](float value) {
+        return std::isfinite(value) && std::fabs(value) < rightAngle;
+    };
+    float tanHalfX = 0.0f;
+    float tanHalfY = 0.0f;
+    for (const auto& eye : eyes) {
+        if (!validAngle(eye.fov.angleLeft) || !validAngle(eye.fov.angleRight) ||
+            !validAngle(eye.fov.angleDown) || !validAngle(eye.fov.angleUp)) {
+            return false;
+        }
+        const float left = std::tan(eye.fov.angleLeft);
+        const float right = std::tan(eye.fov.angleRight);
+        const float bottom = std::tan(eye.fov.angleDown);
+        const float top = std::tan(eye.fov.angleUp);
+        if (right <= left || top <= bottom) {
+            return false;
+        }
+        tanHalfX = std::fmax(tanHalfX, std::fmax(std::fabs(left), std::fabs(right)));
+        tanHalfY = std::fmax(tanHalfY, std::fmax(std::fabs(bottom), std::fabs(top)));
+    }
+    constexpr float kMaxCullingTan = 7.1153697f;  // tan(82 degrees)
+    tanHalfX = std::fmin(tanHalfX * fovPadding, kMaxCullingTan);
+    tanHalfY = std::fmin(tanHalfY * fovPadding, kMaxCullingTan);
+    if (!std::isfinite(tanHalfX) || !std::isfinite(tanHalfY) || tanHalfX <= 0.0f || tanHalfY <= 0.0f) {
+        return false;
+    }
+
+    const XMVECTOR headPosition = XMVectorScale(XMVectorAdd(leftPosition, rightPosition), 0.5f);
+    const XMVECTOR headRotation = XMQuaternionNormalize(XMQuaternionSlerp(leftRotation, rightRotation, 0.5f));
+    const XMMATRIX anchorPose = XMMatrixRotationQuaternion(anchorRotation) *
+                                XMMatrixTranslationFromVector(anchorPosition);
+    const XMMATRIX inverseHeadPose = XMMatrixTranslationFromVector(XMVectorNegate(headPosition)) *
+                                     XMMatrixRotationQuaternion(XMQuaternionConjugate(headRotation));
+    const XMMATRIX newView = nativeView * anchorPose * inverseHeadPose;
+    XMStoreFloat4x4(&fields.view, newView);
+    if (!IsRigid(fields.view, newView)) {
+        return false;
+    }
+    fields.baseView = fields.view;
+
+    const float clipWScale = -fields.projection._34;
+    fields.projection._11 = clipWScale / tanHalfX;
+    fields.projection._22 = clipWScale / tanHalfY;
+    fields.projection._31 = 0.0f;
+    fields.projection._32 = 0.0f;
+    fields.verticalFov = 2.0f * std::atan(tanHalfY);
+    fields.aspect = tanHalfX / tanHalfY;
+
+    XMStoreFloat4x4(&fields.viewProjection, newView * XMLoadFloat4x4(&fields.projection));
+    const XMMATRIX headToWorld = XMMatrixInverse(nullptr, newView);
+    const auto headWorld = headToWorld.r[3];
+    const auto backward = XMVector3Normalize(headToWorld.r[2]);
+    const auto targetWorld = XMVectorSubtract(headWorld, XMVectorScale(backward, distance));
+    StoreXyz(fields.eye, headWorld);
+    StoreXyz(fields.at, targetWorld);
+    StoreXyz(fields.up, XMVector3Normalize(headToWorld.r[1]));
+    if (!IsFinite(fields.eye) || !IsFinite(fields.at) || !IsFinite(fields.up) ||
+        !IsFinite(fields.projection) || !IsFinite(fields.viewProjection) ||
+        !std::isfinite(fields.verticalFov) || !std::isfinite(fields.aspect)) {
+        return false;
+    }
+
+    std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
+    std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
+                sizeof(fields.verticalFov) + sizeof(fields.aspect));
+    ClearCameraRollAndDirtyFlags(camera);
     return true;
 }
 
@@ -599,6 +705,7 @@ bool KatanaEyeCameras::Write(std::size_t eye, std::span<std::byte> nativeCamera)
     }
     std::memcpy(nativeCamera.data() + cameraFieldsOffset, cameras_[eye].data() + cameraFieldsOffset,
                 sizeof(CameraFields));
+    ClearCameraRollAndDirtyFlags(nativeCamera);
     return true;
 }
 
