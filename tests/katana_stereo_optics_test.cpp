@@ -1397,6 +1397,81 @@ bool TestScreenEdgeVfxCameraAndOverheadConstantAngularSize() {
             return false;
         }
     }
+
+    // 3. Verify LevelXrAnchorPose strips launch-time pitch & roll (including straight-down
+    //    gaze fallback) so 3D world and straight-ahead curved HUD share one strictly upright
+    //    horizon with zero downward tilt.
+    {
+        // Combined yaw=+35 deg, pitch=-25 deg (looking down), roll=+18 deg.
+        // DirectXMath XMQuaternionMultiply(A, B) applies A then B; for OpenXR column-vector
+        // composition R_y(yaw) * R_x(pitch) * R_z(roll), apply roll, then pitch, then yaw.
+        const XMVECTOR yawQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), 35.0f * kDeg);
+        const XMVECTOR pitchQ = XMQuaternionRotationAxis(XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f), -25.0f * kDeg);
+        const XMVECTOR rollQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), 18.0f * kDeg);
+        const XMVECTOR combinedQ = XMQuaternionNormalize(XMQuaternionMultiply(rollQ, XMQuaternionMultiply(pitchQ, yawQ)));
+        XMFLOAT4 cq{};
+        XMStoreFloat4(&cq, combinedQ);
+        const XrPosef tiltedLaunch{{cq.x, cq.y, cq.z, cq.w}, {0.2f, 1.6f, -0.3f}};
+        const XrPosef leveled = LevelXrAnchorPose(tiltedLaunch);
+        const float expectedHalfYaw = 0.5f * 35.0f * kDeg;
+        if (!Near(leveled.orientation.x, 0.0f, 1.0e-5f) ||
+            !Near(leveled.orientation.z, 0.0f, 1.0e-5f) ||
+            !Near(leveled.orientation.y, std::sin(expectedHalfYaw), 1.0e-4f) ||
+            !Near(leveled.orientation.w, std::cos(expectedHalfYaw), 1.0e-4f) ||
+            !Near(leveled.position.x, 0.2f, 1.0e-5f) ||
+            !Near(leveled.position.y, 1.6f, 1.0e-5f) ||
+            !Near(leveled.position.z, -0.3f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: LevelXrAnchorPose did not strip pitch/roll cleanly: q=(%g,%g,%g,%g)\n",
+                         leveled.orientation.x, leveled.orientation.y, leveled.orientation.z, leveled.orientation.w);
+            return false;
+        }
+        // Extreme straight-down pitch (-90 deg) with +40 deg yaw must still recover exact +40 deg yaw!
+        const XMVECTOR downYawQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), 40.0f * kDeg);
+        const XMVECTOR downPitchQ = XMQuaternionRotationAxis(XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f), -90.0f * kDeg);
+        const XMVECTOR straightDownQ = XMQuaternionNormalize(XMQuaternionMultiply(downPitchQ, downYawQ));
+        XMFLOAT4 sdq{};
+        XMStoreFloat4(&sdq, straightDownQ);
+        const XrPosef downLeveled = LevelXrAnchorPose({{sdq.x, sdq.y, sdq.z, sdq.w}, {0.0f, 1.5f, 0.0f}});
+        const float expectedDownHalfYaw = 0.5f * 40.0f * kDeg;
+        if (!Near(downLeveled.orientation.x, 0.0f, 1.0e-5f) ||
+            !Near(downLeveled.orientation.z, 0.0f, 1.0e-5f) ||
+            !Near(std::fabs(downLeveled.orientation.y), std::fabs(std::sin(expectedDownHalfYaw)), 1.0e-4f) ||
+            !Near(std::fabs(downLeveled.orientation.w), std::fabs(std::cos(expectedDownHalfYaw)), 1.0e-4f)) {
+            std::fprintf(stderr, "FAIL: LevelXrAnchorPose straight-down fallback failed: q=(%g,%g,%g,%g)\n",
+                         downLeveled.orientation.x, downLeveled.orientation.y,
+                         downLeveled.orientation.z, downLeveled.orientation.w);
+            return false;
+        }
+        // With leveled anchor and a level eye matching yaw, ApplyKatanaEye reproduces exact nativeView
+        // AND the curved HUD center column is strictly vertical (zero downward tilt: top.xz == bot.xz).
+        XrView levelEye{XR_TYPE_VIEW};
+        levelEye.pose = leveled;
+        levelEye.fov = {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg};
+        auto worldCam = native;
+        if (!ApplyKatanaEye(worldCam, leveled, levelEye, kUnitsPerMeter)) {
+            std::fprintf(stderr, "FAIL: ApplyKatanaEye failed with leveled anchor\n");
+            return false;
+        }
+        XMFLOAT4X4 nativeV{}, leveledV{};
+        std::memcpy(&nativeV, native.data() + 0x80, sizeof(nativeV));
+        std::memcpy(&leveledV, worldCam.data() + 0x80, sizeof(leveledV));
+        if (!Near(leveledV._22, nativeV._22, 1.0e-4f) || !Near(leveledV._23, nativeV._23, 1.0e-4f)) {
+            std::fprintf(stderr, "FAIL: Leveled anchor introduced pitch into 3D world view\n");
+            return false;
+        }
+        CurvedHudConstants hudC{};
+        const std::array<XrView, 2> levelPair{levelEye, levelEye};
+        std::array<float, 3> wTop{}, ndcTop{}, wBot{}, ndcBot{}, wMid{}, ndcMid{};
+        if (!BuildCurvedHudConstants(leveled, levelPair, 0u, CurvedHudParams{}, true, true, hudC) ||
+            !EvaluateCurvedHudPoint(hudC, 0.5f, 0.0f, wTop, ndcTop) ||
+            !EvaluateCurvedHudPoint(hudC, 0.5f, 0.5f, wMid, ndcMid) ||
+            !EvaluateCurvedHudPoint(hudC, 0.5f, 1.0f, wBot, ndcBot) ||
+            !Near(wTop[0], wBot[0], 1.0e-4f) || !Near(wTop[2], wBot[2], 1.0e-4f) ||
+            !Near(wMid[1], leveled.position.y, 1.0e-4f) || !Near(ndcMid[1], 0.0f, 1.0e-4f)) {
+            std::fprintf(stderr, "FAIL: Curved HUD straight-ahead center column tilted or off eye-level\n");
+            return false;
+        }
+    }
     return true;
 }
 

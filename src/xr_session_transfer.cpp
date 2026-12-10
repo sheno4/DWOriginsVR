@@ -765,7 +765,11 @@ bool XrSession::Impl::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* pre
     menu.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     menu.subImage.swapchain = menuSwapchain.handle;
     menu.subImage.imageRect.extent = menuSwapchain.extent;
-    menu.pose = ComputeFixedUiQuadPose(menuAnchor ? *menuAnchor : frame.head, kMenuDistanceMeters);
+    // Anchor menu yaw to the reference anchor while keeping vertical/lateral
+    // origin at the player's current eye height so the quad stays strictly upright
+    // at eye level without tilting downward when sitting or adjusting posture.
+    const XrPosef menuRef{menuAnchor ? menuAnchor->orientation : frame.head.orientation, frame.head.position};
+    menu.pose = ComputeFixedUiQuadPose(menuRef, kMenuDistanceMeters);
     menu.size = {std::min(kMenuMaxWidthMeters, kMenuMaxHeightMeters * aspect),
                  std::min(kMenuMaxHeightMeters, kMenuMaxWidthMeters / aspect)};
     return FinishFrame(nullptr, &menu);

@@ -24,6 +24,11 @@ bool IsIdentityUvRect(const XrBlitUvRect& rect) noexcept;
 // that samples the exact asymmetric OpenXR eye frustum [tanL, tanR] x [tanD, tanU].
 XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept;
 
+// Removes pitch and roll from a head/reference pose in localSpace, keeping only
+// horizontal yaw around +Y and position so the 3D world, curved HUD, and menu
+// layers share one strictly level, gravity-upright horizon with zero downward tilt.
+XrPosef LevelXrAnchorPose(const XrPosef& pose) noexcept;
+
 // Computes a fixed straight-ahead upright quad pose in localSpace from the
 // player's reference anchor (yaw-only horizontal forward, zero pitch/roll).
 XrPosef ComputeFixedUiQuadPose(const XrPosef& anchor, float distanceMeters) noexcept;

@@ -4,6 +4,7 @@
 #include "dxgi_hooks.hpp"
 #include "game_build.hpp"
 #include "log.hpp"
+#include "xr_blit.hpp"
 #include "xr_session.hpp"
 
 #ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
@@ -163,7 +164,7 @@ public:
 #ifdef DWORIGINSVR_EXPERIMENTAL_STEREO
         if (frame && xr_.PrepareStereoSubmission()) {
             if (!anchor_ || anchorOrigin_ != frame->trackingOrigin) {
-                anchor_ = frame->head;
+                anchor_ = LevelXrAnchorPose(frame->head);
                 anchorOrigin_ = frame->trackingOrigin;
             }
             ArmKatanaStereo(*frame, *anchor_, present + 1);

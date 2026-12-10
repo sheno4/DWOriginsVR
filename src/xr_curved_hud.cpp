@@ -1,6 +1,7 @@
 #include "xr_curved_hud.hpp"
 
 #include "log.hpp"
+#include "xr_blit.hpp"
 
 #include <d3dcompiler.h>
 
@@ -332,19 +333,13 @@ bool BuildCurvedHudConstants(const XrPosef& anchor, const std::array<XrView, 2>&
         return false;
     }
 
-    // Extract horizontal forward (yaw-only) from anchor orientation, ignoring pitch/roll.
-    float fx = 0.0f;
-    float fz = -1.0f;
-    float anx{}, any{}, anz{}, anw{};
-    if (NormalizeQuat(anchor.orientation, anx, any, anz, anw)) {
-        const float rx = -2.0f * (anx * anz + anw * any);
-        const float rz = -(1.0f - 2.0f * (anx * anx + any * any));
-        const float horizLen = std::hypot(rx, rz);
-        if (std::isfinite(horizLen) && horizLen > 1.0e-4f) {
-            fx = rx / horizLen;
-            fz = rz / horizLen;
-        }
-    }
+    // Extract horizontal forward (yaw-only) from anchor orientation, ignoring pitch/roll
+    // (including straight-up/down fallback via LevelXrAnchorPose).
+    const XrPosef leveledAnchor = LevelXrAnchorPose(anchor);
+    const float qy = leveledAnchor.orientation.y;
+    const float qw = leveledAnchor.orientation.w;
+    const float fx = -2.0f * qw * qy;
+    const float fz = -(1.0f - 2.0f * qy * qy);
     // Right-handed horizontal basis: forward=(fx,0,fz), up=(0,1,0), right=forward x up=(-fz,0,fx).
     const float rx = -fz;
     const float rz = fx;

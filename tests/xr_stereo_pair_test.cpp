@@ -823,8 +823,10 @@ void TestMenuSubmission(const Gpu& gpu) {
     const auto releases = runtime.releases;
     menuTexture->AddRef();
     const auto menuReferences = menuTexture->Release();
-    const XrPosef fixedAnchor{{0, 0, 0, 1}, {0, 0, 0}};
-    Require(session.EndMenuFrame(frame, menuTexture.Get(), &fixedAnchor),
+    // Pass a pitched/rolled anchor with stale vertical height (+0.4m) to verify
+    // EndMenuFrame strips pitch/roll and anchors vertically at current head eye level.
+    const XrPosef pitchedStaleAnchor{{-0.17364818f, 0.0f, 0.0f, 0.98480775f}, {0.0f, 0.4f, 0.0f}};
+    Require(session.EndMenuFrame(frame, menuTexture.Get(), &pitchedStaleAnchor),
             "the desktop-size texture did not submit the menu");
     menuTexture->AddRef();
     Require(menuTexture->Release() == menuReferences, "menu submission retained the game back buffer");
@@ -836,8 +838,9 @@ void TestMenuSubmission(const Gpu& gpu) {
     const auto& quad = *submitted.quad;
     Require(quad.space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) &&
             quad.eyeVisibility == XR_EYE_VISIBILITY_BOTH, "the menu quad was not fixed in localSpace for both eyes");
-    Require(quad.pose.position.z < 0.0f && Equal(quad.pose, {{0, 0, 0, 1}, {0, 0, quad.pose.position.z}}),
-            "the menu was not anchored straight ahead of the reference anchor");
+    Require(quad.pose.position.z < frame.head.position.z &&
+                Equal(quad.pose, {{0, 0, 0, 1}, {frame.head.position.x, frame.head.position.y, quad.pose.position.z}}),
+            "the menu was not anchored straight ahead upright at current head eye level");
     const auto& image = quad.subImage;
     Require(image.swapchain == runtime.lastReleases[1] && image.imageArrayIndex == 0 &&
             image.imageRect.offset.x == 0 && image.imageRect.offset.y == 0 &&

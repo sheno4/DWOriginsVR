@@ -3,12 +3,47 @@
 #include "katana_dlss_stereo.hpp"
 #include "katana_menu_state.hpp"
 #include "log.hpp"
+#include "xr_blit.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 #include <utility>
 
 namespace dwvr {
+namespace {
+
+void UpdateLeveledAnchor(std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin,
+                         const XrPosef& head, std::uint64_t trackingOrigin) noexcept {
+    anchor = LevelXrAnchorPose(head);
+    anchorOrigin = trackingOrigin;
+    const float qx = head.orientation.x;
+    const float qy = head.orientation.y;
+    const float qz = head.orientation.z;
+    const float qw = head.orientation.w;
+    const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (std::isfinite(normSq) && normSq > 1.0e-6f) {
+        const float inv = 1.0f / std::sqrt(normSq);
+        const float nx = qx * inv;
+        const float ny = qy * inv;
+        const float nz = qz * inv;
+        const float nw = qw * inv;
+        const float fwdY = -2.0f * (ny * nz - nw * nx);
+        const float rightY = 2.0f * (nx * ny + nw * nz);
+        const float radToDeg = 180.0f / std::numbers::pi_v<float>;
+        const float pitchDeg = std::asin(std::clamp(fwdY, -1.0f, 1.0f)) * radToDeg;
+        const float rollDeg = std::asin(std::clamp(rightY, -1.0f, 1.0f)) * radToDeg;
+        char message[192]{};
+        std::snprintf(message, sizeof(message),
+                      "OpenXR leveled anchor pose (removed pitch=%+.1f deg, roll=%+.1f deg) for strictly upright world and front UI.",
+                      static_cast<double>(pitchDeg), static_cast<double>(rollDeg));
+        Log(message);
+    }
+}
+
+}  // namespace
 
 NativeStereoCoordinator::NativeStereoCoordinator(HMODULE game, bool stereoReady) noexcept
     : game_(game), stereoReady_(stereoReady) {}
@@ -37,8 +72,7 @@ bool NativeStereoCoordinator::TrySupplyViews(const void* scene, bool configured,
         return false;
     }
     if (anchorOrigin != next->trackingOrigin) {
-        anchor = next->head;
-        anchorOrigin = next->trackingOrigin;
+        UpdateLeveledAnchor(anchor, anchorOrigin, next->head, next->trackingOrigin);
     }
     return IssueRequestLocked(*next, anchor);
 }
@@ -243,14 +277,12 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
             const auto frame = *nativeFrame_;
             nativeFrame_.reset();
             if (!anchor || anchorOrigin != frame.trackingOrigin) {
-                anchor = frame.head;
-                anchorOrigin = frame.trackingOrigin;
+                UpdateLeveledAnchor(anchor, anchorOrigin, frame.head, frame.trackingOrigin);
             }
             xr.EndMenuFrame(frame, backbuffer, anchor ? &*anchor : nullptr);
         } else if (const auto frame = xr.BeginStereoFrame()) {
             if (!anchor || anchorOrigin != frame->trackingOrigin) {
-                anchor = frame->head;
-                anchorOrigin = frame->trackingOrigin;
+                UpdateLeveledAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin);
             }
             xr.EndMenuFrame(*frame, backbuffer, anchor ? &*anchor : nullptr);
         }
@@ -305,8 +337,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
         return;
     }
     if (!anchor || anchorOrigin != frame->trackingOrigin) {
-        anchor = frame->head;
-        anchorOrigin = frame->trackingOrigin;
+        UpdateLeveledAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin);
     }
     if (!xr.PrepareStereoSubmission()) {
         xr.EndStereoFrame(*frame, {});

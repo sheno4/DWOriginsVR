@@ -219,31 +219,68 @@ XrBlitUvRect ComputeSymmetricFovUvRect(const XrFovf& fov) noexcept {
     return rect;
 }
 
-XrPosef ComputeFixedUiQuadPose(const XrPosef& anchor, float distanceMeters) noexcept {
-    const float qx = anchor.orientation.x;
-    const float qy = anchor.orientation.y;
-    const float qz = anchor.orientation.z;
-    const float qw = anchor.orientation.w;
+namespace {
+
+void ExtractHorizontalForward(const XrQuaternionf& orientation, float& outFx, float& outFz) noexcept {
+    outFx = 0.0f;
+    outFz = -1.0f;
+    const float qx = orientation.x;
+    const float qy = orientation.y;
+    const float qz = orientation.z;
+    const float qw = orientation.w;
+    if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) {
+        return;
+    }
+    const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (!std::isfinite(normSq) || normSq <= 1.0e-6f) {
+        return;
+    }
+    const float invNorm = 1.0f / std::sqrt(normSq);
+    const float nx = qx * invNorm;
+    const float ny = qy * invNorm;
+    const float nz = qz * invNorm;
+    const float nw = qw * invNorm;
+    // Local forward (0, 0, -1) rotated by orientation, projected onto XZ.
+    float rx = -2.0f * (nx * nz + nw * ny);
+    float rz = -(1.0f - 2.0f * (nx * nx + ny * ny));
+    float horizLen = std::hypot(rx, rz);
+    if (!std::isfinite(horizLen) || horizLen <= 1.0e-4f) {
+        // Looking straight up or down: recover horizontal forward from +X right projected onto XZ.
+        // Right-handed: cross(+Y, right) = (rightZ, 0, -rightX).
+        const float rightX = 1.0f - 2.0f * (ny * ny + nz * nz);
+        const float rightZ = 2.0f * (nx * nz - nw * ny);
+        rx = rightZ;
+        rz = -rightX;
+        horizLen = std::hypot(rx, rz);
+    }
+    if (std::isfinite(horizLen) && horizLen > 1.0e-4f) {
+        outFx = rx / horizLen;
+        outFz = rz / horizLen;
+    }
+}
+
+}  // namespace
+
+XrPosef LevelXrAnchorPose(const XrPosef& pose) noexcept {
     float fx = 0.0f;
     float fz = -1.0f;
-    if (std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qz) && std::isfinite(qw)) {
-        const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
-        if (normSq > 1.0e-6f) {
-            const float invNorm = 1.0f / std::sqrt(normSq);
-            const float nx = qx * invNorm;
-            const float ny = qy * invNorm;
-            const float nz = qz * invNorm;
-            const float nw = qw * invNorm;
-            // Local forward (0, 0, -1) rotated by anchor orientation, projected onto XZ.
-            const float rx = -2.0f * (nx * nz + nw * ny);
-            const float rz = -(1.0f - 2.0f * (nx * nx + ny * ny));
-            const float horizLen = std::hypot(rx, rz);
-            if (std::isfinite(horizLen) && horizLen > 1.0e-4f) {
-                fx = rx / horizLen;
-                fz = rz / horizLen;
-            }
-        }
-    }
+    ExtractHorizontalForward(pose.orientation, fx, fz);
+    const float yaw = std::atan2(-fx, -fz);
+    const float halfYaw = 0.5f * yaw;
+    return {
+        {0.0f, std::sin(halfYaw), 0.0f, std::cos(halfYaw)},
+        {
+            std::isfinite(pose.position.x) ? pose.position.x : 0.0f,
+            std::isfinite(pose.position.y) ? pose.position.y : 0.0f,
+            std::isfinite(pose.position.z) ? pose.position.z : 0.0f,
+        },
+    };
+}
+
+XrPosef ComputeFixedUiQuadPose(const XrPosef& anchor, float distanceMeters) noexcept {
+    float fx = 0.0f;
+    float fz = -1.0f;
+    ExtractHorizontalForward(anchor.orientation, fx, fz);
     const float yaw = std::atan2(-fx, -fz);
     const float halfYaw = 0.5f * yaw;
     const float dist = (std::isfinite(distanceMeters) && distanceMeters > 0.1f) ? distanceMeters : 2.0f;
