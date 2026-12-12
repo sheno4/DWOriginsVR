@@ -135,15 +135,20 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
            IsKatanaGameplayDepthRange(Read<float>(rightView + 0x140), Read<float>(rightView + 0x144));
 }
 
-bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept {
+bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
+                              std::uintptr_t* outScene) noexcept {
     if (!ready.load(std::memory_order_acquire) || selectedScene.load(std::memory_order_acquire) == 0) {
         return false;
     }
     AcquireSRWLockShared(&handoff);
-    const bool valid = tracking.has_value() && (TrackingClock::now() - tracking->sampledAt) <= kMaxTrackingAge;
+    const bool valid = tracking.has_value() && (TrackingClock::now() - tracking->sampledAt) <= kMaxTrackingAge &&
+                       (!outScene || tracking->scene == selectedScene.load(std::memory_order_acquire));
     if (valid) {
         outAnchor = tracking->anchor;
         outEyes = tracking->frame.views;
+        if (outScene) {
+            *outScene = tracking->scene;
+        }
     }
     ReleaseSRWLockShared(&handoff);
     return valid;
@@ -386,8 +391,9 @@ KatanaNativeViewStats GetKatanaNativeViewStats() noexcept {
     };
 }
 
-bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept {
-    return TryGetActiveHeadTracking(outAnchor, outEyes);
+bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
+                              std::uintptr_t* outScene) noexcept {
+    return TryGetActiveHeadTracking(outAnchor, outEyes, outScene);
 }
 
 }  // namespace dwvr

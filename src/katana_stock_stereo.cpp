@@ -577,6 +577,63 @@ std::uint32_t ViewSubsystemMask(const std::byte* view) noexcept {
     return mask;
 }
 
+void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, bool restored) noexcept {
+    // Count every wrapper, including ones which failed to capture both colors.
+    // Trace every frame only on request. Opening the log in a draw loop can
+    // otherwise cause missed handoffs on the render thread.
+    static const bool trace = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"DWORIGINSVR_STEREO_TRACE", value, 2) == 1 && value[0] == L'1';
+    }();
+    struct Counts {
+        SceneRenderInputs scene{};
+        unsigned frames{}, incomplete{}, unequal{}, aligned{};
+        bool sawComposite{}, sawOverhead{};
+    };
+    thread_local Counts counts;
+    // PublishCompletedJob increments sceneEpoch for each package, including
+    // consecutive frames of one scene. Group by the authored inputs instead.
+    if (counts.scene != inputs) {
+        counts = {};
+        counts.scene = inputs;
+    }
+    const auto& samples = work.cloudSamples.inputs;
+    const auto asymmetric = [](unsigned mask) {
+        return (mask & 0x15u) != ((mask >> 1) & 0x15u);
+    };
+    const bool unequal = asymmetric(work.skyCallEyes) || asymmetric(work.skyCompositeEyes) ||
+        asymmetric(work.skyProjectionEyes) || asymmetric(work.skyRayOpticsEyes) ||
+        asymmetric(work.skyDomeOpticsEyes) || asymmetric(work.skyCenterMask) ||
+        work.skyResults[0] != work.skyResults[1] || samples[0].has_value() != samples[1].has_value();
+    const bool incomplete = work.colorEyes != 2 || !restored;
+    const bool firstComposite = !counts.sawComposite && work.skyCompositeEyes == 3;
+    const bool firstOverhead = !counts.sawOverhead &&
+        (work.overheadMatched[0] || work.overheadMatched[1] || work.overheadFallback[0] || work.overheadFallback[1]);
+    counts.sawComposite |= firstComposite;
+    counts.sawOverhead |= firstOverhead;
+    ++counts.frames;
+    counts.incomplete += incomplete;
+    counts.unequal += unequal;
+    counts.aligned += work.cloudSamples.aligned;
+    if (!trace && counts.frames != 1 && counts.frames % 600 != 0 && !firstComposite && !firstOverhead &&
+        !(incomplete && counts.incomplete == 1) && !(unequal && counts.unequal == 1) &&
+        !(work.cloudSamples.aligned && counts.aligned == 1)) {
+        return;
+    }
+    char message[512]{};
+    std::snprintf(message, sizeof(message),
+        "Katana stereo passes epoch=%llu frame=%llu colors=%u restored=%u called=%#x pre=%u/%u "
+        "optics=%#x rays=%#x dome=%#x centered=%#x composite=%#x cloudIn=%d/%d aligned=%u "
+        "overhead=%u/%u fallback=%u/%u totals(frames=%u incomplete=%u unequalSky=%u aligned=%u).",
+        static_cast<unsigned long long>(work.pair->sceneEpoch), static_cast<unsigned long long>(work.pair->frameSerial),
+        work.colorEyes, static_cast<unsigned>(restored), work.skyCallEyes, work.skyResults[0], work.skyResults[1],
+        work.skyProjectionEyes, work.skyRayOpticsEyes, work.skyDomeOpticsEyes, work.skyCenterMask, work.skyCompositeEyes,
+        samples[0] ? static_cast<int>(samples[0]->phase) : -1, samples[1] ? static_cast<int>(samples[1]->phase) : -1,
+        static_cast<unsigned>(work.cloudSamples.aligned), work.overheadMatched[0], work.overheadMatched[1],
+        work.overheadFallback[0], work.overheadFallback[1], counts.frames, counts.incomplete, counts.unequal, counts.aligned);
+    Log(message);
+}
+
 void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
     if (!work.stack || ctx.rsp != work.stack || reinterpret_cast<const void*>(ctx.r13) != work.context) {
@@ -591,6 +648,7 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&
                                activeColor->surface == work.base.surface;
     if (work.pair && (work.colorEyes != 2 || !stateRestored)) {
+        ReportStereoPasses(work, lastReportedScene, stateRestored);
         if (FirstReport(Stage::StereoColors)) {
             char message[146]{};
             std::snprintf(message, sizeof(message),
@@ -619,6 +677,7 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
             work.scene.scene, Read<const void*>(left, kKatanaSkyResourceOffset),
             Read<const void*>(left, 0x23e0), Read<const void*>(left, 0x23e8),
         };
+        ReportStereoPasses(work, inputs, stateRestored);
         if (inputs != lastReportedScene) {
             lastReportedScene = inputs;
             const auto skyInputs = [](const void* view) {
@@ -644,7 +703,8 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
                           "Katana NatureSky scene=%u inputs=%#x/%#x called=%#x eyeOptics=%#x rayOptics=%#x "
                           "domeOptics=%#x prepasses=%u/%u composite=%#x sharedHistory=%u.",
                           rev, skyInputs(left), skyInputs(right), work.skyCallEyes, work.skyProjectionEyes,
-                          work.skyRayOpticsEyes, work.skyDomeOpticsEyes, work.skyResults[0], work.skyResults[1],
+                          (work.skyRayOpticsEyes | (work.skyRayOpticsEyes >> 2)) & 3u, work.skyDomeOpticsEyes,
+                          work.skyResults[0], work.skyResults[1],
                           work.skyCompositeEyes, static_cast<unsigned>(sharedHistory));
             Log(message);
             const auto lightCount = [](const std::byte* view, std::size_t listOffset) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "katana_native_views.hpp"
+#include "katana_stereo.hpp"
 
 #include <safetyhook.hpp>
 
@@ -71,6 +72,12 @@ struct Recording {
     std::uint32_t skyCallEyes{};
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
+    std::uint32_t skyCenterMask{};
+    KatanaCloudSamplePair cloudSamples{};
+    bool overheadSnapshotReady{};
+    std::array<std::byte, 64> overheadHeadToWorld{};
+    std::array<unsigned, 2> overheadMatched{};
+    std::array<unsigned, 2> overheadFallback{};
     std::array<std::optional<std::uint32_t>, 2> dlssViewports{};
     bool worldPackage{};
     bool rightReflectionBindings{};

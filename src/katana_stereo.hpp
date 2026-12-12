@@ -161,10 +161,8 @@ bool BuildKatanaHeadAlignedPlaneTransform(std::span<const std::byte, 64> vpOrigB
                                           std::span<std::byte, 64> outAffineBytes,
                                           std::array<float, 3>* outPlaneCenter = nullptr) noexcept;
 
-// Builds a row-vector 4x4 affine matrix mapping a unit's overhead UI cluster
-// (centered at canvas NDC pivotNdcX/Y) directly into 3D world space at worldPos
-// using a roll-free upright head-facing basis, preserving constant angular scale
-// and 16:9 glyph/bar proportions across all battle and overworld distances.
+// Anchors the UI at the unit in world space. Scale by forward depth so the
+// projected size agrees with the fallback plane even near a frustum edge.
 bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigBytes,
                                         float pivotNdcX, float pivotNdcY,
                                         const std::array<float, 3>& worldPos,
@@ -189,6 +187,18 @@ bool AdjustKatanaUiAffineForW(std::span<const std::byte, 64> baseAffineBytes,
                               float refW, float elementW,
                               std::span<std::byte, 64> outAffineBytes) noexcept;
 
+// #328 executes after temporal resolve. Use this eye's symmetric OpenXR
+// bounding frustum without jitter when it matches the native lens.
+bool BuildKatanaOverheadViewProjection(std::span<const std::byte> camera, const XrFovf& fov,
+                                       std::span<std::byte, 64> out) noexcept;
+
+// Keep perspective placement of the pivot while sizing glyphs and bars at
+// the canvas reference depth. Native animation/health scaling stays in elem.
+bool BuildKatanaOverheadElement(std::span<const std::byte, 64> elem,
+                                std::span<const std::byte, 64> affine,
+                                const std::array<float, 3>& pivot, float refW, float elementW,
+                                std::span<std::byte, 64> out) noexcept;
+
 // Projects a 3D world point through a row-vector ViewProjection matrix into NDC.
 // Returns false if the point is behind the camera (clip.w <= 0) or non-finite.
 bool ProjectKatanaWorldToNdc(const std::array<float, 3>& worldPos,
@@ -199,6 +209,28 @@ bool ProjectKatanaWorldToNdc(const std::array<float, 3>& worldPos,
 bool MultiplyKatanaMatrix4x4(std::span<const std::byte, 64> lhsBytes,
                              std::span<const std::byte, 64> rhsBytes,
                              std::span<std::byte, 64> outBytes) noexcept;
+
+// The far sky has no IPD parallax. Move only a pass-local camera to the
+// midpoint of the rendered eyes, keeping its height offset and optical axes.
+bool CenterKatanaSkyCamera(std::span<std::byte> camera, std::span<const std::byte> eye,
+                           std::span<const std::byte> otherEye) noexcept;
+
+// NatureSky consumes one of sixteen sample phases on each executed update.
+// Keep this state local to one wrapper invocation, including on scene cuts.
+struct KatanaCloudSample {
+    std::uint32_t phase{};
+    std::array<std::byte, 32> offsets{};
+
+    bool operator==(const KatanaCloudSample&) const noexcept = default;
+};
+static_assert(sizeof(KatanaCloudSample) == 0x24);
+
+struct KatanaCloudSamplePair {
+    std::array<std::optional<KatanaCloudSample>, 2> inputs{};
+    bool aligned{};
+
+    void Match(std::size_t eye, std::span<std::byte> sample) noexcept;
+};
 
 // NatureSky has already moved the eye. Translate its target and matrices by
 // the same amount, preserving the existing stereo orientation and projection.

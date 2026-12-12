@@ -58,6 +58,7 @@ constexpr std::uintptr_t kSslSubPopReturnRva = 0x27f5fb1;
 
 constexpr std::uintptr_t kW2sDrawPriorityReturnRva = 0x1defeb;
 constexpr std::uintptr_t kW2sOverheadFeetReturnRva = 0x17e88d0;
+constexpr std::uintptr_t kW2sUnitAnchorReturnRva = 0x17e85bd;
 
 constexpr std::uint8_t kSslDispatchBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x10, 0x4c, 0x89, 0x4c,
@@ -102,6 +103,9 @@ struct OverheadMarker {
     float ndcX{};
     float ndcY{};
     ULONGLONG tickMs{};
+    std::uintptr_t source{};
+    std::uintptr_t owner{};
+    std::uintptr_t scene{};
 };
 
 struct PassOverheadMarker {
@@ -122,13 +126,11 @@ struct StereoUiPass {
     float vpOrigRefW{1.0f};
     ColorBinding rootColor{};
     std::array<std::byte, 64> eyeViewProj{};
-    std::array<std::byte, 64> anchorView{};
     std::array<std::byte, 64> headToWorld{};
     std::array<std::byte, 64> vpOrig{};
     std::array<std::byte, 64> hudAffine{};
     std::array<float, 3> hudPlaneCenter{};
     std::array<std::byte, 64> lastBlurElemMat{};
-    std::array<OverheadMarker, kMaxOverheadMarkers> rawMarkers{};
     std::array<PassOverheadMarker, kMaxOverheadMarkers> markers{};
     std::size_t markerCount{};
 };
@@ -140,7 +142,6 @@ SRWLOCK markerLock = SRWLOCK_INIT;
 std::array<OverheadMarker, kMaxOverheadMarkers> sharedMarkers{};
 
 thread_local StereoUiPass uiPass{};
-thread_local std::uint64_t tlFrameSnapshotSerial{};
 thread_local std::array<OverheadMarker, kMaxOverheadMarkers> tlFrameSnapshotMarkers{};
 thread_local std::size_t tlFrameSnapshotCount{};
 thread_local alignas(16) std::array<std::byte, 64> tlEyeViewProj{};
@@ -258,7 +259,7 @@ bool SyncSslGpuViewProj(std::uintptr_t sslCtx, std::span<const std::byte, 64> de
 
 bool IsOverheadAnchorReturn(std::uintptr_t returnRva) noexcept {
     constexpr std::array<std::uintptr_t, 6> kAnchorReturns{
-        0x10b36bc, 0x128e12f, 0x1385c93, 0x13869b2, 0x17c519f, 0x17e85bd,
+        0x10b36bc, 0x128e12f, 0x1385c93, 0x13869b2, 0x17c519f, kW2sUnitAnchorReturnRva,
     };
     for (const auto expected : kAnchorReturns) {
         if (returnRva == expected) {
@@ -268,8 +269,10 @@ bool IsOverheadAnchorReturn(std::uintptr_t returnRva) noexcept {
     return false;
 }
 
-void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, float ndcY) noexcept {
+void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, float ndcY,
+                          std::uintptr_t source, std::uintptr_t owner, std::uintptr_t scene) noexcept {
     const auto now = GetTickCount64();
+    const OverheadMarker next{worldPos, ndcX, ndcY, now, source, owner, scene};
     constexpr float kDedupRadiusUnitsSq = 2500.0f;  // 50 cm at 100 units/m
     AcquireSRWLockExclusive(&markerLock);
     std::size_t fallbackSlot = 0;
@@ -282,8 +285,11 @@ void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, floa
             const float dx = entry.worldPos[0] - worldPos[0];
             const float dy = entry.worldPos[1] - worldPos[1];
             const float dz = entry.worldPos[2] - worldPos[2];
-            if (dx * dx + dy * dy + dz * dz <= kDedupRadiusUnitsSq) {
-                entry = {worldPos, ndcX, ndcY, now};
+            // At 0x17e85bd RSI holds the native layout owner (RCX at
+            // 0x17e83b0). Compare its identity only, never dereference it.
+            if (entry.scene == scene && entry.source == source && entry.owner == owner &&
+                (owner || dx * dx + dy * dy + dz * dz <= kDedupRadiusUnitsSq)) {
+                entry = next;
                 ReleaseSRWLockExclusive(&markerLock);
                 return;
             }
@@ -296,16 +302,17 @@ void RecordOverheadMarker(const std::array<float, 3>& worldPos, float ndcX, floa
             fallbackSlot = i;
         }
     }
-    sharedMarkers[fallbackSlot] = {worldPos, ndcX, ndcY, now};
+    sharedMarkers[fallbackSlot] = next;
     ReleaseSRWLockExclusive(&markerLock);
 }
 
-std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> out) noexcept {
+std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> out, const void* scene) noexcept {
     const auto now = GetTickCount64();
     std::size_t count = 0;
     AcquireSRWLockShared(&markerLock);
     for (const auto& entry : sharedMarkers) {
-        if (entry.tickMs != 0 && now - entry.tickMs <= kOverheadMarkerTtlMs && count < out.size()) {
+        if (entry.scene == reinterpret_cast<std::uintptr_t>(scene) && entry.tickMs != 0 &&
+            now - entry.tickMs <= kOverheadMarkerTtlMs && count < out.size()) {
             out[count++] = entry;
         }
     }
@@ -327,24 +334,49 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto returnRva = returnAddr - image;
+    // Both calls in 0x17e83b0 use the same R14 camera and stack. A pose
+    // publication between them must not change the unit's layout bounds.
+    struct UnitProjection {
+        KatanaCameraBasis camera{};
+        std::uintptr_t owner{}, stack{}, source{};
+    };
+    thread_local alignas(16) UnitProjection unit;
+    const bool isUnit = returnRva == kW2sUnitAnchorReturnRva;
+    if (isUnit) {
+        unit.stack = 0;
+    } else if (returnRva == kW2sOverheadFeetReturnRva) {
+        if (unit.owner == ctx.rsi && unit.stack == ctx.rsp && unit.source == camPtr) {
+            const auto replacement = reinterpret_cast<std::uintptr_t>(unit.camera.data());
+            std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x28), &replacement, sizeof(replacement));
+        }
+        unit.stack = 0;
+        return;
+    }
     XrPosef anchor{};
     std::array<XrView, 2> eyes{};
-    if (!TryGetKatanaHeadTracking(anchor, eyes)) {
+    std::uintptr_t scene{};
+    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene)) {
         return;
     }
     // Officer draw-priority uses conservative visibility padding; UI callers
     // project against the exact cyclopean HMD FOV for true 3D overhead tracking.
     const float padding = returnRva == kW2sDrawPriorityReturnRva ? 1.25f : 1.0f;
-    thread_local alignas(16) std::array<std::byte, 0x1c0> headW2sCam{};
+    // W2S only reads the VP and near/far fields through camera+0x144.
+    thread_local alignas(16) KatanaCameraBasis scratch{};
+    auto& headW2sCam = isUnit ? unit.camera : scratch;
     std::memcpy(headW2sCam.data(), reinterpret_cast<const void*>(camPtr), headW2sCam.size());
     if (!ApplyKatanaHeadCullingCamera(headW2sCam, anchor, eyes, kUnitsPerMeter, padding)) {
         return;
     }
+    if (isUnit) {
+        unit.owner = ctx.rsi;
+        unit.stack = ctx.rsp;
+        unit.source = camPtr;
+    }
     const auto replacement = reinterpret_cast<std::uintptr_t>(headW2sCam.data());
     std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x28), &replacement, sizeof(replacement));
 
-    if (returnRva == kW2sDrawPriorityReturnRva || returnRva == kW2sOverheadFeetReturnRva ||
-        !IsOverheadAnchorReturn(returnRva)) {
+    if (!IsOverheadAnchorReturn(returnRva)) {
         return;
     }
     std::array<float, 3> worldPos{};
@@ -354,7 +386,7 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     float ndcY{};
     if (ProjectKatanaWorldToNdc(worldPos, headVp, ndcX, ndcY) &&
         std::fabs(ndcX) <= 1.05f && std::fabs(ndcY) <= 1.05f) {
-        RecordOverheadMarker(worldPos, ndcX, ndcY);
+        RecordOverheadMarker(worldPos, ndcX, ndcY, returnRva, isUnit ? ctx.rsi : 0, scene);
     }
 }
 
@@ -405,38 +437,38 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
 
     const std::uint32_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     const auto* eyeViewObj = work.pair->views[eye];
-    if (!eyeViewObj) {
+    if (!eyeViewObj || !work.pair->views[0]) {
         return;
     }
-    XrPosef anchor{};
-    std::array<XrView, 2> eyes{};
-    if (work.pair->hasPose) {
-        anchor = work.pair->anchor;
-        eyes = work.pair->eyes;
-    } else if (!TryGetKatanaHeadTracking(anchor, eyes)) {
-        return;
+    // One snapshot for every #328 dispatch of this wrapper, even if the
+    // frame serial is zero or a scene cut reuses the preceding serial.
+    if (!work.overheadSnapshotReady) {
+        XrPosef anchor{};
+        std::array<XrView, 2> eyes{};
+        if (work.pair->hasPose) {
+            anchor = work.pair->anchor;
+            eyes = work.pair->eyes;
+        } else if (!TryGetKatanaHeadTracking(anchor, eyes)) {
+            return;
+        }
+        std::array<std::byte, 64> anchorView{};
+        const std::span<const std::byte, 64> firstView{work.pair->views[0] + 0x80, 64};
+        if (!DeriveKatanaAnchorView(firstView, anchor, eyes[0].pose, kUnitsPerMeter, anchorView) ||
+            !DeriveKatanaHeadToWorld(anchorView, anchor, eyes, kUnitsPerMeter, work.overheadHeadToWorld)) {
+            return;
+        }
+        tlFrameSnapshotCount = SnapshotOverheadMarkers(tlFrameSnapshotMarkers, work.pair->scene);
+        work.overheadSnapshotReady = true;
     }
-    std::array<std::byte, 64> eyeViewBytes{};
-    std::memcpy(eyeViewBytes.data(), eyeViewObj + 0x80, eyeViewBytes.size());
-    if (!DeriveKatanaAnchorView(eyeViewBytes, anchor, eyes[eye].pose, kUnitsPerMeter, uiPass.anchorView) ||
-        !DeriveKatanaHeadToWorld(uiPass.anchorView, anchor, eyes, kUnitsPerMeter, uiPass.headToWorld)) {
-        uiPass = {};
-        return;
+    uiPass.headToWorld = work.overheadHeadToWorld;
+    if (!work.pair->hasPose ||
+        !BuildKatanaOverheadViewProjection({eyeViewObj, KatanaCameraBasis{}.size()},
+                                           work.pair->eyes[eye].fov, uiPass.eyeViewProj)) {
+        std::memcpy(uiPass.eyeViewProj.data(), eyeViewObj + 0x100, uiPass.eyeViewProj.size());
     }
-    std::memcpy(uiPass.eyeViewProj.data(), eyeViewObj + 0x100, uiPass.eyeViewProj.size());
     uiPass.eye = eye;
     uiPass.isDepthTestedPass = true;
-    // Lock ONE marker snapshot per stereo frame so Left (slot 0) and Right
-    // (slot 6) always match identical 3D unit overhead positions with zero flicker.
-    const auto frameSerial = work.pair->frameSerial;
-    if (eye == 0u || frameSerial == 0u || tlFrameSnapshotSerial != frameSerial) {
-        tlFrameSnapshotCount = SnapshotOverheadMarkers(tlFrameSnapshotMarkers);
-        tlFrameSnapshotSerial = frameSerial;
-    }
     uiPass.markerCount = tlFrameSnapshotCount;
-    for (std::size_t i = 0; i < uiPass.markerCount; ++i) {
-        uiPass.rawMarkers[i] = tlFrameSnapshotMarkers[i];
-    }
     uiPass.active = true;
 }
 
@@ -481,7 +513,7 @@ void OverrideStaticScreenLayoutViewProj(SafetyHookContext& ctx) noexcept {
         std::array<float, 16> headF{};
         std::memcpy(headF.data(), uiPass.headToWorld.data(), sizeof(headF));
         for (std::size_t i = 0; i < uiPass.markerCount; ++i) {
-            const auto& raw = uiPass.rawMarkers[i];
+            const auto& raw = tlFrameSnapshotMarkers[i];
             auto& baked = uiPass.markers[i];
             baked.ndcX = raw.ndcX;
             baked.ndcY = raw.ndcY;
@@ -540,14 +572,13 @@ bool BuildWorldUiElementMatrix(std::span<const std::byte, 64> elemMat,
         }
     }
 
-    std::array<std::byte, 64> effectiveAffine{};
-    const std::array<std::byte, 64>* affineToApply = chosenAffine;
-    if (validEval && std::fabs(elementW - uiPass.vpOrigRefW) > 1.0e-3f * uiPass.vpOrigRefW) {
-        if (AdjustKatanaUiAffineForW(*chosenAffine, *chosenPivot, uiPass.vpOrigRefW, elementW, effectiveAffine)) {
-            affineToApply = &effectiveAffine;
-        }
+    if (!BuildKatanaOverheadElement(elemMat, *chosenAffine, *chosenPivot, uiPass.vpOrigRefW,
+                                    validEval ? elementW : uiPass.vpOrigRefW, outWorldMat)) {
+        return false;
     }
-    return MultiplyKatanaMatrix4x4(elemMat, *affineToApply, outWorldMat);
+    auto& counts = chosenAffine == &uiPass.hudAffine ? recording.overheadFallback : recording.overheadMatched;
+    ++counts[uiPass.eye];
+    return true;
 }
 
 void TransformSslElementMatrix(std::uintptr_t sslCtx, std::uintptr_t& elemMatReg) noexcept {

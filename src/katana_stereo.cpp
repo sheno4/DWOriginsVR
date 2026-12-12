@@ -494,6 +494,14 @@ bool IsValidKatanaUiViewProj(const XMFLOAT4X4& vp) noexcept {
            vp._44 > 0.5f;
 }
 
+void UprightOverheadAxes(const XMMATRIX& head, XMVECTOR& right, XMVECTOR& up) noexcept {
+    const auto back = XMVector3Normalize(head.r[2]);
+    const auto horizontal = XMVector3Cross(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), back);
+    right = XMVectorGetX(XMVector3LengthSq(horizontal)) >= 1.0e-6f
+                ? XMVector3Normalize(horizontal) : XMVector3Normalize(head.r[0]);
+    up = XMVector3Normalize(XMVector3Cross(back, right));
+}
+
 }  // namespace
 
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
@@ -609,18 +617,8 @@ bool BuildKatanaHeadAlignedPlaneTransform(std::span<const std::byte, 64> vpOrigB
     }
     const XMVECTOR headPos = headMat.r[3];
     const XMVECTOR forward = XMVector3Normalize(XMVectorNegate(headMat.r[2]));
-    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-    XMVECTOR horizForward = XMVectorSet(XMVectorGetX(forward), 0.0f, XMVectorGetZ(forward), 0.0f);
-    XMVECTOR right{};
-    if (XMVectorGetX(XMVector3LengthSq(horizForward)) >= 1.0e-6f) {
-        horizForward = XMVector3Normalize(horizForward);
-        // Right-handed: cross(-Z, +Y) = +X (viewer's right).
-        right = XMVector3Normalize(XMVector3Cross(horizForward, worldUp));
-    } else {
-        right = XMVector3Normalize(headMat.r[0]);
-    }
-    // Right-handed: cross(+X, -Z) = +Y (viewer's upright up).
-    const XMVECTOR up = XMVector3Normalize(XMVector3Cross(right, forward));
+    XMVECTOR right{}, up{};
+    UprightOverheadAxes(headMat, right, up);
 
     const float halfW = 0.5f * widthMeters * unitsPerMeter;
     const float halfH = 0.5f * heightMeters * unitsPerMeter;
@@ -692,26 +690,15 @@ bool BuildKatanaWorldBillboardTransform(std::span<const std::byte, 64> vpOrigByt
     const float nudgeUnits = std::min(nudgeTowardHeadMeters * unitsPerMeter, distUnits * 0.25f);
     const XMVECTOR billboardOrigin = XMVectorAdd(targetPos, XMVectorScale(dirToHead, nudgeUnits));
 
-    // Roll-free spherical-upright basis facing the player's head so overhead
-    // nameplates and HP bars stay level even when the user tilts their head.
-    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-    XMVECTOR horizToHead = XMVectorSet(XMVectorGetX(dirToHead), 0.0f, XMVectorGetZ(dirToHead), 0.0f);
-    XMVECTOR billboardRight{};
-    if (XMVectorGetX(XMVector3LengthSq(horizToHead)) >= 1.0e-6f) {
-        horizToHead = XMVector3Normalize(horizToHead);
-        // Right-handed: cross(+Y, +Z_toHead) = +X (viewer's right).
-        billboardRight = XMVector3Normalize(XMVector3Cross(worldUp, horizToHead));
-    } else {
-        billboardRight = XMVector3Normalize(headMat.r[0]);
+    // Perspective divides by forward depth. Radial distance inflates a
+    // peripheral bar by 1/cos(angle) whenever its marker is reacquired.
+    const float depth = XMVectorGetX(XMVector3Dot(XMVectorSubtract(headPos, billboardOrigin), headMat.r[2]));
+    if (!std::isfinite(depth) || depth <= 0.0f) {
+        return false;
     }
-    // Right-handed: cross(+Z_toHead, +X_right) = +Y (viewer's upright up).
-    const XMVECTOR billboardUp = XMVector3Normalize(XMVector3Cross(dirToHead, billboardRight));
-
-    // Strict constant angular size proportional to exact billboard distance
-    // (zero 35 m clamp cliff and 0% size change across battle and overworld map
-    // distances or between matched billboards and the head-aligned fallback).
-    const float actualDistUnits = distUnits - nudgeUnits;
-    const float halfH = actualDistUnits * kKatanaOverheadTanHalfY;
+    XMVECTOR billboardRight{}, billboardUp{};
+    UprightOverheadAxes(headMat, billboardRight, billboardUp);
+    const float halfH = depth * kKatanaOverheadTanHalfY;
     const float halfW = halfH * kKatanaOverheadCanvasAspect;
 
     const XMVECTOR axisX = XMVectorScale(billboardRight, halfW);
@@ -820,6 +807,50 @@ bool AdjustKatanaUiAffineForW(std::span<const std::byte, 64> baseAffineBytes,
     return true;
 }
 
+bool BuildKatanaOverheadViewProjection(std::span<const std::byte> camera, const XrFovf& fov,
+                                       std::span<std::byte, 64> out) noexcept {
+    if (camera.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    CameraFields fields{};
+    std::memcpy(&fields, camera.data() + cameraFieldsOffset, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields) || !SetProjection(fields, fov) ||
+        !MatchesKatanaProjectionIgnoringJitter(camera.subspan(0xc0, 64),
+            std::as_bytes(std::span{&fields.projection, 1u}))) {
+        return false;
+    }
+    XMStoreFloat4x4(&fields.viewProjection, XMLoadFloat4x4(&fields.view) * XMLoadFloat4x4(&fields.projection));
+    if (!IsFinite(fields.viewProjection)) {
+        return false;
+    }
+    std::memcpy(out.data(), &fields.viewProjection, sizeof(fields.viewProjection));
+    return true;
+}
+
+bool BuildKatanaOverheadElement(std::span<const std::byte, 64> elem,
+                                std::span<const std::byte, 64> affine,
+                                const std::array<float, 3>& pivot, float refW, float elementW,
+                                std::span<std::byte, 64> out) noexcept {
+    if (!std::isfinite(refW) || refW <= 0.5f || !std::isfinite(elementW) || elementW <= 1.0e-3f) {
+        return false;
+    }
+    XMFLOAT4X4 world{};
+    if (!MultiplyKatanaMatrix4x4(elem, affine, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&world, 1}))) {
+        return false;
+    }
+    // Apply the perspective divide to the element origin only. Its first
+    // three rows already encode the authored glyph/health-bar dimensions.
+    const float placement = refW / elementW;
+    for (std::size_t i = 0; i < pivot.size(); ++i) {
+        world.m[3][i] = pivot[i] + (world.m[3][i] - pivot[i]) * placement;
+    }
+    if (!IsFinite(world)) {
+        return false;
+    }
+    std::memcpy(out.data(), &world, sizeof(world));
+    return true;
+}
+
 bool ProjectKatanaWorldToNdc(const std::array<float, 3>& worldPos,
                              std::span<const std::byte, 64> viewProjBytes,
                              float& outNdcX, float& outNdcY) noexcept {
@@ -866,6 +897,54 @@ bool MultiplyKatanaMatrix4x4(std::span<const std::byte, 64> lhsBytes,
     return true;
 }
 
+void KatanaCloudSamplePair::Match(std::size_t eye, std::span<std::byte> sample) noexcept {
+    if (eye >= inputs.size() || sample.size() < sizeof(KatanaCloudSample) || inputs[eye]) {
+        return;
+    }
+    KatanaCloudSample incoming{};
+    std::memcpy(&incoming, sample.data(), sizeof(incoming));
+    if (incoming.phase >= 16) {
+        return;
+    }
+    inputs[eye] = incoming;
+    if (eye == 1 && inputs[0] && incoming != *inputs[0]) {
+        std::memcpy(sample.data(), &*inputs[0], sizeof(incoming));
+        aligned = true;
+    }
+}
+
+bool CenterKatanaSkyCamera(std::span<std::byte> camera, std::span<const std::byte> eye,
+                           std::span<const std::byte> otherEye) noexcept {
+    if (camera.data() == eye.data() || camera.data() == otherEye.data() ||
+        camera.size() < KatanaCameraBasis{}.size() || eye.size() < KatanaCameraBasis{}.size() ||
+        otherEye.size() < KatanaCameraBasis{}.size()) {
+        return false;
+    }
+    CameraFields local{};
+    XMFLOAT4 origin{}, other{};
+    std::memcpy(&local, camera.data() + cameraFieldsOffset, sizeof(local));
+    std::memcpy(&origin, eye.data() + cameraFieldsOffset, sizeof(origin));
+    std::memcpy(&other, otherEye.data() + cameraFieldsOffset, sizeof(other));
+    if (!IsFinite(origin) || !IsFinite(other) || !IsUsableView(local) ||
+        !IsRigid(local.baseView, XMLoadFloat4x4(&local.baseView)) || !IsReverseDepthPerspective(local)) {
+        return false;
+    }
+    const auto center = XMVectorScale(XMVectorAdd(XMLoadFloat4(&origin), XMLoadFloat4(&other)), 0.5f);
+    const auto offset = XMVectorSetW(XMVectorSubtract(center, XMLoadFloat4(&origin)), 0.0f);
+    StoreXyz(local.eye, XMVectorAdd(XMLoadFloat4(&local.eye), offset));
+    StoreXyz(local.at, XMVectorAdd(XMLoadFloat4(&local.at), offset));
+    const auto translate = XMMatrixTranslationFromVector(XMVectorNegate(offset));
+    const auto view = translate * XMLoadFloat4x4(&local.view);
+    XMStoreFloat4x4(&local.baseView, translate * XMLoadFloat4x4(&local.baseView));
+    XMStoreFloat4x4(&local.view, view);
+    XMStoreFloat4x4(&local.viewProjection, view * XMLoadFloat4x4(&local.projection));
+    if (!IsFinite(local.baseView) || !IsUsableView(local)) {
+        return false;
+    }
+    std::memcpy(camera.data() + cameraFieldsOffset, &local, offsetof(CameraFields, nearPlane));
+    return true;
+}
+
 bool PreserveKatanaSkyView(std::span<std::byte> camera, float originalEyeHeight) noexcept {
     if (camera.size() < KatanaCameraBasis{}.size()) {
         return false;
@@ -904,15 +983,32 @@ bool PreserveKatanaSkyRayOptics(std::span<std::byte> rayCamera,
         rays.projection._34 != -1.0f || rendered.projection._34 != -1.0f) {
         return false;
     }
-    constexpr auto rotationBytes = 3 * sizeof(XMFLOAT4);
-    std::memcpy(rays.view.m, rendered.view.m, rotationBytes);
+    // 0x2617042 consumes At - Eye again after the inverse VP calculation.
+    // A matrix-only change leaves this second direction in the old basis.
+    // Read the forward axis from the view to avoid subtracting two large
+    // world coordinates after the atmosphere height shift.
+    const auto rotation = XMLoadFloat4x4(&rendered.view);
+    const auto forward = XMVectorNegate(XMMatrixTranspose(rotation).r[2]);
+    const auto length = XMVector3Length(XMVectorSubtract(XMLoadFloat4(&rays.at), XMLoadFloat4(&rays.eye)));
+    if (!IsFinite(rays.eye) || !IsFinite(rays.at) || !IsFinite(rendered.up) ||
+        !std::isfinite(XMVectorGetX(length)) || XMVectorGetX(length) <= 0.0f) {
+        return false;
+    }
+    StoreXyz(rays.at, XMVectorMultiplyAdd(XMVector3Normalize(forward), length, XMLoadFloat4(&rays.eye)));
+    StoreXyz(rays.up, XMLoadFloat4(&rendered.up));
+    XMMATRIX rayView = rotation;
+    rayView.r[3] = XMVectorSetW(XMVectorNegate(XMVector3TransformNormal(XMLoadFloat4(&rays.eye), rotation)), 1.0f);
+    XMStoreFloat4x4(&rays.view, rayView);
+    rays.baseView = rays.view;
     rays.projection._11 = rendered.projection._11;
     rays.projection._22 = rendered.projection._22;
     rays.projection._31 = rendered.projection._31;
     rays.projection._32 = rendered.projection._32;
-    constexpr auto matrices = offsetof(CameraFields, view);
-    constexpr auto end = offsetof(CameraFields, viewProjection);
-    std::memcpy(bytes + matrices, reinterpret_cast<const std::byte*>(&rays) + matrices, end - matrices);
+    XMStoreFloat4x4(&rays.viewProjection, rayView * XMLoadFloat4x4(&rays.projection));
+    if (!IsUsableView(rays)) {
+        return false;
+    }
+    std::memcpy(bytes, &rays, offsetof(CameraFields, nearPlane));
     return true;
 }
 

@@ -382,6 +382,104 @@ bool TestZeroOriginSkyView() {
     return true;
 }
 
+bool TestStereoSkyInputs() {
+    // Use two different lenses and a tilted IPD vector. Both views must
+    // retain their own lens even when looking from the same sky origin.
+    const XrPosef anchor{{0, 0, 0, 1}, {}};
+    XMFLOAT4 q{};
+    XMStoreFloat4(&q, XMQuaternionRotationRollPitchYaw(0.35f, -0.78f, 0.23f));
+    const auto position = [](const KatanaCameraBasis& camera, std::size_t offset) {
+        XMFLOAT4 vector{};
+        std::memcpy(&vector, camera.data() + offset, sizeof(vector));
+        return XMLoadFloat4(&vector);
+    };
+    const auto matrix = [](const KatanaCameraBasis& camera, std::size_t offset) {
+        XMFLOAT4X4 result{};
+        std::memcpy(&result, camera.data() + offset, sizeof(result));
+        return XMLoadFloat4x4(&result);
+    };
+    for (float farPlane : {250000.0f, 1000000.0f}) {
+        std::array<KatanaCameraBasis, 2> views{};
+        for (unsigned i = 0; i < 2; ++i) {
+            const float sign = i == 0 ? -1.0f : 1.0f;
+            XrView eye{XR_TYPE_VIEW, nullptr, {{q.x, q.y, q.z, q.w}, {sign * .029f, sign * .006f, sign * .012f}},
+                       {-.88f, .78f + .04f * sign, .8f + .05f * sign, -.70f}};
+            views[i] = MakeNativeReverseDepthCamera(10.0f, farPlane);
+            if (!ApplyKatanaEye(views[i], anchor, eye, 100.0f)) return false;
+            if (CenterKatanaSkyCamera(views[i], views[i], views[i])) return false;
+        }
+        const auto originals = views;
+        const auto midpoint = XMVectorScale(XMVectorAdd(position(views[0], 0x10), position(views[1], 0x10)), .5f);
+        for (unsigned i = 0; i < 2; ++i) {
+            auto sky = views[i];
+            constexpr float shift = 100000.0f;
+            const float oldY = XMVectorGetY(position(sky, 0x10));
+            const float newY = oldY + shift;
+            std::memcpy(sky.data() + 0x14, &newY, sizeof(newY));
+            if (!PreserveKatanaSkyView(sky, oldY) || !CenterKatanaSkyCamera(sky, views[i], views[1 - i])) return false;
+            const auto origin = position(sky, 0x10);
+            const auto expected = XMVectorAdd(midpoint, XMVectorSet(0, shift, 0, 0));
+            if (!XMVector3NearEqual(origin, expected, XMVectorReplicate(.01f)) ||
+                !XMVector3NearEqual(XMVector3TransformCoord(origin, matrix(sky, 0x80)), XMVectorZero(),
+                                    XMVectorReplicate(.03f)) ||
+                std::memcmp(sky.data() + 0xc0, views[i].data() + 0xc0, 64) ||
+                std::memcmp(sky.data() + 0x80, views[i].data() + 0x80, 48)) return false;
+
+            auto rays = MakeNativeReverseDepthCamera(1.0f, 45000.0f, 35.0f);
+            const auto before = rays;
+            // A heavily shifted float camera can lose the low bits of At.
+            // Its view basis is the full precision source of the direction.
+            std::memcpy(sky.data() + 0x20, sky.data() + 0x10, 16);
+            if (!PreserveKatanaSkyRayOptics(rays, sky)) return false;
+            const auto forward = XMVectorSubtract(position(rays, 0x20), position(rays, 0x10));
+            const auto rendered = XMVectorSubtract(position(views[i], 0x20), position(views[i], 0x10));
+            const auto rayView = matrix(rays, 0x80);
+            const auto vp = rayView * matrix(rays, 0xc0);
+            if (!XMVector3NearEqual(XMVector3Normalize(forward), XMVector3Normalize(rendered),
+                                    XMVectorReplicate(.0002f)) ||
+                !Near(XMVectorGetX(XMVector3Length(forward)), 100.0f, .0002f) ||
+                !XMVector3NearEqual(XMVector3TransformCoord(position(rays, 0x10), rayView), XMVectorZero(),
+                                    XMVectorReplicate(.0002f)) ||
+                std::memcmp(rays.data() + 0x10, before.data() + 0x10, 16) ||
+                std::memcmp(rays.data() + 0x30, views[i].data() + 0x30, 12) ||
+                std::memcmp(rays.data() + 0xe8, before.data() + 0xe8, 24) ||
+                std::memcmp(rays.data() + 0xc0, views[i].data() + 0xc0, 40) ||
+                std::memcmp(rays.data() + 0x140, before.data() + 0x140, 16)) return false;
+            for (unsigned row = 0; row < 4; ++row) {
+                if (!XMVector4NearEqual(vp.r[row], matrix(rays, 0x100).r[row], XMVectorReplicate(.0001f))) return false;
+            }
+        }
+        if (views != originals) return false;
+    }
+    return true;
+}
+
+bool TestCloudSampleLifetime() {
+    KatanaCloudSample left{15}, right{0};
+    left.offsets[31] = std::byte{0x75};
+    right.offsets[3] = std::byte{0x99};
+    const auto saved = right;
+    KatanaCloudSamplePair pair{};
+    auto row = [](KatanaCloudSample& s) { return std::as_writable_bytes(std::span{&s, 1u}); };
+    pair.Match(0, row(left));
+    const auto captured = left;
+    left = {};  // the left pass clears both consumed vectors
+    pair.Match(1, row(right));
+    if (!pair.aligned || right != captured || pair.inputs[1] != saved || left != KatanaCloudSample{}) return false;
+    // No prior-frame state when the first drawable eye is the right one.
+    pair = {};
+    pair.Match(1, row(right));
+    if (pair.aligned || right != captured || pair.inputs[0]) return false;
+    pair = {};
+    left.phase = 16;
+    pair.Match(0, row(left));
+    pair.Match(0, row(right).first(32));
+    if (pair.inputs[0]) return false;
+    pair.Match(0, row(right));
+    pair.Match(1, row(right));
+    return !pair.aligned && right == captured;
+}
+
 bool TestProjectionJitterMatching() {
     std::array<float, 16> base{};
     base[0] = 0.72654253f;
@@ -414,6 +512,27 @@ bool TestProjectionJitterMatching() {
                                                     std::as_bytes(std::span{hugeOffset}))) {
         std::fprintf(stderr, "FAIL: out-of-range _31 offset must not match\n");
         return false;
+    }
+    const XrPosef anchor{{0, 0, 0, 1}, {}};
+    for (float side : {-1.f, 1.f}) {
+        const XrView eye{XR_TYPE_VIEW, nullptr, {{0, 0, 0, 1}, {side * .032f, 0, 0}},
+                         {-.9f, .8f, .75f, -.79f}};
+        auto cam = MakeNativeReverseDepthCamera();
+        if (!ApplyKatanaEye(cam, anchor, eye, 100.0f)) return false;
+        const auto clean = cam;
+        const float jitter = side * .00034f;
+        std::memcpy(cam.data() + 0xe0, &jitter, sizeof(jitter));
+        std::memcpy(cam.data() + 0xe4, &jitter, sizeof(jitter));
+        if (!MultiplyKatanaMatrix4x4(std::span<const std::byte, 64>{cam.data() + 0x80, 64},
+                                     std::span<const std::byte, 64>{cam.data() + 0xc0, 64},
+                                     std::span<std::byte, 64>{cam.data() + 0x100, 64})) return false;
+        std::array<std::byte, 64> overlay{};
+        if (!BuildKatanaOverheadViewProjection(cam, eye.fov, overlay) ||
+            std::memcmp(overlay.data(), clean.data() + 0x100, 64) ||
+            !std::memcmp(overlay.data(), cam.data() + 0x100, 64)) return false;
+        const auto prior = overlay;
+        std::memcpy(cam.data() + 0xe0, &hugeOffset[8], sizeof(float));
+        if (BuildKatanaOverheadViewProjection(cam, eye.fov, overlay) || overlay != prior) return false;
     }
     return true;
 }
@@ -1073,6 +1192,51 @@ bool TestNoHeaderCullingAndStereo3dUi() {
     return true;
 }
 
+bool TestProjectedOverheadScale() {
+    // Reacquire and lose an off-axis marker at different sort depths. Check
+    // projected dimensions after perspective division, including the HP fill.
+    XMFLOAT4X4 identity{};
+    XMStoreFloat4x4(&identity, XMMatrixIdentity());
+    const auto bytes = [](const XMFLOAT4X4& m) { return std::as_bytes(std::span<const XMFLOAT4X4, 1>{&m, 1}); };
+    for (const bool perspective : {false, true}) {
+        XMFLOAT4X4 vp{};
+        vp._44 = perspective ? 1000.0f : 1.0f;
+        vp._34 = perspective ? -1.0f : 0.0f;
+        vp._11 = vp._44 / 960.0f;
+        vp._22 = vp._44 / 540.0f;
+        vp._33 = 1.0f;
+        for (const float z : {-300.0f, 0.0f, 400.0f}) {
+            XMFLOAT4X4 elem = identity;
+            elem._11 = 0.6f;
+            elem._43 = z;
+            const float w = vp._44 + vp._34 * z;
+            elem._41 = .70f * w / vp._11;
+            elem._42 = .31f * w / vp._22;
+            float elementW{}, x{}, y{};
+            if (!EvaluateKatanaUiElementWAndNdc(bytes(elem), bytes(vp), elementW, x, y) ||
+                !Near(elementW, w) || !Near(x, .70f) || !Near(y, .31f)) return false;
+            for (const float depth : {0.0f, 350.0f, 5000.0f, 150000.0f}) {
+                std::array<std::byte, 64> affine{}, out{};
+                std::array<float, 3> pivot{};
+                constexpr float height = 5.0f * kKatanaOverheadTanHalfY;
+                const bool ready = depth == 0.0f ?
+                    BuildKatanaHeadAlignedPlaneTransform(bytes(vp), bytes(identity), 100, 2.5f,
+                        height * kKatanaOverheadCanvasAspect, height, affine, &pivot) :
+                    BuildKatanaWorldBillboardTransform(bytes(vp), x, y, {depth, depth * .4f, -depth},
+                        bytes(identity), 100, .18f, affine, &pivot);
+                if (!ready || !BuildKatanaOverheadElement(bytes(elem), affine, pivot, vp._44, elementW, out)) return false;
+                XMFLOAT4X4 world{};
+                std::memcpy(&world, out.data(), sizeof(world));
+                const float d = -world._43;
+                if (d <= 0.0f || !Near(world._11 / d, .6f * kKatanaOverheadTanHalfY / 540, 1.e-7f) ||
+                    !Near(world._22 / d, kKatanaOverheadTanHalfY / 540, 1.e-7f) ||
+                    (depth != 0 && (!Near(world._41 / d, 1.0f) || !Near(world._42 / d, .4f)))) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool TestCurvedHudMathAndDualMatting() {
     // 1. Verify dual-background difference matting recovery (matches HLSL pixel shader).
     constexpr float kGray = 128.0f / 255.0f;
@@ -1482,12 +1646,24 @@ int main() {
     if (!TestExplicitAsymmetricHelpers()) return 1;
     if (!TestShiftedSkyView()) return 1;
     if (!TestZeroOriginSkyView()) return 1;
+    if (!TestStereoSkyInputs()) {
+        std::fprintf(stderr, "FAIL: paired sky cameras\n");
+        return 1;
+    }
+    if (!TestCloudSampleLifetime()) {
+        std::fprintf(stderr, "FAIL: cloud sample lifetime\n");
+        return 1;
+    }
     if (!TestProjectionJitterMatching()) return 1;
     if (!TestCommittedCameraHistory()) return 1;
     if (!TestSunProjBankPerEyeIsolation()) return 1;
     if (!TestCloseupRolledCameraAndDepthRange()) return 1;
     if (!TestHeadTrackedCullingAndFixedUiAndResolution()) return 1;
     if (!TestNoHeaderCullingAndStereo3dUi()) return 1;
+    if (!TestProjectedOverheadScale()) {
+        std::fprintf(stderr, "FAIL: projected overhead scale\n");
+        return 1;
+    }
     if (!TestCurvedHudMathAndDualMatting()) return 1;
     if (!TestScreenEdgeVfxCameraAndOverheadConstantAngularSize()) return 1;
     std::printf("katana_stereo_optics_test: all assertions passed\n");

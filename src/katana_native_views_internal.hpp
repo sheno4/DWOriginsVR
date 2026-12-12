@@ -125,7 +125,8 @@ void MarkInFlightStereoPackage(std::uintptr_t scene, std::uintptr_t package) noe
 void ClearInFlightStereoPackage(std::uintptr_t package) noexcept;
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept;
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept;
-bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes) noexcept;
+bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
+                              std::uintptr_t* outScene = nullptr) noexcept;
 bool FirstRegistrationReport(RegistrationStage stage) noexcept;
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
