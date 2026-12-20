@@ -1,10 +1,11 @@
 #include "xr_session_internal.hpp"
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+#ifndef DWORIGINSVR_XR_SESSION_TEST_ONLY
 #include "katana_xr_resolution.hpp"
 #endif
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -13,17 +14,50 @@ namespace dwvr {
 using namespace xr_detail;
 
 bool XrSession::Impl::Open() {
-    const char* extension = XR_KHR_D3D12_ENABLE_EXTENSION_NAME;
+    depthExtensionEnabled = false;
+    bool runtimeOffersDepth = false;
+    std::uint32_t extensionCount{};
+    if (xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr) == XR_SUCCESS &&
+        extensionCount > 0) {
+        std::vector<XrExtensionProperties> available(
+            extensionCount, XrExtensionProperties{XR_TYPE_EXTENSION_PROPERTIES});
+        if (xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount,
+                                                   available.data()) == XR_SUCCESS) {
+            for (std::uint32_t i = 0; i < extensionCount; ++i) {
+                if (std::strcmp(available[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) {
+                    runtimeOffersDepth = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::array<const char*, 2> extensions{XR_KHR_D3D12_ENABLE_EXTENSION_NAME, nullptr};
+    std::uint32_t enabledCount = 1;
+    if (runtimeOffersDepth) {
+        extensions[enabledCount++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
+    }
+
     XrInstanceCreateInfo instanceInfo{XR_TYPE_INSTANCE_CREATE_INFO};
     std::snprintf(instanceInfo.applicationInfo.applicationName,
                   sizeof(instanceInfo.applicationInfo.applicationName), "DWOriginsVR");
     instanceInfo.applicationInfo.applicationVersion = 1;
     instanceInfo.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    instanceInfo.enabledExtensionCount = 1;
-    instanceInfo.enabledExtensionNames = &extension;
-    if (!CheckXr(xrCreateInstance(&instanceInfo, &instance), "xrCreateInstance")) {
+    instanceInfo.enabledExtensionCount = enabledCount;
+    instanceInfo.enabledExtensionNames = extensions.data();
+    XrResult createResult = xrCreateInstance(&instanceInfo, &instance);
+    if (createResult == XR_ERROR_EXTENSION_NOT_PRESENT && enabledCount > 1) {
+        runtimeOffersDepth = false;
+        instanceInfo.enabledExtensionCount = 1;
+        createResult = xrCreateInstance(&instanceInfo, &instance);
+    }
+    if (!CheckXr(createResult, "xrCreateInstance")) {
         return false;
     }
+    depthExtensionEnabled = runtimeOffersDepth;
+    Log(depthExtensionEnabled
+            ? "OpenXR enabled XR_KHR_composition_layer_depth for hardware reprojection/SSW."
+            : "OpenXR runtime does not advertise XR_KHR_composition_layer_depth; using color-only submission.");
     XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
     if (CheckXr(xrGetInstanceProperties(instance, &runtime), "xrGetInstanceProperties")) {
         char message[XR_MAX_RUNTIME_NAME_SIZE + 80]{};
@@ -127,7 +161,7 @@ bool XrSession::Impl::ConfigureComposition(XrSystemId system) {
         }
         eyeExtents[i] = {static_cast<std::int32_t>(eyeWidth), static_cast<std::int32_t>(eyeHeight)};
     }
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
+#ifndef DWORIGINSVR_XR_SESSION_TEST_ONLY
     const auto xrRenderExtent = ComputeXrRenderExtent(eyeExtents[0]);
     if (xrRenderExtent.width > 0 && xrRenderExtent.height > 0) {
         char message[192]{};
@@ -162,6 +196,7 @@ void XrSession::Impl::Close() {
         instance = XR_NULL_HANDLE;
     }
     systemId = XR_NULL_SYSTEM_ID;
+    depthExtensionEnabled = false;
     running = false;
     reopen = false;
     spaceChange.reset();
@@ -243,7 +278,6 @@ void XrSession::Impl::SessionStateChanged(XrSessionState state) {
 
 void XrSession::Impl::ClearHistory() {
     displayedPair.reset();
-    incompletePair.reset();
 }
 
 const XrSession::Impl::StereoPair* XrSession::Impl::RecentPair(XrDuration maxAge) const noexcept {
@@ -253,16 +287,6 @@ const XrSession::Impl::StereoPair* XrSession::Impl::RecentPair(XrDuration maxAge
     const auto& pair = stereoPairs[*displayedPair];
     const auto age = frameState.predictedDisplayTime - pair.displayTime;
     return age >= 0 && age <= maxAge ? &pair : nullptr;
-}
-
-void XrSession::Impl::SetMode(Mode requested) {
-    if (mode != requested) {
-        FinishFrame();
-        ClearHistory();
-        loggedStereo = false;
-        loggedSymmetricCrop = false;
-        mode = requested;
-    }
 }
 
 std::optional<StereoFrame> XrSession::Impl::BeginTrackedFrame() {
@@ -322,31 +346,7 @@ std::optional<StereoFrame> XrSession::Impl::BeginTrackedFrame() {
     return result;
 }
 
-std::optional<EyeFrame> XrSession::Impl::BeginFrame() {
-    SetMode(Mode::Alternating);
-    EndFrame(nullptr);
-    const auto sample = BeginTrackedFrame();
-    if (!sample) {
-        return std::nullopt;
-    }
-    EyeFrame result{0, sample->trackingOrigin, sample->head, sample->views};
-    if (incompletePair) {
-        const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
-        const auto age = sample->predictedDisplayTime - incompletePair->displayTime;
-        if (age > 0 && age <= std::min(period * 3, kMaxCachedAge)) {
-            // Draw the other eye from the same tracking sample as the first.
-            result = incompletePair->poses;
-            result.eye = 1;
-        } else {
-            incompletePair.reset();
-        }
-    }
-    pendingEye = result;
-    return result;
-}
-
 std::optional<StereoFrame> XrSession::Impl::BeginStereoFrame(std::uint64_t serial) {
-    SetMode(Mode::SameFrame);
     FinishFrame();
     auto sample = BeginTrackedFrame();
     if (!sample) {
@@ -363,7 +363,7 @@ std::optional<StereoFrame> XrSession::Impl::SampleNextStereoViews(std::uint64_t 
         frameState.shouldRender == XR_FALSE || frameState.predictedDisplayTime <= 0) {
         return std::nullopt;
     }
-    const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxCachedAge);
+    const auto period = std::clamp(frameState.predictedDisplayPeriod, XrDuration{1}, kMaxDisplayPeriodClamp);
     const auto targetTime = frameState.predictedDisplayTime + period;
 
     XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
@@ -399,20 +399,38 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
     }
     std::array<XrCompositionLayerProjectionView, 2> views;
     views.fill(XrCompositionLayerProjectionView{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
+    std::array<XrCompositionLayerDepthInfoKHR, 2> depthInfos;
+    depthInfos.fill(XrCompositionLayerDepthInfoKHR{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
     std::uint32_t layerCount = 0;
+    bool submittedDepth = false;
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.displayTime = frameState.predictedDisplayTime;
     info.environmentBlendMode = kBlendMode;
     if (pair && !reopen) {
+        const bool attachDepth = pair->hasDepth && depthExtensionEnabled &&
+                                 pair->depthEyes[0].handle != XR_NULL_HANDLE &&
+                                 pair->depthEyes[1].handle != XR_NULL_HANDLE;
         for (std::size_t i = 0; i < views.size(); ++i) {
             views[i].pose = pair->views[i].pose;
             views[i].fov = pair->views[i].fov;
             views[i].subImage.swapchain = pair->eyes[i].handle;
             views[i].subImage.imageRect.extent = eyeExtents[i];
+            if (attachDepth) {
+                depthInfos[i].subImage.swapchain = pair->depthEyes[i].handle;
+                depthInfos[i].subImage.imageRect.offset = {0, 0};
+                depthInfos[i].subImage.imageRect.extent = eyeExtents[i];
+                depthInfos[i].subImage.imageArrayIndex = 0;
+                depthInfos[i].minDepth = 0.0f;
+                depthInfos[i].maxDepth = 1.0f;
+                depthInfos[i].nearZ = pair->depthNearZ[i];
+                depthInfos[i].farZ = pair->depthFarZ[i];
+                views[i].next = &depthInfos[i];
+            }
         }
+        submittedDepth = attachDepth;
         projection.space = localSpace;
         projection.viewCount = static_cast<std::uint32_t>(views.size());
         projection.views = views.data();
@@ -427,7 +445,6 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
     }
 
     frameBegun = false;
-    pendingEye.reset();
     pendingStereo.reset();
     const bool accepted = CheckSession(xrEndFrame(session, &info), "xrEndFrame");
     if (accepted && layerCount > 0) {
@@ -437,8 +454,17 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
         }
         if (pair && !loggedStereo) {
             loggedStereo = true;
-            Log(mode == Mode::SameFrame ? "OpenXR accepted a same-frame stereo projection layer."
-                                        : "OpenXR accepted an alternating-frame stereo projection layer.");
+            Log("OpenXR accepted a same-frame stereo projection layer.");
+        }
+        if (pair && submittedDepth && !loggedDepthSubmission) {
+            loggedDepthSubmission = true;
+            char message[192]{};
+            std::snprintf(message, sizeof(message),
+                          "OpenXR accepted stereo depth layer (DXGI %u, near=%.3fm, far=%.1fm).",
+                          static_cast<unsigned>(depthSubmissionFormat),
+                          static_cast<double>(pair->depthNearZ[0]),
+                          static_cast<double>(pair->depthFarZ[0]));
+            Log(message);
         }
     }
     return accepted && ((!pair && !quad) || layerCount > 0);
@@ -502,18 +528,8 @@ bool XrSession::NeedsReconfigure() const noexcept {
     return !impl_ || (!impl_->exiting && (impl_->session == XR_NULL_HANDLE || impl_->reopen));
 }
 
-std::optional<EyeFrame> XrSession::BeginFrame() {
-    return impl_ && impl_->session != XR_NULL_HANDLE ? impl_->BeginFrame() : std::nullopt;
-}
-
 bool XrSession::PrepareStereoSubmission() {
     return impl_ && impl_->PrepareStereoSubmission();
-}
-
-void XrSession::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
-    if (impl_) {
-        impl_->EndFrame(renderedEye, present);
-    }
 }
 
 std::optional<StereoFrame> XrSession::BeginStereoFrame() {
@@ -531,8 +547,10 @@ bool XrSession::EndStereoFrame(const StereoFrame& frame, const std::array<EyeRen
 
 bool XrSession::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                                const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
-                               const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor) {
-    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing, hudOverlay, hudAnchor);
+                               const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor,
+                               const std::array<EyeDepthSource, 2>* depthSources) {
+    return impl_ && impl_->EndStereoFrame(frame, rendered, sources, repeatOnMissing, hudOverlay,
+                                          hudAnchor, depthSources);
 }
 
 bool XrSession::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,

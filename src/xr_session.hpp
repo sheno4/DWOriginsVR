@@ -10,13 +10,6 @@
 
 namespace dwvr {
 
-struct EyeFrame {
-    std::uint32_t eye;
-    std::uint64_t trackingOrigin;
-    XrPosef head;
-    std::array<XrView, 2> views;
-};
-
 struct StereoFrame {
     std::uint64_t serial{};
     XrTime predictedDisplayTime{};
@@ -44,6 +37,15 @@ struct HudOverlaySource {
     ID3D12CommandQueue* producerQueue{};
 };
 
+struct EyeDepthSource {
+    ID3D12Resource* resource{};
+    D3D12_RESOURCE_STATES sourceState{D3D12_RESOURCE_STATE_COMMON};
+    ID3D12CommandQueue* producerQueue{};
+    float nearZ{};
+    float farZ{};
+    std::array<float, 4> activeUvRect{0.0f, 0.0f, 1.0f, 1.0f};
+};
+
 // Serialize calls on the render path. A new source size or format can use the
 // existing session as long as the D3D12 graphics binding stays the same.
 class XrSession {
@@ -56,14 +58,7 @@ public:
     bool Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format,
                    std::uint32_t width, std::uint32_t height);
     bool NeedsReconfigure() const noexcept;
-
-    // Compatibility path for one game-rendered eye per Present.
-    std::optional<EyeFrame> BeginFrame();
     bool PrepareStereoSubmission();
-
-    // The source must contain the requested eye and be in PRESENT state on
-    // the bound queue. The present serial identifies the originating game frame.
-    void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
 
     // Sample both eyes once, before the engine builds either view. A returned
     // frame must be ended unchanged, even when the producer has no eyes.
@@ -92,12 +87,14 @@ public:
 
     // Ends the active OpenXR frame using sources rendered for a pipelined
     // StereoFrame sample (supplying its exact rendered eye poses and FOVs),
-    // optionally compositing a transparent 2D HUD onto a curved 3D cylinder.
+    // optionally compositing a transparent 2D HUD onto a curved 3D cylinder
+    // and submitting per-eye scene depth via XR_KHR_composition_layer_depth.
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                         const std::array<EyeRenderSource, 2>& sources,
                         bool repeatOnMissing = false,
                         const HudOverlaySource* hudOverlay = nullptr,
-                        const XrPosef* hudAnchor = nullptr);
+                        const XrPosef* hudAnchor = nullptr,
+                        const std::array<EyeDepthSource, 2>* depthSources = nullptr);
 
     // End the tracked frame with a fixed straight-ahead menu panel in localSpace
     // using the final game back buffer in PRESENT state on the bound queue.

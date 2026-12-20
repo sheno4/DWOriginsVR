@@ -1,5 +1,6 @@
 #include "katana_native_views_internal.hpp"
 
+#include "katana_dlss_stereo.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -39,21 +40,37 @@ std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> statPackagesMissing{};
 std::uint64_t nextSceneEpoch{};
 
+void SeedCameraBanks(std::byte* package, std::size_t offset, const KatanaCameraPayload& previous) noexcept {
+    // 0x18A25B0 and 0x189FE99 compensate for dropped simulation jobs via
+    // +25E. Our history already skipped them. Leave +25E intact for skinning.
+    SeedKatanaCameraBanks(package + kPackageCameraHistory + offset,
+                          package + kPackageOlderCameraHistory + offset, previous);
+}
+
 void CommitClaimedPairLocked(const CompletedPairRecord& record) noexcept {
     if (!record.hasEyeCameras || !record.pair.package || !record.pair.scene) {
         return;
     }
     const auto sceneAddress = reinterpret_cast<std::uintptr_t>(record.pair.scene);
     auto* packageBytes = const_cast<std::byte*>(static_cast<const std::byte*>(record.pair.package));
+    bool reset = false;
     for (std::size_t eye = 0; eye < 2; ++eye) {
         const std::uint32_t slot = eye == 0 ? 0u : kKatanaStereoRightSlot;
         const auto offset = slot * kCameraHistoryStride;
         KatanaCameraPayload previous{};
-        KatanaCameraPayload older{};
-        committedCameraHistory.CommitClaimed(eye, sceneAddress, record.trackingOrigin,
-                                             record.eyeCameras[eye], previous, older);
-        std::memcpy(packageBytes + kPackageCameraHistory + offset, previous.data(), previous.size());
-        std::memcpy(packageBytes + kPackageOlderCameraHistory + offset, older.data(), older.size());
+        reset |= committedCameraHistory.CommitClaimed(eye, sceneAddress, record.trackingOrigin,
+                                                      record.eyeCameras[eye], previous);
+        SeedCameraBanks(packageBytes, offset, previous);
+    }
+    if (reset) NotifyKatanaDlssHistoryReset();
+    static std::uint64_t claimed{}, dropped{};
+    const auto count = std::to_integer<unsigned>(packageBytes[0x25e]);
+    dropped += count != 0;
+    if (++claimed == 1 || (count && dropped == 1) || claimed % 1024 == 0) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "Katana camera history pkg+25E=%u droppedPackages=%llu/%llu banks=previous.",
+                      count, dropped, claimed);
+        Log(msg);
     }
 }
 
@@ -191,16 +208,12 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
     auto* scene = reinterpret_cast<std::byte*>(job.scene);
     auto* package = reinterpret_cast<std::byte*>(job.package);
     KatanaCameraPayload previous{};
-    KatanaCameraPayload older{};
     AcquireSRWLockShared(&handoff);
-    committedCameraHistory.ResolvePrevious(eye, job.scene, origin, current, previous, older);
+    committedCameraHistory.ResolvePrevious(eye, job.scene, origin, current, previous);
     ReleaseSRWLockShared(&handoff);
 
-    // Seed the package's previous-frame camera history from the last ACTUALLY
-    // claimed/rendered stereo frame (never from speculative unrendered view jobs).
-    std::memcpy(package + kPackageCameraHistory + offset, previous.data(), previous.size());
-    std::memcpy(package + kPackageOlderCameraHistory + offset, older.data(), older.size());
-    std::memcpy(scene + kSceneOlderCameraHistory + offset, older.data(), older.size());
+    SeedCameraBanks(package, offset, previous);
+    std::memcpy(scene + kSceneOlderCameraHistory + offset, previous.data(), previous.size());
     std::memcpy(scene + kSceneCameraHistory + offset, current.data(), current.size());
     if (FirstHandoffReport(eye == 0 ? HandoffStage::LeftEyeCameraHistory : HandoffStage::RightEyeCameraHistory)) {
         Log(eye == 0 ? "Katana camera history stored the rendered left OpenXR eye pose."
@@ -304,6 +317,10 @@ void FinishKatanaNativeFrame(bool clearTracking) noexcept {
     minValidSerial = highestRequestedSerial + 1;
     if (clearTracking) {
         tracking.reset();
+        // A menu or loading interval can retain both the scene address and
+        // tracking origin. Seed the next pair from its own poses and let the
+        // first claim notify DLSS once. A skipped job alone is not a cut.
+        committedCameraHistory.Reset();
     }
     ReleaseSRWLockExclusive(&handoff);
 }

@@ -1,0 +1,130 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+
+#include <openxr/openxr.h>
+
+namespace dwvr {
+
+// The first 0x150 bytes contain the native view and optical fields. The
+// remaining engine metadata must stay with the camera actually being rendered.
+using KatanaCameraBasis = std::array<std::byte, 0x150>;
+inline constexpr std::size_t kKatanaCameraPayloadSize = KatanaCameraBasis{}.size() - 0x10;
+using KatanaCameraPayload = std::array<std::byte, kKatanaCameraPayloadSize>;
+
+inline void SeedKatanaCameraBanks(std::byte* first, std::byte* dropped,
+                                  const KatanaCameraPayload& previous) noexcept {
+    std::memcpy(first, previous.data(), previous.size());
+    std::memcpy(dropped, previous.data(), previous.size());
+}
+
+// Tracks the last actually claimed/rendered OpenXR camera pose per eye so
+// speculative or superseded view-build jobs never corrupt temporal motion vectors.
+class KatanaCommittedCameraHistory {
+public:
+    // Both native banks select the same rendered predecessor. The package
+    // drop count still selects different histories for animated geometry.
+    bool ResolvePrevious(std::size_t eye, std::uintptr_t scene, std::uint64_t trackingOrigin,
+                         const KatanaCameraPayload& current, KatanaCameraPayload& previous) const noexcept;
+    bool CommitClaimed(std::size_t eye, std::uintptr_t scene, std::uint64_t trackingOrigin,
+                       const KatanaCameraPayload& claimed, KatanaCameraPayload& previous) noexcept;
+
+    void Reset() noexcept;
+
+private:
+    struct Entry {
+        std::uintptr_t scene{};
+        std::uint64_t trackingOrigin{};
+        KatanaCameraPayload current{};
+        bool valid{};
+    };
+    std::array<Entry, 2> eyes_{};
+};
+
+
+class KatanaEyeCameras {
+public:
+    // Both transforms start with the same unpublished native camera. A bad
+    // projection or tracking pose discards the pair before any engine write.
+    static std::optional<KatanaEyeCameras> Build(std::span<const std::byte> nativeCamera,
+                                               const XrPosef& anchor,
+                                               const std::array<XrView, 2>& eyes,
+                                               float unitsPerMeter) noexcept;
+
+    // Applies only per-eye view displacement while preserving the camera's
+    // authored projection (p._11/p._22/fov/aspect) with zero optical offset.
+    // Used for screen-edge VFX cameras (views[1]/views[7]) so border effects
+    // stay on the perimeter of the VR FOV instead of shrinking into the center.
+    static std::optional<KatanaEyeCameras> BuildPreservingProjection(std::span<const std::byte> nativeCamera,
+                                                                     const XrPosef& anchor,
+                                                                     const std::array<XrView, 2>& eyes,
+                                                                     float unitsPerMeter) noexcept;
+
+    // Apply only the optical fields to the engine's own camera storage.
+    bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;
+    bool MatchesView(std::size_t eye, std::span<const std::byte> view) const noexcept;
+
+private:
+    std::array<KatanaCameraBasis, 2> cameras_{};
+};
+
+// Applies one eye to an unpublished camera for the verified Katana layout.
+// The camera is untouched if its matrices or the tracking data are unsuitable.
+bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
+                    const XrView& eye, float unitsPerMeter,
+                    const KatanaCameraBasis* sharedBasis = nullptr) noexcept;
+
+// Checks whether a camera's near/far depth range represents a 3D gameplay,
+// world-map, or close-up/cutscene perspective camera (rather than 2D UI).
+bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept;
+
+// Updates a visual culling camera copy to follow the cyclopean VR head pose
+// with a conservative wide symmetric union FOV covering both eyes.
+bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& anchor,
+                                  const std::array<XrView, 2>& eyes, float unitsPerMeter,
+                                  float fovPadding = 1.30f) noexcept;
+
+// Updates a world-to-screen overhead UI camera copy to follow the cyclopean VR
+// head pose with a symmetric union FOV whose aspect matches canvasAspect (16:9),
+// enclosing 100% of both eyes while keeping 1:1 square UI pixels.
+bool ApplyKatanaHeadOverheadW2sCamera(std::span<std::byte> camera, const XrPosef& anchor,
+                                      const std::array<XrView, 2>& eyes, float unitsPerMeter,
+                                      float canvasAspect = 16.0f / 9.0f) noexcept;
+
+// Same as ApplyKatanaHeadCullingCamera for a headerless stack CameraFields
+// block (eye at +0x00, view at +0x70, proj at +0xB0, viewProj at +0xF0).
+bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
+                                          const XrPosef& anchor,
+                                          const std::array<XrView, 2>& eyes,
+                                          float unitsPerMeter,
+                                          float fovPadding = 1.30f) noexcept;
+
+// Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
+// view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).
+bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
+                            const XrPosef& anchor, const XrPosef& eyePose,
+                            float unitsPerMeter,
+                            std::span<std::byte, 64> outAnchorViewBytes) noexcept;
+
+// Computes the cyclopean VR head-to-world rigid matrix from the gameplay anchor
+// view and both OpenXR eye poses so left and right eyes share identical billboard frames.
+bool DeriveKatanaHeadToWorld(std::span<const std::byte, 64> anchorViewBytes,
+                             const XrPosef& anchor, const std::array<XrView, 2>& eyes,
+                             float unitsPerMeter,
+                             std::span<std::byte, 64> outHeadToWorldBytes) noexcept;
+
+
+// Same symmetric frustum as the native world-to-screen camera.
+bool KatanaHeadTangents(const std::array<XrView, 2>& eyes, float padding,
+                        float& tanX, float& tanY) noexcept;
+// Aspect-matched (e.g. 16:9) symmetric union tangents enclosing both VR eyes
+// so #328 W2S and unowned overhead UI preserve 1:1 square aspect on portrait HMDs.
+bool KatanaOverheadHeadTangents(const std::array<XrView, 2>& eyes, float padding,
+                                float canvasAspect, float& tanX, float& tanY) noexcept;
+
+}  // namespace dwvr

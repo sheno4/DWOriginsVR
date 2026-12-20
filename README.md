@@ -1,49 +1,78 @@
 # DWOriginsVR
 
-《真三国无双：起源》的 Windows x64 OpenXR Mod 项目。目标是在原版第三人称跟随镜头上叠加 6DoF 头部观察，让游戏分别绘制左右眼。移动、镜头环绕、锁定、战斗、菜单继续由游戏读取原来的手柄和键鼠。
+《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）的 Windows x64 **原生同帧双眼 OpenXR VR Mod**。
 
-## 当前进度
+在保留原版第三人称跟随视角及原有手柄/键鼠操作体验的前提下，通过直接对光荣特库摩自研 **Katana Engine（D3D12）** 进行二进制逆向（共 254 处经静态反汇编审计的挂接点）并扩展原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层提交（`XR_KHR_composition_layer_depth`）、6DoF 头部自由观察、全链路头显视锥单位剔除、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
 
-同帧双眼仍在开发。已从游戏目录移除交替眼开发模块。支持的调查对象为 Steam Build `21711288`，对应 `DWORIGINS.exe` 文件版本 `1.0.1.2`。模块按可执行文件 SHA-256 验证这个构建。
+> **完整文档入口：**
+> - **[项目架构与开发文档（docs/project-overview.md）](docs/project-overview.md)** — 系统全景、模块地图、构建测试、安装与排障指南
+> - **[维护与故障排查指南（docs/maintenance-guide.md）](docs/maintenance-guide.md)** — 模块边界、现象定位矩阵、实机调试、已知边界与发版 Checklist
+> - **[Katana 逆向手册与 254 处 Hook 全景清单（docs/reverse-engineering-catalog.md）](docs/reverse-engineering-catalog.md)** — 引擎内存布局、全局符号、单位剔除逆向、254 处完整 RVA 表与游戏更新迁移手册
 
-- DXGI 接入用于识别游戏的 Direct3D 12 交换链和实际提交队列。OpenXR 会话复用该设备与队列，读取预测显示时刻的头部姿态、双眼姿态和视场角。
-- 已定位战场主视图的构造、剔除视锥和后处理读取位置。桌面诊断自动记录渲染视图及 DXGI 呈现时间线。
-- 实验版在原生视图构造前合成每眼相机，让游戏在相邻帧轮流绘制左右眼。已通过编译和离线矩阵验证，也已在实机确认 OpenXR 接受两眼投影层。用户反馈闪烁和双眼错位，同一游戏时刻的双眼绘制尚未实现。
-- 同帧开发模块从同一提交包匹配两个原生视图，在各眼场景颜色写入之后记录独立的 D3D12 拷贝。只有两次拷贝都提交到 OpenXR 使用的队列，才会发布这一帧的眼对。
-- 同帧开发版利用原生双视图节点调度两个原版战场图实例。左右眼使用主视图槽位 0 和 6，分别捕获战场合成后的颜色。游戏内画面及共享时序资源仍待验证。相关入口见 [原生渲染入口](docs/native-render-entry.md)。
+## 支持版本
 
-相机结构、地址和单次日志采集范围见 [游戏相机静态分析](docs/katana-camera.md)。
+- 目标游戏：Steam App `2384580` / Steam Build `21711288`（`DWORIGINS.exe` 文件版本 `1.0.1.2`）
+- 校验 SHA-256：`5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9`
 
-## 构建
+## 核心特性
 
-在 x64 Visual Studio Developer PowerShell 中运行。需要 CMake 3.28 或更新版本和 Windows SDK，首次配置会下载固定版本的依赖。
+- **原生同帧双目渲染与全链路头显剔除**：基于引擎原生双视图包装图（`0x4C54A89C`）在同一帧调度两套完整战场图（左眼 `slot 0`、右眼 `slot 6`），支持 6DoF 头部跟踪，并打通 `cullCtx` 逐单位裁剪、`CharPrio` 同屏优先级预算、群兵视锥、7 层战场物件与 1024 特效可见性管线，转头环顾四周时单位与场景模型完整渲染且不干扰原版逻辑移动方向。
+- **OpenXR 分辨率对齐、双目 DLSS 与深度层提交**：按 OpenXR 运行时推荐单眼分辨率驱动 Katana 内部渲染目标，为右眼分配独立 DLSS Streamline 视口与 64 槽命令快照（自动禁用帧生成），修复关闭 DLSS 后的颜色/深度目标视口对齐；并在运行时支持 `XR_KHR_composition_layer_depth` 时自动协商每眼深度交换链（优先 `D32_FLOAT`），在 `EndScene` 抓帧主场景 3D 深度（兼容 DLSS 开/关与 DRS），经点采样裁剪与精确 Reverse-Z 转换后随 `XrCompositionLayerDepthInfoKHR` 提交，且将 4:3 弧面 HUD 实体深度写入深度层以改善 VDXR SSW / Meta ASW 空间异步重投影（不支持时自动回退纯颜色提交）。
+- **左右眼视觉与水面一致性修复**：统一双目天空/大气/体积云采样与风速 UV、同步实时 `StaticNature` `OceanSim` 波浪/涟漪/FFT 与水面投影、打通全管线 6 处点/聚光灯与级联阴影、保护私有反射与体积雾历史、同步 `2x1` UAV `EA2OutputExposureScale` 曝光/`4KCB` 泛光/`LensSimulate` 切场重置，并拦截加载跳过帧上的右眼 `DirectOcclusion` 白屏误清。
+- **VR 专属 UI 体系**：`#334` 常驻 HUD 通过黑/灰双底差值抠图还原透明通道并投射到水平世界锁定的 4:3 弧面悬浮圆柱；`#328` 单位头顶血条/外功盾/名称/锁定标记与战区指示以 3D 世界空间公告牌锚定在目标位置；菜单、暂停与全屏界面自动切换至头显前方平面 Quad 层。
+- **非 VR 零侵入启动**：默认 `auto` 模式自动探测头显状态（防止冷启动 SteamVR），未连头显或传入 `--novr` 时零 Hook 直接退出，不影响原版平面游玩。
+
+## 快速构建与测试
+
+在 x64 MSVC 环境下运行（需要 CMake ≥ 3.28、Ninja 及 Windows SDK）：
 
 ```powershell
-cmake -S . -B build -A x64
-cmake --build build --config Release --target DWOriginsVR
+# 1. 编译原生同帧双眼 Release 插件（直接输出 DWOriginsVR.asi）
+cmake -S . -B build/native-stereo -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native-stereo
+
+# 2. 编译并运行 9 组离线单元测试（含 D3D12 WARP 验证）
+cmake -S tests -B build/tests -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DOPENXR_INCLUDE_DIR=build/native-stereo/_deps/openxr-src/include
+cmake --build build/tests
+ctest --test-dir build/tests --output-on-failure
+
+# 3. 对全部 254 处二进制 Hook 执行静态签名、重叠与内部分支审计
+python tools/audit_stereo_hooks.py `
+  "<游戏目录>\DWORIGINS.exe" `
+  "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
 ```
 
-默认 Visual Studio 生成器输出 `build/Release/DWOriginsVR.asi`。默认构建使用桌面诊断模式，模块入口兼容调用 `InitializeASI` 的 Ultimate ASI Loader。仅在验证 OpenXR 接入时启用配置项 `DWORIGINSVR_ENABLE_OPENXR_DIAGNOSTICS`。桌面诊断也会尝试观测注入前已创建的 DX12 交换链。OpenXR 会话要求捕获该交换链的真实提交队列。
+## 安装与卸载（ZIP 直接分发）
 
-## 实验双眼版本
+1. 下载并解压 [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) 中的 `dinput8.dll` 到游戏根目录（与 `DWORIGINS.exe` 同级）。
+2. 将发布包中的 `DWOriginsVR.asi`（或本机编译产物 `build/native-stereo/DWOriginsVR.asi`）复制到同一目录。
+3. 先启动 OpenXR 运行时并连接头显，然后正常启动游戏即可自动进入 VR；未连头显时默认零 Hook 平面游玩。
+4. 卸载时直接删除游戏目录下的 `DWOriginsVR.asi`、`DWOriginsVR.log`（及没有其他 ASI Mod 共用时的 `dinput8.dll`）即可。
 
-构建时用 `-DDWORIGINSVR_NATIVE_STEREO_DEVELOPMENT=ON` 编译同帧开发模块，输出 `DWOriginsVR.native-dev.dll`。模块在原生双视图节点创建子图时选择原版战场图。加上 `-DDWORIGINSVR_SELECT_STOCK_STEREO=ON` 可让战场任务自动进入该双视图节点。也可在开发进程加载渲染图前设置 `DWORIGINSVR_STOCK_STEREO=1`。该路径用于 SDR、原生渲染比例的战斗画面验证。
+生成直接分发的 ZIP 发布包：
 
-主菜单、暂停、战前简报和已识别的设置页面会把原版最终画面放在头显正前方，保留游戏画面的宽高比。全屏界面结束后继续使用原生双眼路径。游戏照常读取键鼠或普通手柄，战斗常驻 HUD 的独立合成仍待接入。已安装时，连接头显并启动 OpenXR 运行时，再按平时的方式启动游戏。 [OpenXR 平面合成规范](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/rendering.adoc#quad-layer-composition)
+```powershell
+python tools/package_release.py --version 0.1.0 `
+  --asi build/native-stereo/DWOriginsVR.asi
+```
 
-构建时用 `-DDWORIGINSVR_EXPERIMENTAL_STEREO=ON` 保留交替眼研究路径，输出文件为 `DWOriginsVR.afr-dev.dll`，与 ASI Loader 自动加载的模块区分。默认世界比例为每米 100 游戏单位，可用 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 调整，比例仍待实机校准。
+## 启动控制
 
-实验路径通过引擎提交的命令列表取得 DIRECT 队列，并在 Present 前核对当前缓冲区与设备。相机注册、矩阵读取和游戏帧一致时复制眼图。每只眼的提交尺寸取自当前 OpenXR 运行时的推荐值，游戏缓冲区仍由原版画质和分辨率设置决定。尺寸或 SDR 像素格式不同时，在 GPU 上进行缩放或转换。[Khronos OpenXR 渲染示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp)
+默认行为为 **`auto`**（无需配置文件）。如需临时覆盖，优先级：**命令行参数 > 环境变量 `DWORIGINSVR_MODE` > 默认 `auto`**。
 
-左右眼取同一次头部采样和相邻的游戏帧，整组完成后才发布。短暂漏帧期间使用上一组有效眼图。实机已跑通提交，但早期交替眼版本出现明显闪烁和左右画面错位，同一游戏时刻的双眼绘制仍待完成。
+- 命令行：`--vr`（强制开启）、`--novr` / `--flat`（强制关闭）、`--vr-auto`、`--vr-mode=<auto|on|off>`
+- 环境变量：`DWORIGINSVR_MODE=auto|on|off`
 
-## 桌面相机采样
+## 文档索引
 
-用显示器正常启动游戏，读档并进入一场战斗。战斗中用原有操作左右转几次镜头。诊断在游戏进程内自动采样，日志 `DWOriginsVR.log` 随运行写在模块旁边。场景判断使用视图索引、矩阵变化和呈现时间线交叉核对。呈现记录给出帧边界，确认战场主视图还要追踪世界几何到最终画面的渲染路径。
-
-## 实现参考
-
-- Khronos 的 D3D12 示例用于核对设备绑定、交换链资源状态和帧生命周期。项目固定 OpenXR SDK 1.1.65，采用静态加载器。[OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK/tree/release-1.1.65) · [D3D12 示例](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/graphicsplugin_d3d12.cpp)
-- 使用 MinHook 1.3.4 处理 Windows x64 函数挂钩。Ultimate ASI Loader 的插件入口，以及同游戏的分辨率修复项目，提供了进程内加载的参考。[MinHook](https://github.com/TsudaKageyu/minhook/tree/v1.3.4) · [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader#writing-plugins) · [同游戏分辨率 Mod](https://github.com/TLin-Y/SteamAnyAspectRatioMods/tree/main/Dynasty%20Warriors%20Origins)
-- 仅实验版通过 SafetyHook 0.7.0 读取已校验的构造调用现场，使用构造器原本收到的帧内相机副本。[SafetyHook](https://github.com/cursey/safetyhook/tree/v0.7.0)
-- REFramework 的交替眼实现、Cyberpunk VR Port 的引擎视图，以及 Halo MCC VR 的构建校验，提供了三种可比的实现。各项目的相机入口依赖各自引擎。SpidyVR 的公开开发记录提供了从数值相机观测到独立双眼渲染的调查顺序。[REFramework](https://github.com/praydog/REFramework) · [Cyberpunk VR Port](https://github.com/dariulone/cyberpunk-vr-port) · [Halo MCC VR](https://github.com/RyanCraighead/Halo-MCC-VR-xr) · [SpidyVR](https://github.com/IlyaMez/SpidyVR/blob/main/docs/MILESTONE-1.md)
+- [项目架构与开发文档](docs/project-overview.md) — 系统全景、模块地图、构建测试、安装与维护规范
+- [维护与故障排查指南](docs/maintenance-guide.md) — 模块边界、故障定位速查表、实机调试闭环、已知边界与发版流程
+- [Katana 逆向手册与 254 处 Hook 全景清单](docs/reverse-engineering-catalog.md) — 引擎核心结构、全局符号、单位剔除逆向、全部 254 处 RVA 附录与版本迁移手册
+- [双目 DLSS 与关升频 UI 对齐](docs/stereo-dlss-21711288.md) — 双目 DLSS 视口/历史隔离与关升频视口校正逆向记录
+- [游戏相机静态分析](docs/katana-camera.md) — 相机结构体偏移、矩阵约定与资产解包分析
+- [Katana 原版渲染管线逆向记录](docs/katana-render-pipeline.md) — 渲染图、通道与资源绑定逆向细节
+- [原生渲染入口](docs/native-render-entry.md) — 原生双视图入口与资产分析
+- [双眼天空与单位标记](docs/katana-sky-overhead.md) — 天空/体积云、3D 头顶 UI 与日志字段手册
+- [贡献规范](CONTRIBUTING.md) · [第三方开源许可声明](THIRD-PARTY-NOTICES.md)

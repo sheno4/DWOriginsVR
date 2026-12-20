@@ -1,640 +1,8 @@
-#include "xr_session.hpp"
-
-#define XR_USE_GRAPHICS_API_D3D12
-#include <openxr/openxr_platform.h>
-
-#include <d3d12sdklayers.h>
-#include <dxgi1_4.h>
-#include <wrl/client.h>
-
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <optional>
-#include <source_location>
-#include <stdexcept>
-#include <string>
-#include <utility>
-#include <vector>
+#include "xr_mock_runtime.hpp"
 
 namespace {
 
-using Microsoft::WRL::ComPtr;
-
-constexpr UINT sourceWidth = 32;
-constexpr UINT sourceHeight = 24;
-constexpr auto sourceFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-constexpr auto targetFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-
-void Require(bool condition, const char* message,
-             std::source_location location = std::source_location::current()) {
-    if (!condition) {
-        throw std::runtime_error(std::to_string(location.line()) + ": " + message);
-    }
-}
-
-void CheckD3D(HRESULT result, const char* operation) {
-    if (FAILED(result)) {
-        char message[160]{};
-        std::snprintf(message, sizeof(message), "%s returned 0x%08lX", operation,
-                      static_cast<unsigned long>(result));
-        throw std::runtime_error(message);
-    }
-}
-
-ComPtr<ID3D12Resource> MakeTexture(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format,
-                                  D3D12_RESOURCE_STATES state) {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = width;
-    desc.Height = height;
-    desc.Format = format;
-    desc.DepthOrArraySize = desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-
-    ComPtr<ID3D12Resource> texture;
-    CheckD3D(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-                                             IID_PPV_ARGS(texture.GetAddressOf())),
-             "CreateCommittedResource");
-    return texture;
-}
-
-struct Gpu {
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12InfoQueue> debugMessages;
-
-    Gpu() {
-        ComPtr<ID3D12Debug> debug;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
-            debug->EnableDebugLayer();
-        }
-        ComPtr<IDXGIFactory4> factory;
-        ComPtr<IDXGIAdapter> warp;
-        CheckD3D(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())), "CreateDXGIFactory2");
-        CheckD3D(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf())), "EnumWarpAdapter");
-        CheckD3D(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
-                 "D3D12CreateDevice(WARP)");
-        if (debug) {
-            CheckD3D(device.As(&debugMessages), "QueryInterface(ID3D12InfoQueue)");
-        }
-        queue = MakeQueue();
-    }
-
-    ComPtr<ID3D12CommandQueue> MakeQueue() const {
-        D3D12_COMMAND_QUEUE_DESC desc{};
-        desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ComPtr<ID3D12CommandQueue> result;
-        CheckD3D(device->CreateCommandQueue(&desc, IID_PPV_ARGS(result.GetAddressOf())), "CreateCommandQueue");
-        return result;
-    }
-
-    void Wait() const {
-        ComPtr<ID3D12Fence> fence;
-        CheckD3D(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())),
-                 "CreateFence");
-        CheckD3D(queue->Signal(fence.Get(), 1), "Signal");
-        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        Require(event != nullptr, "CreateEventW failed");
-        const auto arm = fence->SetEventOnCompletion(1, event);
-        const auto wait = SUCCEEDED(arm) ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
-        CloseHandle(event);
-        CheckD3D(arm, "SetEventOnCompletion");
-        Require(wait == WAIT_OBJECT_0, "WARP work did not finish within five seconds");
-        CheckD3D(device->GetDeviceRemovedReason(), "GetDeviceRemovedReason");
-    }
-
-    void VerifyRestoredStates(const std::array<dwvr::EyeRenderSource, 2>& sources) const {
-        ComPtr<ID3D12CommandAllocator> allocator;
-        ComPtr<ID3D12GraphicsCommandList> commands;
-        CheckD3D(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                IID_PPV_ARGS(allocator.GetAddressOf())),
-                 "CreateCommandAllocator for state probe");
-        CheckD3D(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-                                           IID_PPV_ARGS(commands.GetAddressOf())),
-                 "CreateCommandList for state probe");
-        for (const auto& source : sources) {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition = {source.resource, source.subresource, source.sourceState,
-                                  D3D12_RESOURCE_STATE_COPY_DEST};
-            commands->ResourceBarrier(1, &barrier);
-            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-            commands->ResourceBarrier(1, &barrier);
-        }
-        CheckD3D(commands->Close(), "Close state probe");
-        ID3D12CommandList* lists[] = {commands.Get()};
-        queue->ExecuteCommandLists(1, lists);
-        Wait();
-    }
-
-    bool CheckDebugMessages() const {
-        if (!debugMessages) {
-            return false;
-        }
-        bool clean = true;
-        for (UINT64 i = 0; i < debugMessages->GetNumStoredMessages(); ++i) {
-            SIZE_T size{};
-            CheckD3D(debugMessages->GetMessage(i, nullptr, &size), "GetMessage size");
-            std::vector<unsigned char> bytes(size);
-            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-            CheckD3D(debugMessages->GetMessage(i, message, &size), "GetMessage");
-            if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
-                std::fprintf(stderr, "D3D12 debug: %s\n", message->pDescription);
-                clean = false;
-            }
-        }
-        Require(clean, "D3D12 debug layer reported a resource or command error");
-        return true;
-    }
-};
-
-template <typename Handle>
-Handle FakeHandle(UINT_PTR value) {
-    return reinterpret_cast<Handle>(value);
-}
-
-struct Swapchain {
-    ComPtr<ID3D12Resource> image;
-    bool acquired{};
-    bool waited{};
-};
-
-struct Submission {
-    XrTime displayTime{};
-    std::uint32_t layerCount{};
-    XrSpace space{};
-    std::uint32_t viewCount{};
-    std::array<XrCompositionLayerProjectionView, 2> views{};
-    std::optional<XrCompositionLayerQuad> quad;
-};
-
-struct Runtime {
-    ID3D12Device* device{};
-    ID3D12CommandQueue* queue{};
-    std::array<Swapchain, 6> swapchains{};
-    int swapchainCreates{};
-    int swapchainDestroys{};
-    int failSwapchainCreate{};
-    std::array<UINT, 2> eyeWidth{sourceWidth, sourceWidth};
-    std::array<UINT, 2> eyeHeight{sourceHeight, sourceHeight};
-    bool pendingReady{true};
-    std::optional<XrTime> pendingRecenter;
-    bool running{};
-    bool waitingToBegin{};
-    bool frameOpen{};
-    bool orderingError{};
-    bool shouldRender{true};
-    bool validViews{true};
-    XrTime displayTime{100'000'000};
-    XrDuration step{10'000'000};
-    XrDuration period{20'000'000};
-    XrTime viewsSampleTime{};
-    XrTime headSampleTime{};
-    int waits{};
-    int begins{};
-    int locateViews{};
-    int locateHead{};
-    int acquisitions{};
-    int imageWaits{};
-    int timeoutImageWait{};
-    int releases{};
-    std::array<XrSwapchain, 2> lastReleases{};
-    std::vector<Submission> submissions;
-};
-
-Runtime runtime;
-
-XrResult OrderingError() {
-    runtime.orderingError = true;
-    return XR_ERROR_CALL_ORDER_INVALID;
-}
-
-XrPosef PoseFor(XrTime time, float offset) {
-    return {{0, 0, 0, 1}, {static_cast<float>(time) / 100'000'000.0f + offset, offset, -offset}};
-}
-
-XrFovf FovFor(XrTime time, std::size_t eye) {
-    const auto offset = static_cast<float>(time) / 1'000'000'000.0f + static_cast<float>(eye) / 10.0f;
-    return {-0.7f - offset, 0.5f + offset, 0.6f, -0.4f};
-}
-
-bool Equal(const XrPosef& first, const XrPosef& second) {
-    return first.orientation.x == second.orientation.x && first.orientation.y == second.orientation.y &&
-           first.orientation.z == second.orientation.z && first.orientation.w == second.orientation.w &&
-           first.position.x == second.position.x && first.position.y == second.position.y &&
-           first.position.z == second.position.z;
-}
-
-bool Equal(const XrFovf& first, const XrFovf& second) {
-    return first.angleLeft == second.angleLeft && first.angleRight == second.angleRight &&
-           first.angleUp == second.angleUp && first.angleDown == second.angleDown;
-}
-
-XrResult XRAPI_CALL GraphicsRequirements(XrInstance, XrSystemId, XrGraphicsRequirementsD3D12KHR* requirements) {
-    requirements->adapterLuid = runtime.device->GetAdapterLuid();
-    requirements->minFeatureLevel = D3D_FEATURE_LEVEL_11_0;
-    return XR_SUCCESS;
-}
-
-XrResult XRAPI_CALL SystemProperties(XrInstance, XrSystemId, XrSystemProperties* properties) {
-    properties->graphicsProperties = {2'048, 2'048, 2};
-    return XR_SUCCESS;
-}
-
-}  // namespace
-
-namespace dwvr {
-
-void Log(const char* message) noexcept {
-    std::fprintf(stderr, "%s\n", message);
-}
-
-}  // namespace dwvr
-
-// These fixtures exercise the real D3D12 command lists without an OpenXR loader.
-extern "C" {
-
-XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo*, XrInstance* instance) {
-    *instance = FakeHandle<XrInstance>(1);
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance) { return XR_SUCCESS; }
-
-XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProperties(XrInstance, XrInstanceProperties* properties) {
-    strcpy_s(properties->runtimeName, "stereo test fixture");
-    properties->runtimeVersion = XR_MAKE_VERSION(1, 0, 0);
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction* function) {
-    if (std::strcmp(name, "xrGetD3D12GraphicsRequirementsKHR") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(GraphicsRequirements);
-    } else if (std::strcmp(name, "xrGetSystemProperties") == 0) {
-        *function = reinterpret_cast<PFN_xrVoidFunction>(SystemProperties);
-    } else {
-        return XR_ERROR_FUNCTION_UNSUPPORTED;
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrGetSystem(XrInstance, const XrSystemGetInfo*, XrSystemId* system) {
-    *system = 1;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrCreateSession(XrInstance, const XrSessionCreateInfo* info, XrSession* session) {
-    const auto* binding = static_cast<const XrGraphicsBindingD3D12KHR*>(info->next);
-    if (!binding || binding->device != runtime.device || binding->queue != runtime.queue) {
-        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
-    }
-    *session = FakeHandle<XrSession>(1);
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrDestroySession(XrSession) {
-    return runtime.frameOpen ? OrderingError() : XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* info,
-                                                    XrSpace* space) {
-    *space = FakeHandle<XrSpace>(info->referenceSpaceType);
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrDestroySpace(XrSpace) { return XR_SUCCESS; }
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateEnvironmentBlendModes(XrInstance, XrSystemId, XrViewConfigurationType,
-                                                              std::uint32_t capacity, std::uint32_t* count,
-                                                              XrEnvironmentBlendMode* modes) {
-    *count = 1;
-    if (capacity != 0) {
-        modes[0] = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateViewConfigurationViews(XrInstance, XrSystemId, XrViewConfigurationType,
-                                                                std::uint32_t capacity, std::uint32_t* count,
-                                                                XrViewConfigurationView* views) {
-    *count = 2;
-    if (capacity < *count) {
-        return XR_ERROR_SIZE_INSUFFICIENT;
-    }
-    for (std::uint32_t eye = 0; eye < *count; ++eye) {
-        views[eye].maxImageRectWidth = views[eye].recommendedImageRectWidth = runtime.eyeWidth[eye];
-        views[eye].maxImageRectHeight = views[eye].recommendedImageRectHeight = runtime.eyeHeight[eye];
-        views[eye].maxSwapchainSampleCount = views[eye].recommendedSwapchainSampleCount = 1;
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainFormats(XrSession, std::uint32_t capacity,
-                                                         std::uint32_t* count, std::int64_t* formats) {
-    *count = 1;
-    if (capacity != 0) {
-        formats[0] = targetFormat;
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* chain) {
-    if (++runtime.swapchainCreates == runtime.failSwapchainCreate) {
-        return XR_ERROR_OUT_OF_MEMORY;
-    }
-    const auto free = std::find_if(runtime.swapchains.begin(), runtime.swapchains.end(),
-                                   [](const Swapchain& swapchain) { return !swapchain.image; });
-    if (free == runtime.swapchains.end()) {
-        return XR_ERROR_LIMIT_REACHED;
-    }
-    auto& swapchain = *free;
-    try {
-        swapchain.image = MakeTexture(runtime.device, info->width, info->height,
-                                      static_cast<DXGI_FORMAT>(info->format), D3D12_RESOURCE_STATE_RENDER_TARGET);
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "%s\n", error.what());
-        return XR_ERROR_RUNTIME_FAILURE;
-    }
-    *chain = reinterpret_cast<XrSwapchain>(&swapchain);
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain chain) {
-    auto& swapchain = *reinterpret_cast<Swapchain*>(chain);
-    if (!swapchain.image || swapchain.acquired) {
-        return OrderingError();
-    }
-    swapchain = {};
-    ++runtime.swapchainDestroys;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainImages(XrSwapchain chain, std::uint32_t capacity,
-                                                        std::uint32_t* count, XrSwapchainImageBaseHeader* images) {
-    *count = 1;
-    if (capacity != 0) {
-        auto* typed = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
-        typed[0].texture = reinterpret_cast<Swapchain*>(chain)->image.Get();
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrPollEvent(XrInstance, XrEventDataBuffer* event) {
-    if (runtime.pendingReady) {
-        runtime.pendingReady = false;
-        XrEventDataSessionStateChanged change{XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED};
-        change.session = FakeHandle<XrSession>(1);
-        change.state = XR_SESSION_STATE_READY;
-        std::memcpy(event, &change, sizeof(change));
-        return XR_SUCCESS;
-    }
-    if (runtime.pendingRecenter) {
-        XrEventDataReferenceSpaceChangePending change{XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING};
-        change.session = FakeHandle<XrSession>(1);
-        change.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-        change.changeTime = *runtime.pendingRecenter;
-        runtime.pendingRecenter.reset();
-        std::memcpy(event, &change, sizeof(change));
-        return XR_SUCCESS;
-    }
-    return XR_EVENT_UNAVAILABLE;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrBeginSession(XrSession, const XrSessionBeginInfo*) {
-    runtime.running = true;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEndSession(XrSession) {
-    runtime.running = false;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* state) {
-    if (!runtime.running || runtime.waitingToBegin || runtime.frameOpen) {
-        return OrderingError();
-    }
-    ++runtime.waits;
-    runtime.waitingToBegin = true;
-    runtime.displayTime += runtime.step;
-    state->predictedDisplayTime = runtime.displayTime;
-    state->predictedDisplayPeriod = runtime.period;
-    state->shouldRender = runtime.shouldRender ? XR_TRUE : XR_FALSE;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrBeginFrame(XrSession, const XrFrameBeginInfo*) {
-    if (!runtime.waitingToBegin || runtime.frameOpen) {
-        return OrderingError();
-    }
-    ++runtime.begins;
-    runtime.waitingToBegin = false;
-    runtime.frameOpen = true;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrLocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state,
-                                           std::uint32_t capacity, std::uint32_t* count, XrView* views) {
-    const bool validTime = info->displayTime == runtime.displayTime ||
-                           info->displayTime == runtime.displayTime + runtime.period;
-    if (!validTime || info->space != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL)) {
-        return OrderingError();
-    }
-    ++runtime.locateViews;
-    runtime.viewsSampleTime = info->displayTime;
-    *count = 2;
-    if (capacity < *count) {
-        return XR_ERROR_SIZE_INSUFFICIENT;
-    }
-    state->viewStateFlags = runtime.validViews ? XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT : 0;
-    for (std::uint32_t eye = 0; eye < *count; ++eye) {
-        views[eye].pose = PoseFor(info->displayTime, eye == 0 ? -0.031f : 0.031f);
-        views[eye].fov = FovFor(info->displayTime, eye);
-    }
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* location) {
-    const bool validTime = time == runtime.displayTime || time == runtime.displayTime + runtime.period;
-    if (space != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_VIEW) ||
-        base != FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL) || !validTime) {
-        return OrderingError();
-    }
-    ++runtime.locateHead;
-    runtime.headSampleTime = time;
-    location->pose = PoseFor(time, 0);
-    location->locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrAcquireSwapchainImage(XrSwapchain chain, const XrSwapchainImageAcquireInfo*,
-                                                     std::uint32_t* index) {
-    auto& swapchain = *reinterpret_cast<Swapchain*>(chain);
-    if (!runtime.frameOpen || swapchain.acquired) {
-        return OrderingError();
-    }
-    ++runtime.acquisitions;
-    swapchain.acquired = true;
-    *index = 0;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrWaitSwapchainImage(XrSwapchain chain, const XrSwapchainImageWaitInfo*) {
-    auto& swapchain = *reinterpret_cast<Swapchain*>(chain);
-    if (!swapchain.acquired || swapchain.waited) {
-        return OrderingError();
-    }
-    if (++runtime.imageWaits == runtime.timeoutImageWait) {
-        return XR_TIMEOUT_EXPIRED;
-    }
-    swapchain.waited = true;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrReleaseSwapchainImage(XrSwapchain chain, const XrSwapchainImageReleaseInfo*) {
-    auto& swapchain = *reinterpret_cast<Swapchain*>(chain);
-    if (!swapchain.acquired || !swapchain.waited) {
-        return OrderingError();
-    }
-    ++runtime.releases;
-    runtime.lastReleases[0] = runtime.lastReleases[1];
-    runtime.lastReleases[1] = chain;
-    swapchain.acquired = swapchain.waited = false;
-    return XR_SUCCESS;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info) {
-    if (!runtime.frameOpen || info->displayTime != runtime.displayTime ||
-        info->environmentBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE) {
-        return OrderingError();
-    }
-    runtime.frameOpen = false;
-    Submission result{info->displayTime, info->layerCount};
-    if (info->layerCount > 0 && info->layers) {
-        for (std::uint32_t i = 0; i < info->layerCount; ++i) {
-            const auto* header = info->layers[i];
-            if (!header) {
-                continue;
-            }
-            if (header->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-                const auto& layer = *reinterpret_cast<const XrCompositionLayerProjection*>(header);
-                result.space = layer.space;
-                result.viewCount = layer.viewCount;
-                if (layer.viewCount == result.views.size()) {
-                    std::copy_n(layer.views, result.views.size(), result.views.begin());
-                }
-            } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
-                result.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(header);
-            }
-        }
-    }
-    runtime.submissions.push_back(result);
-    return XR_SUCCESS;
-}
-
-}  // extern "C"
-
-namespace {
-
-void StartRuntime(const Gpu& gpu, bool scaled = false) {
-    runtime = {};
-    runtime.device = gpu.device.Get();
-    runtime.queue = gpu.queue.Get();
-    if (scaled) {
-        for (std::size_t eye = 0; eye < runtime.eyeWidth.size(); ++eye) {
-            runtime.eyeWidth[eye] /= 2;
-            runtime.eyeHeight[eye] /= 2;
-        }
-    }
-}
-
-dwvr::StereoFrame BeginStereo(dwvr::XrSession& session) {
-    const auto views = runtime.locateViews;
-    const auto head = runtime.locateHead;
-    const auto frame = session.BeginStereoFrame();
-    Require(frame.has_value(), "BeginStereoFrame did not return a frame");
-    Require(frame->serial != 0 && runtime.locateViews == views + 1 && runtime.locateHead == head + 1,
-            "one stereo frame must locate both views once and the head once");
-    Require(frame->predictedDisplayTime == runtime.viewsSampleTime &&
-            frame->predictedDisplayTime == runtime.headSampleTime,
-            "head and eyes were sampled at different display times");
-    Require(Equal(frame->head, PoseFor(frame->predictedDisplayTime, 0)), "head pose differs from the tracking sample");
-    for (std::size_t eye = 0; eye < frame->views.size(); ++eye) {
-        const auto offset = eye == 0 ? -0.031f : 0.031f;
-        Require(Equal(frame->views[eye].pose, PoseFor(frame->predictedDisplayTime, offset)) &&
-                Equal(frame->views[eye].fov, FovFor(frame->predictedDisplayTime, eye)),
-                "eye pose or FOV differs from the tracking sample");
-    }
-    return *frame;
-}
-
-void CheckLayer(const std::array<XrView, 2>& sourceViews, XrTime displayTime) {
-    Require(!runtime.submissions.empty(), "there was no xrEndFrame submission");
-    const auto& submitted = runtime.submissions.back();
-    Require(submitted.layerCount == 1 && submitted.viewCount == 2 && submitted.displayTime == displayTime,
-            "xrEndFrame must submit one projection layer containing two views for the current display time");
-    Require(submitted.space == FakeHandle<XrSpace>(XR_REFERENCE_SPACE_TYPE_LOCAL), "incorrect projection space");
-    Require(submitted.views[0].subImage.swapchain != submitted.views[1].subImage.swapchain,
-            "projection views share a swapchain");
-    for (std::size_t eye = 0; eye < submitted.views.size(); ++eye) {
-        const auto& view = submitted.views[eye];
-        Require(view.subImage.swapchain == runtime.lastReleases[eye] && view.subImage.imageArrayIndex == 0 &&
-                view.subImage.imageRect.extent.width == static_cast<std::int32_t>(runtime.eyeWidth[eye]) &&
-                view.subImage.imageRect.extent.height == static_cast<std::int32_t>(runtime.eyeHeight[eye]),
-                "projection view references the wrong image region");
-        Require(Equal(view.pose, sourceViews[eye].pose) && Equal(view.fov, sourceViews[eye].fov),
-                "projection view differs from its rendered eye pose or FOV");
-    }
-}
-
-void CheckEmptyEnded(std::size_t previousEnds) {
-    Require(runtime.submissions.size() == previousEnds + 1 && runtime.submissions.back().layerCount == 0,
-            "the frame did not end once with zero layers");
-}
-
-void CheckBalanced() {
-    Require(!runtime.orderingError && !runtime.frameOpen && !runtime.waitingToBegin &&
-            runtime.waits == runtime.begins && static_cast<std::size_t>(runtime.begins) == runtime.submissions.size(),
-            "OpenXR wait/begin/end calls were out of order or unbalanced");
-}
-
-struct Sources {
-    ComPtr<ID3D12Resource> left;
-    ComPtr<ID3D12Resource> right;
-    ID3D12CommandQueue* queue;
-
-    explicit Sources(const Gpu& gpu)
-        : left(MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat, D3D12_RESOURCE_STATE_RENDER_TARGET)),
-          right(MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat, D3D12_RESOURCE_STATE_COPY_SOURCE)),
-          queue(gpu.queue.Get()) {}
-
-    std::array<dwvr::EyeRenderSource, 2> For(const dwvr::StereoFrame& frame) const {
-        return {{{left.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, queue, 1, frame.serial, 0},
-                 {right.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, 0, queue, 1, frame.serial, 1}}};
-    }
-};
-
-class QueueGate {
-public:
-    explicit QueueGate(const Gpu& gpu) {
-        CheckD3D(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.GetAddressOf())),
-                 "CreateFence for blocked queue");
-        CheckD3D(gpu.queue->Wait(fence_.Get(), 1), "Block WARP queue");
-    }
-
-    ~QueueGate() { fence_->Signal(1); }
-
-private:
-    ComPtr<ID3D12Fence> fence_;
-};
+using namespace xr_test;
 
 void TestStereo(const Gpu& gpu) {
     StartRuntime(gpu);
@@ -746,25 +114,18 @@ void TestStereo(const Gpu& gpu) {
     std::puts("PASS: stereo tracking, rejected sources and tokens, partial copy recovery, and frame balance");
 }
 
+
 void TestCopyCapacity(const Gpu& gpu) {
     StartRuntime(gpu);
     const Sources sources(gpu);
-    const auto afrSource = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
-                                       D3D12_RESOURCE_STATE_PRESENT);
     dwvr::XrSession session;
     Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
             "copy capacity configuration failed");
     {
         const QueueGate blocked(gpu);
-        const auto left = session.BeginFrame();
-        Require(left && left->eye == 0, "unpaired AFR eye did not start");
-        session.EndFrame(afrSource.Get(), 1);
-        Require(runtime.releases == 1, "unpaired AFR eye did not use one copy slot");
-        CheckEmptyEnded(0);
-
-        // One AFR eye and two complete pairs occupy five of the six copy slots,
-        // leaving only one slot so the next stereo pair is rejected without acquiring.
-        for (int pair = 0; pair < 2; ++pair) {
+        // Three complete same-frame stereo pairs occupy all six copy slots,
+        // leaving zero slots so the next stereo pair is rejected without acquiring.
+        for (int pair = 0; pair < 3; ++pair) {
             const auto frame = BeginStereo(session);
             Require(session.EndStereoFrame(frame, sources.For(frame)), "available slots did not accept a full pair");
             CheckLayer(frame.views, frame.predictedDisplayTime);
@@ -874,35 +235,6 @@ void TestMenuSubmission(const Gpu& gpu) {
     std::puts("PASS: one head-locked menu quad using the desktop source, followed by fresh stereo");
 }
 
-void TestAfr(const Gpu& gpu) {
-    StartRuntime(gpu);
-    const auto source = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat,
-                                     D3D12_RESOURCE_STATE_PRESENT);
-    dwvr::XrSession session;
-    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
-            "AFR configuration failed");
-    const auto left = session.BeginFrame();
-    Require(left && left->eye == 0 && session.PrepareStereoSubmission(), "AFR left eye preparation failed");
-    session.EndFrame(source.Get(), 10);
-    CheckEmptyEnded(0);
-    gpu.Wait();
-
-    runtime.step = 50'000'000;
-    const auto right = session.BeginFrame();
-    Require(right && right->eye == 1 && Equal(right->head, left->head),
-            "AFR right eye did not retain the left eye's tracking sample");
-    session.EndFrame(source.Get(), 11);
-    CheckLayer(left->views, runtime.displayTime);
-    gpu.Wait();
-
-    runtime.step = 11'000'000;
-    Require(session.BeginFrame().has_value(), "the next AFR frame did not start");
-    session.EndFrame(nullptr);
-    CheckEmptyEnded(2);
-    session.Reset();
-    CheckBalanced();
-    std::puts("PASS: alternating eyes and cache expiry measured from the original tracking sample");
-}
 
 void TestSourceReplacement(const Gpu& gpu) {
     StartRuntime(gpu);
@@ -1046,197 +378,211 @@ void TestPipelinedStereo(const Gpu& gpu) {
     std::puts("PASS: pipelined stereo pose sampling and exact rendered-pose submission");
 }
 
-void TestCurvedHudOverlay(const Gpu& gpu) {
-    StartRuntime(gpu);
-    const Sources sources(gpu);
-    // Create a HUD texture in COPY_DEST state (matching Katana's captured HUD texture),
-    // Create dual-background HUD textures (black pass + mid-gray pass) matching
-    // Katana's lossless difference-matting #334 capture: outer border is untouched
-    // (0,0,0 on black pass; 128,128,128 on gray pass -> transparent), central box
-    // is opaque bright green (0,255,0 on both passes -> cov=1, green).
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC hudDesc{};
-    hudDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    hudDesc.Width = sourceWidth;
-    hudDesc.Height = sourceHeight;
-    hudDesc.DepthOrArraySize = 1;
-    hudDesc.MipLevels = 1;
-    hudDesc.Format = sourceFormat;
-    hudDesc.SampleDesc.Count = 1;
-    ComPtr<ID3D12Resource> hudBlackTex;
-    ComPtr<ID3D12Resource> hudGrayTex;
-    CheckD3D(gpu.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &hudDesc,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                 IID_PPV_ARGS(hudBlackTex.GetAddressOf())),
-             "CreateCommittedResource(HUD black)");
-    CheckD3D(gpu.device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &hudDesc,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                 IID_PPV_ARGS(hudGrayTex.GetAddressOf())),
-             "CreateCommittedResource(HUD gray)");
+void ClearDepthTexture(const Gpu& gpu, ID3D12Resource* resource, DXGI_FORMAT dsvFormat, float depthValue,
+                       D3D12_RESOURCE_STATES finalState) {
+    D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
+    dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsvHeapDesc.NumDescriptors = 1;
+    ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    CheckD3D(gpu.device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(dsvHeap.GetAddressOf())), "ClearDepth DSV heap");
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = dsvFormat;
+    dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    gpu.device->CreateDepthStencilView(resource, &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
 
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    UINT64 uploadBytes{};
-    gpu.device->GetCopyableFootprints(&hudDesc, 0, 1, 0, &footprint, nullptr, nullptr, &uploadBytes);
-    D3D12_HEAP_PROPERTIES uploadHeap{};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC bufDesc{};
-    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufDesc.Width = uploadBytes;
-    bufDesc.Height = 1;
-    bufDesc.DepthOrArraySize = 1;
-    bufDesc.MipLevels = 1;
-    bufDesc.SampleDesc.Count = 1;
-    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ComPtr<ID3D12Resource> uploadBlackBuf;
-    ComPtr<ID3D12Resource> uploadGrayBuf;
-    CheckD3D(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
-                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                 IID_PPV_ARGS(uploadBlackBuf.GetAddressOf())),
-             "CreateCommittedResource(HUD black upload)");
-    CheckD3D(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
-                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                 IID_PPV_ARGS(uploadGrayBuf.GetAddressOf())),
-             "CreateCommittedResource(HUD gray upload)");
-    const auto fillHudBuffer = [&](ID3D12Resource* buf, unsigned char bgVal) {
-        unsigned char* mapped{};
-        CheckD3D(buf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Map HUD upload");
-        for (UINT y = 0; y < sourceHeight; ++y) {
-            auto* row = mapped + footprint.Offset + static_cast<std::size_t>(y) * footprint.Footprint.RowPitch;
-            for (UINT x = 0; x < sourceWidth; ++x) {
-                const bool inCenter = x >= sourceWidth / 4 && x < (sourceWidth * 3) / 4 &&
-                                      y >= sourceHeight / 4 && y < (sourceHeight * 3) / 4;
-                row[x * 4 + 0] = inCenter ? 0 : bgVal;
-                row[x * 4 + 1] = inCenter ? 255 : bgVal;
-                row[x * 4 + 2] = inCenter ? 0 : bgVal;
-                row[x * 4 + 3] = 255;
-            }
-        }
-        buf->Unmap(0, nullptr);
-    };
-    fillHudBuffer(uploadBlackBuf.Get(), 0);
-    fillHudBuffer(uploadGrayBuf.Get(), 128);
-    {
-        ComPtr<ID3D12CommandAllocator> alloc;
-        ComPtr<ID3D12GraphicsCommandList> cmd;
-        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
-                 "HUD upload alloc");
-        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
-                                               IID_PPV_ARGS(cmd.GetAddressOf())),
-                 "HUD upload list");
-        D3D12_TEXTURE_COPY_LOCATION srcBlack{uploadBlackBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-        srcBlack.PlacedFootprint = footprint;
-        D3D12_TEXTURE_COPY_LOCATION dstBlack{hudBlackTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
-        cmd->CopyTextureRegion(&dstBlack, 0, 0, 0, &srcBlack, nullptr);
-
-        D3D12_TEXTURE_COPY_LOCATION srcGray{uploadGrayBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-        srcGray.PlacedFootprint = footprint;
-        D3D12_TEXTURE_COPY_LOCATION dstGray{hudGrayTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
-        cmd->CopyTextureRegion(&dstGray, 0, 0, 0, &srcGray, nullptr);
-        CheckD3D(cmd->Close(), "HUD upload close");
-        ID3D12CommandList* lists[] = {cmd.Get()};
-        gpu.queue->ExecuteCommandLists(1, lists);
-        gpu.Wait();
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+             "ClearDepth alloc");
+    CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                           IID_PPV_ARGS(cmd.GetAddressOf())),
+             "ClearDepth list");
+    cmd->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, depthValue, 0, 0,
+                               nullptr);
+    if (finalState != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, finalState};
+        cmd->ResourceBarrier(1, &b);
     }
+    CheckD3D(cmd->Close(), "ClearDepth close");
+    ID3D12CommandList* lists[] = {cmd.Get()};
+    gpu.queue->ExecuteCommandLists(1, lists);
+    gpu.Wait();
+}
+
+float ReadBackCenterDepthFloat(const Gpu& gpu, ID3D12Resource* depthSwapchainImage) {
+    const auto desc = depthSwapchainImage->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT64 bytes{};
+    gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+
+    D3D12_HEAP_PROPERTIES rbHeap{};
+    rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rbDesc{};
+    rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rbDesc.Width = bytes;
+    rbDesc.Height = 1;
+    rbDesc.DepthOrArraySize = 1;
+    rbDesc.MipLevels = 1;
+    rbDesc.SampleDesc.Count = 1;
+    rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> rbBuf;
+    CheckD3D(gpu.device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(rbBuf.GetAddressOf())),
+             "ReadBackDepth buffer");
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+             "ReadBackDepth alloc");
+    CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                           IID_PPV_ARGS(cmd.GetAddressOf())),
+             "ReadBackDepth list");
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {depthSwapchainImage, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    cmd->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{depthSwapchainImage, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{rbBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dstLoc.PlacedFootprint = fp;
+    cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cmd->ResourceBarrier(1, &b);
+    CheckD3D(cmd->Close(), "ReadBackDepth close");
+    ID3D12CommandList* lists[] = {cmd.Get()};
+    gpu.queue->ExecuteCommandLists(1, lists);
+    gpu.Wait();
+
+    const unsigned char* mapped{};
+    CheckD3D(rbBuf->Map(0, nullptr, reinterpret_cast<void**>(const_cast<unsigned char**>(&mapped))),
+             "Map depth readback");
+    const UINT cx = static_cast<UINT>(desc.Width) / 2u;
+    const UINT cy = desc.Height / 2u;
+    float value{};
+    std::memcpy(&value, mapped + fp.Offset + static_cast<std::size_t>(cy) * fp.Footprint.RowPitch +
+                        static_cast<std::size_t>(cx) * sizeof(float),
+                sizeof(value));
+    rbBuf->Unmap(0, nullptr);
+    return value;
+}
+
+void TestDepthLayerSubmission(const Gpu& gpu) {
+    StartRuntime(gpu);
+    runtime.offerDepthExtension = true;
+    runtime.offerDepthFormat = true;
+    const Sources sources(gpu);
+
+    // Eye 0 mimics Katana's 0xE13DDB4F capture (R32G8X24_TYPELESS, COPY_DEST, reverse-Z 0.25 -> forward-Z 0.75).
+    // Eye 1 exercises typed D32_FLOAT staging fallback (DEPTH_WRITE, reverse-Z 0.75 -> forward-Z 0.25).
+    const auto depthLeft = MakeDepthTexture(gpu.device.Get(), sourceWidth, sourceHeight,
+                                            DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    const auto depthRight = MakeDepthTexture(gpu.device.Get(), sourceWidth / 2, sourceHeight / 2,
+                                             DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    ClearDepthTexture(gpu, depthLeft.Get(), DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0.25f, D3D12_RESOURCE_STATE_COPY_DEST);
+    ClearDepthTexture(gpu, depthRight.Get(), DXGI_FORMAT_D32_FLOAT, 0.75f, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
     dwvr::XrSession session;
     Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
-            "curved HUD configuration failed");
+            "depth-enabled stereo configuration failed");
+    Require(runtime.depthExtensionEnabled, "XrSession did not negotiate XR_KHR_composition_layer_depth");
+
     const auto frame = BeginStereo(session);
-    const auto pair = sources.For(frame);
-    const dwvr::HudOverlaySource hud{hudBlackTex.Get(), hudGrayTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                     D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get()};
-    Require(session.EndStereoFrame(frame, frame, pair, false, &hud, &frame.head) && runtime.releases == 2,
-            "curved HUD stereo submission failed");
+    const auto colorPair = sources.For(frame);
+    const std::array<dwvr::EyeDepthSource, 2> depthPair{{
+        {depthLeft.Get(), D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get(), 0.16f, 2500.0f, {0.0f, 0.0f, 1.0f, 1.0f}},
+        {depthRight.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, gpu.queue.Get(), 0.16f, 2500.0f, {0.0f, 0.0f, 1.0f, 1.0f}},
+    }};
+    Require(session.EndStereoFrame(frame, frame, colorPair, false, nullptr, nullptr, &depthPair) &&
+                runtime.releases == 2 && runtime.depthReleases == 2,
+            "stereo submission with depth layer failed");
     CheckLayer(frame.views, frame.predictedDisplayTime);
-    gpu.VerifyRestoredStates(pair);
-    // Read back rendered left-eye swapchain pixels and verify that the opaque
-    // green HUD center composited cleanly while dual-background transparent border stayed black.
+    const auto& submitted = runtime.submissions.back();
+    Require(submitted.depthInfos[0].has_value() && submitted.depthInfos[1].has_value(),
+            "xrEndFrame did not attach XrCompositionLayerDepthInfoKHR to both views");
+    Require(submitted.depthInfos[0]->subImage.swapchain != submitted.depthInfos[1]->subImage.swapchain,
+            "depth views shared a single depth swapchain");
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        const auto& d = *submitted.depthInfos[eye];
+        Require(d.subImage.swapchain == runtime.lastDepthReleases[eye] &&
+                d.minDepth == 0.0f && d.maxDepth == 1.0f &&
+                std::fabs(d.nearZ - 0.16f) < 1.0e-5f && std::fabs(d.farZ - 2500.0f) < 1.0e-3f &&
+                d.subImage.imageRect.extent.width == static_cast<std::int32_t>(runtime.eyeWidth[eye]) &&
+                d.subImage.imageRect.extent.height == static_cast<std::int32_t>(runtime.eyeHeight[eye]),
+                "XrCompositionLayerDepthInfoKHR parameters mismatch");
+    }
+
+    auto* leftDepthSwapchain = reinterpret_cast<Swapchain*>(runtime.lastDepthReleases[0]);
+    auto* rightDepthSwapchain = reinterpret_cast<Swapchain*>(runtime.lastDepthReleases[1]);
+    Require(leftDepthSwapchain && leftDepthSwapchain->image && rightDepthSwapchain && rightDepthSwapchain->image,
+            "missing depth swapchain images for readback");
+    const float leftSample = ReadBackCenterDepthFloat(gpu, leftDepthSwapchain->image.Get());
+    const float rightSample = ReadBackCenterDepthFloat(gpu, rightDepthSwapchain->image.Get());
+    Require(std::fabs(leftSample - 0.75f) < 1.0e-3f,
+            "left eye reverse-Z (R32G8X24_TYPELESS 0.25) did not convert to standard-Z 0.75");
+    Require(std::fabs(rightSample - 0.25f) < 1.0e-3f,
+            "right eye reverse-Z (D32_FLOAT staging 0.75) did not convert to standard-Z 0.25");
+
+    // Verify source depth states were cleanly restored (left=COPY_DEST, right=DEPTH_WRITE).
     {
-        auto* leftSwapchain = reinterpret_cast<Swapchain*>(runtime.lastReleases[0]);
-        Require(leftSwapchain && leftSwapchain->image, "missing left swapchain image for HUD readback");
-        const auto dstDesc = leftSwapchain->image->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT readFootprint{};
-        UINT64 readBytes{};
-        gpu.device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &readFootprint, nullptr, nullptr, &readBytes);
-        D3D12_HEAP_PROPERTIES readbackHeap{};
-        readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rbDesc{};
-        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rbDesc.Width = readBytes;
-        rbDesc.Height = 1;
-        rbDesc.DepthOrArraySize = 1;
-        rbDesc.MipLevels = 1;
-        rbDesc.SampleDesc.Count = 1;
-        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ComPtr<ID3D12Resource> readbackBuf;
-        CheckD3D(gpu.device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
-                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                     IID_PPV_ARGS(readbackBuf.GetAddressOf())),
-                 "CreateCommittedResource(HUD readback)");
         ComPtr<ID3D12CommandAllocator> alloc;
         ComPtr<ID3D12GraphicsCommandList> cmd;
         CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
-                 "HUD readback alloc");
+                 "depth state probe alloc");
         CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
                                                IID_PPV_ARGS(cmd.GetAddressOf())),
-                 "HUD readback list");
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition = {leftSwapchain->image.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(1, &b);
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{leftSwapchain->image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{readbackBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-        dstLoc.PlacedFootprint = readFootprint;
-        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        cmd->ResourceBarrier(1, &b);
-        // Also verify BOTH hudBlackTex and hudGrayTex were restored cleanly back to COPY_DEST.
-        std::array<D3D12_RESOURCE_BARRIER, 2> hb{};
-        hb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        hb[0].Transition = {hudBlackTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        hb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        hb[1].Transition = {hudGrayTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(static_cast<UINT>(hb.size()), hb.data());
-        for (auto& barrier : hb) {
+                 "depth state probe list");
+        std::array<D3D12_RESOURCE_BARRIER, 2> b{};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition = {depthLeft.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE};
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition = {depthRight.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(2, b.data());
+        for (auto& barrier : b) {
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         }
-        cmd->ResourceBarrier(static_cast<UINT>(hb.size()), hb.data());
-        CheckD3D(cmd->Close(), "HUD readback close");
+        cmd->ResourceBarrier(2, b.data());
+        CheckD3D(cmd->Close(), "depth state probe close");
         ID3D12CommandList* lists[] = {cmd.Get()};
         gpu.queue->ExecuteCommandLists(1, lists);
         gpu.Wait();
-
-        const unsigned char* px{};
-        CheckD3D(readbackBuf->Map(0, nullptr, reinterpret_cast<void**>(const_cast<unsigned char**>(&px))),
-                 "Map HUD readback");
-        const auto sample = [&](UINT x, UINT y) {
-            const auto* p = px + readFootprint.Offset + static_cast<std::size_t>(y) * readFootprint.Footprint.RowPitch +
-                            static_cast<std::size_t>(x) * 4;
-            return std::array<unsigned char, 4>{p[0], p[1], p[2], p[3]};
-        };
-        const auto corner = sample(0, 0);
-        // Center pixel of the asymmetric frustum sits near the middle of the rendered eye.
-        bool sawGreenHud = false;
-        for (UINT y = sourceHeight / 3; y < (sourceHeight * 2) / 3; ++y) {
-            for (UINT x = sourceWidth / 3; x < (sourceWidth * 2) / 3; ++x) {
-                const auto c = sample(x, y);
-                if (c[1] > 200 && c[0] < 32 && c[2] < 32) {
-                    sawGreenHud = true;
-                    break;
-                }
-            }
-        }
-        readbackBuf->Unmap(0, nullptr);
-        Require(sawGreenHud, "curved HUD green pixels were not composited onto the left eye swapchain");
-        Require(corner[0] == 0 && corner[1] == 0 && corner[2] == 0,
-                "curved HUD corrupted pixels outside the curved cylinder bounds");
     }
+
+    // Verify optional omission: next frame without depth submits cleanly color-only.
+    const auto colorOnlyFrame = BeginStereo(session);
+    Require(session.EndStereoFrame(colorOnlyFrame, colorOnlyFrame, sources.For(colorOnlyFrame)),
+            "color-only frame after depth frame failed");
+    Require(!runtime.submissions.back().depthInfos[0].has_value() &&
+                !runtime.submissions.back().depthInfos[1].has_value(),
+            "depth info was unexpectedly attached to a color-only frame");
+    gpu.Wait();
     session.Reset();
     CheckBalanced();
-    std::puts("PASS: curved cylindrical 3D HUD composite on both stereo eyes with GPU pixel + state verification");
+
+    // Verify graceful color-only fallback when runtime advertises depth extension
+    // but fails depth swapchain allocation.
+    StartRuntime(gpu);
+    runtime.offerDepthExtension = true;
+    runtime.offerDepthFormat = true;
+    runtime.failSwapchainCreate = 5;  // 1..4 are stereo color swapchains; 5 is first depth swapchain.
+    dwvr::XrSession fallbackSession;
+    Require(fallbackSession.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "depth fallback configuration failed");
+    const auto fbFrame = BeginStereo(fallbackSession);
+    Require(fallbackSession.EndStereoFrame(fbFrame, fbFrame, sources.For(fbFrame), false, nullptr, nullptr, &depthPair),
+            "session did not fall back to color-only when depth swapchain creation failed");
+    Require(!runtime.submissions.back().depthInfos[0].has_value(),
+            "depth info was submitted after depth swapchain allocation failed");
+    gpu.Wait();
+    fallbackSession.Reset();
+    CheckBalanced();
+    std::puts("PASS: OpenXR depth layer submission (R32G8X24 + D32), reverse-Z conversion, and color-only fallback");
 }
+
 
 }  // namespace
 
@@ -1251,12 +597,11 @@ int main(int argc, char** argv) {
         TestCopyCapacity(gpu);
         TestScaledBlit(gpu);
         TestMenuSubmission(gpu);
-        TestAfr(gpu);
         TestSourceReplacement(gpu);
         TestNativeEyeExtents(gpu);
         TestMissingStereoPair(gpu);
         TestPipelinedStereo(gpu);
-        TestCurvedHudOverlay(gpu);
+        TestDepthLayerSubmission(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of source-state restoration and command submissions");
         } else {

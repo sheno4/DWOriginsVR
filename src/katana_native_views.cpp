@@ -51,7 +51,9 @@ constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0
 constexpr std::uint8_t kWrite3A7CAfterBytes[]{0x48, 0x8b, 0x95, 0x78, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b};
 constexpr std::uint8_t kPostBuildViewParamBytes[]{0x48, 0x8b, 0x48, 0x20, 0x32, 0xc0, 0x8b, 0x51, 0x08};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
-constexpr std::uint8_t kCulledBytes[]{0x8b, 0xc7, 0xf7, 0xd0, 0x23, 0xe8, 0x41, 0xff, 0xc4, 0xd1, 0xc7};
+constexpr std::uint8_t kCulledBytes[]{
+    0x48, 0x8b, 0x5c, 0x24, 0x48, 0x4b, 0x8b, 0x74, 0xe5, 0x00, 0x48, 0x85, 0xdb, 0x74, 0x20,
+};
 constexpr std::uint8_t kFinishBytes[]{0x48, 0x8b, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc};
 // The primary camera setup and the separate environment task include both slots.
 constexpr std::uint8_t kPrimarySlotsBytes[]{0x45, 0x85, 0xd2, 0x74, 0x3a, 0x41, 0x83, 0xfa, kKatanaStereoRightSlot, 0x74, 0x34};
@@ -91,8 +93,7 @@ constexpr std::uint8_t kCopyShadowmapTypeBytes[]{
 constexpr std::uint8_t kStackCameraCtorBytes[]{
     0x48, 0x89, 0x4c, 0x24, 0x08, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x48, 0xc7, 0x44, 0x24,
 };
-// Verify the body past +0x0a because camera_probe.cpp installs a MinHook
-// entry detour at 0x9d05a0 before InstallKatanaNativeViewProducer runs.
+// Verify the camera-copy body past its 10-byte prologue at 0x9d05a0+0x0a.
 constexpr std::uint8_t kStackCameraCopyBodyBytes[]{
     0x48, 0x8b, 0xda, 0x48, 0x8b, 0xf9, 0xe8, 0xeb, 0x07, 0x99, 0xff, 0x8b, 0x83, 0x70, 0x01, 0x00,
 };
@@ -551,14 +552,14 @@ void ObserveCulledView(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto slot = static_cast<std::uint32_t>(ctx.r12);
-    if ((slot == 0 || slot == kKatanaStereoRightSlot) &&
-        reinterpret_cast<const std::byte*>(ctx.rsi) == job.views[slot == 0 ? 0 : 1]) {
-        // Both the empty-list branch and the completed per-entry cull join
-        // here. The game has finished this view before clearing its mask bit.
-        job.cullMask |= 1u << slot;
-    } else if ((slot == kKatanaEffectsLeftSlot || slot == kKatanaEffectsRightSlot) &&
-               reinterpret_cast<const std::byte*>(ctx.rsi) ==
-                   job.effectsViews[slot == kKatanaEffectsLeftSlot ? 0 : 1]) {
+    // Only selected mask bits enter 1AD862C. Read the operand of the upcoming
+    // RSI load here. FinishJob consumes the mask after the entire loop returns.
+    if (slot > kKatanaEffectsRightSlot || !ctx.r13) return;
+    const auto* view = Read<const std::byte*>(ctx.r13 + slot * sizeof(void*));
+    if (view && (((slot == 0 || slot == kKatanaStereoRightSlot) &&
+                  view == job.views[slot == 0 ? 0 : 1]) ||
+                 ((slot == kKatanaEffectsLeftSlot || slot == kKatanaEffectsRightSlot) &&
+                  view == job.effectsViews[slot == kKatanaEffectsLeftSlot ? 0 : 1]))) {
         job.cullMask |= 1u << slot;
     }
 }
@@ -622,7 +623,7 @@ constexpr std::array kViewJobSites{
     Site{kWrite3A7CAfterRva, kWrite3A7CAfterBytes, &SyncRightViewHdriFogMask},
     Site{kPostBuildViewParamRva, kPostBuildViewParamBytes, &SyncRightPostBuildViewParam},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
-    Site{0x1ad865b, kCulledBytes, &ObserveCulledView},
+    Site{0x1ad862c, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
 };
 
@@ -673,7 +674,10 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         return false;
     }
     const auto registrationSites = GetKatanaSceneRegistrationSites();
-    const std::array<std::span<const Site>, 2> siteGroups{std::span{kViewJobSites}, registrationSites};
+    const auto headCullingSites = GetKatanaHeadCullingSites();
+    const std::array<std::span<const Site>, 3> siteGroups{
+        std::span{kViewJobSites}, registrationSites, headCullingSites,
+    };
     for (const auto group : siteGroups) {
         for (const auto& site : group) {
             if (std::memcmp(image + site.rva, site.bytes.data(), site.bytes.size()) != 0) {
@@ -688,7 +692,7 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
     }
     try {
         auto hooks = std::make_unique<std::vector<SafetyHookMid>>();
-        hooks->reserve(kViewJobSites.size() + registrationSites.size());
+        hooks->reserve(kViewJobSites.size() + registrationSites.size() + headCullingSites.size());
         for (const auto group : siteGroups) {
             for (const auto& site : group) {
                 auto hook = safetyhook::create_mid(image + site.rva, site.callback);

@@ -1,0 +1,163 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+namespace dwvr {
+
+inline constexpr std::uint32_t kKatanaEa2StereoRightSlot = 6u;
+inline constexpr std::size_t kEa2LastWant4kGlobalRva = 0x3c2a2e4;
+inline constexpr std::size_t kLensSimulatePrevModeGlobalRva = 0x3c2a080;
+
+enum class KatanaRightEa2Action : std::uint8_t {
+    LeaveNative = 0,
+    UsePrimaryReadOnly = 1,
+    BypassToOwnUav = 2,
+};
+
+// Native EA2OutputExposureScale is a UAV-capable 2x1 (or wider) exposure
+// texture, unlike ViewSetting's 2x1 RTV-only published texture (which lacks
+// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS). Requiring hasUav distinguishes
+// the genuine compute output from ViewSetting's non-UAV 2x1 texture even when
+// both share 2x1 dimensions.
+inline bool IsValidNativeEa2ExposureTexture(const void* texture, const void* published2x1Texture,
+                                            std::uint16_t width, std::uint16_t height,
+                                            bool hasUav) noexcept {
+    return texture != nullptr && texture != published2x1Texture && hasUav && width >= 2u && height >= 1u;
+}
+
+// Decides how Apply's slot 1..15 swap at 0x1FD2F4D should handle the right eye:
+// - If the primary eye published a valid native EA2OutputExposureScale texture,
+//   bind it read-only into Right's plane 0x16 and skip Right's EA2 compute passes
+//   so both eyes evaluate identical exposure, bloom prefilter, and tonemapping.
+// - Otherwise bypass the swap to 0x1FD2FFB so Right retains its own native UAV
+//   EA2OutputExposureScale texture instead of binding non-UAV 2x1 Right_2x1.
+inline KatanaRightEa2Action PlanRightEyeEa2Swap(bool isRightStereoApply,
+                                                const void* primaryEa2Texture) noexcept {
+    if (!isRightStereoApply) {
+        return KatanaRightEa2Action::LeaveNative;
+    }
+    return primaryEa2Texture != nullptr ? KatanaRightEa2Action::UsePrimaryReadOnly
+                                        : KatanaRightEa2Action::BypassToOwnUav;
+}
+
+// Identifies plEyeAdaptation2's four histogram/exposure compute-write passes:
+// ClearHistogramCS (+0x1CC), CalcKEyeHistogramCS (+0x1D0),
+// CalcExposureScaleCS (+0x1D4), and CalcKEyeHistogram_WithMaskWeightCS (+0x1EC).
+inline bool IsEa2ComputePassId(std::uint32_t passId, std::uint32_t clearHistId,
+                               std::uint32_t calcHistId, std::uint32_t calcExpId,
+                               std::uint32_t calcHistMaskId) noexcept {
+    if (passId == 0u) {
+        return false;
+    }
+    return passId == clearHistId || passId == calcHistId ||
+           passId == calcExpId || passId == calcHistMaskId;
+}
+
+// plEyeAdaptation2::PrePass (0x28A468A) compares `want4k` (bl) against a single
+// process-global byte [0x143C2A2E4] shared by both eyes' plEyeAdaptation2
+// instances. When Left toggles the global, Right skips swapping [r15+0x10] and
+// BL2BloomPrefiltered between BL2Bloom4KCB ([r15+0x18]) and BL2Bloom ([r15+0x20]).
+// Returns the value to prime into [0x143C2A2E4] when a swap is required, or
+// std::nullopt when this instance already holds the matching bloom texture.
+inline std::optional<std::uint8_t> ResolveEyeAdaptation4KCBFlag(
+    bool want4k, const void* currentBloomTex, const void* bloom4kTex,
+    const void* bloomDefaultTex, std::uint8_t currentGlobalLastWant4k) noexcept {
+    const void* desired = (want4k && bloom4kTex != nullptr) ? bloom4kTex : bloomDefaultTex;
+    if (desired == nullptr || currentBloomTex == desired) {
+        return std::nullopt;
+    }
+    const std::uint8_t targetFlag = want4k ? 1u : 0u;
+    if (currentGlobalLastWant4k == targetFlag) {
+        return static_cast<std::uint8_t>(targetFlag ^ 1u);
+    }
+    return std::nullopt;
+}
+
+// Remaps the right stereo eye's slot (6) to slot 0 at inlined point-light shadow
+// gates ((slot - 1) <= 0xE) in DeferredLighting (0x1F90706) and 0x1CB7103.
+inline std::uint32_t RemapRightPointLightShadowSlot(bool isRightStereoActive,
+                                                    std::uint32_t activeSlot,
+                                                    std::uint32_t candidateSlot) noexcept {
+    if (isRightStereoActive && activeSlot == kKatanaEa2StereoRightSlot &&
+        candidateSlot == kKatanaEa2StereoRightSlot) {
+        return 0u;
+    }
+    return candidateSlot;
+}
+
+// Per-eye isolation for LensSimulate::Exec's static previous-mode global
+// at [0x143C2A080] so 0 -> non-zero transitions trigger IsFirstExec for both eyes.
+class KatanaLensModeBank {
+public:
+    std::uint32_t SwapForEye(std::size_t eye, std::uint32_t currentMode) noexcept {
+        const std::size_t idx = eye != 0u ? 1u : 0u;
+        const std::uint32_t previous = initialized_[idx] ? prevMode_[idx] : 0u;
+        prevMode_[idx] = currentMode;
+        initialized_[idx] = true;
+        return previous;
+    }
+
+    void Reset() noexcept {
+        prevMode_.fill(0u);
+        initialized_.fill(false);
+    }
+
+private:
+    std::array<std::uint32_t, 2> prevMode_{};
+    std::array<bool, 2> initialized_{};
+};
+
+// Validates that BeginScene::Execute (0x1FD6670) actually pushed a fresh
+// offscreen render target (such as GBuffer or DirectOcclusion) before issuing
+// our right-eye clear. During loading/transition frames where CheckSkip sets
+// [context+0x780] < 0 or BeginScene early-exits, the bound target remains the
+// eye's base color surface; clearing DirectOcclusion to 0xFFFFFFFF would paint
+// the entire right eye pure white (or flat gray under FadeWidget).
+inline bool ShouldClearRightBeginSceneTarget(bool contextNotSkipped, bool matchedBeginScene,
+                                             std::int32_t preDepth, const void* preSurface,
+                                             std::int32_t curDepth, const void* curSurface,
+                                             std::int32_t baseDepth, const void* baseSurface,
+                                             const void* primarySceneColor) noexcept {
+    return contextNotSkipped && matchedBeginScene && preDepth >= 0 && curDepth == preDepth + 1 &&
+           curDepth > baseDepth && curSurface != nullptr && curSurface != baseSurface &&
+           curSurface != primarySceneColor && curSurface != preSurface;
+}
+
+// Tracks LensSimulate::Exec (0x1DDFF40 -> 0x1DE0208) IsFirstExec parity across
+// scene loads and monoSkipped gaps. While the game is in loading/menu screens,
+// only Left executes Apply/LensSimulate and consumes scene-cut resets; when
+// stereo resumes, Right must also set IsFirstExec=1 so TAA3/Bloom/DOF/MB
+// discard pre-load history cleanly on frame 1 of the new scene.
+class KatanaRightLensResetTracker {
+public:
+    bool ShouldForceRightFirstExec(std::uint64_t frameSerial, const void* scene,
+                                   const void* lensObj, bool primaryFirstExec,
+                                   bool nativeRightFirstExec) noexcept {
+        const bool gapOrSceneChange =
+            !valid_ || lensObj != lastLensObj_ || scene != lastScene_ ||
+            frameSerial <= lastFrameSerial_ || (frameSerial - lastFrameSerial_) > 1u;
+        valid_ = true;
+        lastFrameSerial_ = frameSerial;
+        lastScene_ = scene;
+        lastLensObj_ = lensObj;
+        return !nativeRightFirstExec && (primaryFirstExec || gapOrSceneChange);
+    }
+
+    void Reset() noexcept {
+        valid_ = false;
+        lastFrameSerial_ = 0;
+        lastScene_ = nullptr;
+        lastLensObj_ = nullptr;
+    }
+
+private:
+    bool valid_{};
+    std::uint64_t lastFrameSerial_{};
+    const void* lastScene_{};
+    const void* lastLensObj_{};
+};
+
+}  // namespace dwvr

@@ -1,12 +1,14 @@
 #include "katana_eye_capture.hpp"
 
 #include "katana_eye_output.hpp"
+#include "katana_flash_probe.hpp"
 #include "katana_present_source.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <new>
@@ -30,7 +32,7 @@ struct EyeCopy {
     bool fenced{};
 };
 
-struct Capture {
+struct Capture : capture_detail::CaptureLifetime {
     KatanaNativeViewPair pair;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Device> device;
@@ -39,17 +41,20 @@ struct Capture {
     XrExtent2Di gameExtent{};
     std::array<XrExtent2Di, 2> renderExtents{};
     std::array<EyeCopy, 2> eyes;
+    std::array<EyeCopy, 2> depth;
+    std::array<KatanaDepthCaptureInfo, 2> depthInfo{};
     std::array<EyeCopy, 2> hud;
     std::uint32_t markedEyes{};
+    std::uint32_t markedDepthMask{};
     std::uint32_t decodedEyes{};
-    std::uint32_t markedHudMask{};
-    bool published{};
-    bool abandoned{};
+    bool depthFailed{};
 };
 
 enum class MarkerKind : std::uint8_t {
     Eye0,
     Eye1,
+    Depth0,
+    Depth1,
     HudBlack,
     HudGray,
 };
@@ -86,6 +91,8 @@ struct ReadyEyes {
     KatanaNativeViewPair pair;
     std::array<ComPtr<ID3D12Resource>, 2> textures;
     std::array<ComPtr<ID3D12Resource>, 2> hudTextures;
+    std::array<ComPtr<ID3D12Resource>, 2> depthTextures;
+    std::array<KatanaDepthCaptureInfo, 2> depthInfo{};
     ComPtr<ID3D12CommandQueue> queue;
 };
 
@@ -99,6 +106,8 @@ enum class Report : std::uint32_t {
     SignalFailure = 1u << 3,
     HudCaptured = 1u << 4,
     HudDecodeFailure = 1u << 5,
+    DepthCaptured = 1u << 6,
+    DepthDecodeFailure = 1u << 7,
 };
 
 void ReportOnce(CaptureState& state, Report report, const char* message) noexcept {
@@ -140,6 +149,9 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         if (capture.pair.frameSerial == 0) {
             continue;
         }
+        // A fence only proves the GPU finished this one list. Its destination,
+        // queue identity and ordering flag still belong to the pending pair.
+        if (!capture.CanRetire(&capture == state.active, capture.pair.frameSerial, state.newestSerial)) continue;
         auto reclaimCopy = [&](EyeCopy& copy) {
             if (!copy.fence) {
                 return;
@@ -154,16 +166,15 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         for (auto& eye : capture.eyes) {
             reclaimCopy(eye);
         }
+        for (auto& eyeDepth : capture.depth) {
+            reclaimCopy(eyeDepth);
+        }
         for (auto& hudPass : capture.hud) {
             reclaimCopy(hudPass);
         }
-        if (&capture == state.active && !capture.abandoned) {
-            continue;
-        }
-        const bool stale = state.newestSerial > capture.pair.frameSerial + 3;
         if (!capture.eyes[0].fence && !capture.eyes[1].fence &&
-            !capture.hud[0].fence && !capture.hud[1].fence &&
-            (capture.published || capture.abandoned || stale)) {
+            !capture.depth[0].fence && !capture.depth[1].fence &&
+            !capture.hud[0].fence && !capture.hud[1].fence) {
             if (&capture == state.active) {
                 state.active = nullptr;
             }
@@ -195,6 +206,11 @@ bool HasPendingCopyOnList(const CaptureState& state, const Capture& current, IUn
                 return true;
             }
         }
+        for (const auto& eyeDepth : capture.depth) {
+            if (eyeDepth.listIdentity.Get() == identity && !eyeDepth.submittedQueue) {
+                return true;
+            }
+        }
         for (const auto& hudPass : capture.hud) {
             if (hudPass.listIdentity.Get() == identity && !hudPass.submittedQueue) {
                 return true;
@@ -215,6 +231,34 @@ ComPtr<ID3D12Resource> CreateCaptureTexture(const Capture& capture, ID3D12Resour
     desc.Alignment = 0;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ComPtr<ID3D12Resource> result;
+    if (FAILED(capture.device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(result.GetAddressOf())))) {
+        return {};
+    }
+    return result;
+}
+
+ComPtr<ID3D12Resource> CreateDepthCaptureTexture(const Capture& capture, ID3D12Resource* source,
+                                                 DXGI_FORMAT storageFormat) noexcept {
+    if (storageFormat == DXGI_FORMAT_UNKNOWN) {
+        return {};
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    const auto node = capture.queue->GetDesc().NodeMask;
+    heap.CreationNodeMask = node == 0 ? 1 : node;
+    heap.VisibleNodeMask = heap.CreationNodeMask;
+
+    auto desc = source->GetDesc();
+    desc.Alignment = 0;
+    desc.Format = storageFormat;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    // Planar depth-stencil formats (R32G8X24_TYPELESS, R24G8_TYPELESS) require
+    // ALLOW_DEPTH_STENCIL on D3D12, while omitting DENY_SHADER_RESOURCE allows
+    // sampling plane 0 via SRV in XrDepthBlit.
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     ComPtr<ID3D12Resource> result;
     if (FAILED(capture.device->CreateCommittedResource(
             &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -274,9 +318,46 @@ bool RecordEye(CaptureState& state, Capture& capture, std::uint32_t eye, const P
         !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
         return false;
     }
+    RecordKatanaFlashProbeDirectCopy(capture.pair.frameSerial, eye, FlashProbeStage::P6_PreHdr3Eye,
+                                     list, copy.destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                     capture.device.Get());
     copy.source = std::move(source->resource);
     capture.eyes[eye] = std::move(copy);
     ++capture.decodedEyes;
+    return true;
+}
+
+bool RecordEyeDepth(CaptureState& state, Capture& capture, std::uint32_t eye, const PendingMarker& marker,
+                    const void* decoder, ID3D12GraphicsCommandList* list) noexcept {
+    if (eye >= capture.depth.size()) {
+        return false;
+    }
+    EyeCopy copy;
+    if (!SameDevice(list, capture) || FAILED(list->QueryInterface(IID_PPV_ARGS(copy.listIdentity.GetAddressOf()))) ||
+        !copy.listIdentity || HasPendingCopyOnList(state, capture, copy.listIdentity.Get())) {
+        return false;
+    }
+
+    auto source = ReadKatanaEyeBoundDepthTarget(state.game, decoder, capture.device.Get(), marker.surface);
+    if (!source) {
+        return false;
+    }
+    const auto desc = source->resource->GetDesc();
+    if (!ValidCaptureExtent(desc)) {
+        return false;
+    }
+    copy.destination = CreateDepthCaptureTexture(capture, source->resource.Get(), source->captureFormat);
+    if (!copy.destination || FAILED(capture.device->CreateFence(
+            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy.fence.GetAddressOf()))) ||
+        !RecordKatanaEyeDepthCopy(list, *source, copy.destination.Get())) {
+        return false;
+    }
+    copy.source = std::move(source->resource);
+    capture.depth[eye] = std::move(copy);
+    if (capture.depth[0].destination && capture.depth[1].destination) {
+        ReportOnce(state, Report::DepthCaptured,
+                   "Katana captured per-eye 3D scene depth snapshots for OpenXR depth layer submission.");
+    }
     return true;
 }
 
@@ -305,6 +386,10 @@ bool RecordHudPass(CaptureState& state, Capture& capture, std::uint32_t passInde
         !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
         return false;
     }
+    RecordKatanaFlashProbeDirectCopy(capture.pair.frameSerial, passIndex,
+                                     passIndex == 0u ? FlashProbeStage::P7_HudBlack : FlashProbeStage::P7_HudGray,
+                                     list, copy.destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                     capture.device.Get());
     copy.source = std::move(source->resource);
     capture.hud[passIndex] = std::move(copy);
     if (capture.hud[0].destination && capture.hud[1].destination) {
@@ -344,10 +429,21 @@ void OnMarker(const void* command, std::uint8_t ticket, void* decoder,
         }
         break;
     }
+    case MarkerKind::Depth0:
+    case MarkerKind::Depth1: {
+        const std::uint32_t eye = marker.kind == MarkerKind::Depth0 ? 0u : 1u;
+        if (!RecordEyeDepth(*installed, *capture, eye, marker, decoder, list)) {
+            capture->depthFailed = true;
+            ReportOnce(*installed, Report::DepthDecodeFailure,
+                       "Katana could not copy a bound eye depth surface at its marker; continuing color-only.");
+        }
+        break;
+    }
     case MarkerKind::HudBlack:
     case MarkerKind::HudGray: {
         const std::uint32_t passIndex = marker.kind == MarkerKind::HudBlack ? 0u : 1u;
         if (!RecordHudPass(*installed, *capture, passIndex, marker, decoder, list)) {
+            capture->hudFailed = true;
             ReportOnce(*installed, Report::HudDecodeFailure,
                        "Katana could not copy a dual-background 2D HUD surface at its marker.");
         }
@@ -450,6 +546,35 @@ bool MarkKatanaEyeCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, v
     return true;
 }
 
+bool MarkKatanaEyeDepthCapture(const KatanaNativeViewPair& pair, std::uint32_t eye, void* writer,
+                               const void* depthSurface, const KatanaDepthCaptureInfo& info) noexcept {
+    auto* installed = captureState.load(std::memory_order_acquire);
+    if (installed == nullptr || eye >= 2u || writer == nullptr || depthSurface == nullptr ||
+        !std::isfinite(info.nearZ) || !std::isfinite(info.farZ) ||
+        info.nearZ <= 0.0f || info.farZ <= info.nearZ) {
+        return false;
+    }
+    ScopeLock lock(installed->lock);
+    auto* capture = FindCaptureBySerial(*installed, pair.frameSerial);
+    const std::uint32_t eyeBit = 1u << eye;
+    if (capture == nullptr || capture->abandoned || capture->published ||
+        (capture->markedDepthMask & eyeBit) != 0u) {
+        return false;
+    }
+    const auto ticket = ReserveTicket(*installed);
+    const auto* command = AppendKatanaEyeOutputMarker(writer, ticket);
+    if (command == nullptr) {
+        return false;
+    }
+    installed->markers[ticket] = {
+        command, depthSurface, pair.frameSerial,
+        eye == 0u ? MarkerKind::Depth0 : MarkerKind::Depth1,
+    };
+    capture->depthInfo[eye] = info;
+    capture->markedDepthMask |= eyeBit;
+    return true;
+}
+
 bool MarkKatanaHudCapturePass(const KatanaNativeViewPair& pair, std::uint32_t passIndex,
                               void* writer, const void* surface) noexcept {
     auto* installed = captureState.load(std::memory_order_acquire);
@@ -476,6 +601,18 @@ bool MarkKatanaHudCapturePass(const KatanaNativeViewPair& pair, std::uint32_t pa
     return true;
 }
 
+void FailKatanaHudCapture(const KatanaNativeViewPair& pair) noexcept {
+    auto* installed = captureState.load(std::memory_order_acquire);
+    if (installed == nullptr) {
+        return;
+    }
+    ScopeLock lock(installed->lock);
+    auto* capture = FindCaptureBySerial(*installed, pair.frameSerial);
+    if (capture != nullptr && !capture->abandoned && !capture->published) {
+        capture->hudFailed = true;
+    }
+}
+
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept {
     auto* installed = captureState.load(std::memory_order_acquire);
     if (installed == nullptr || queue == nullptr || list == nullptr) {
@@ -491,14 +628,37 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
             if (capture.pair.frameSerial == 0) {
                 continue;
             }
+            for (auto& eyeDepth : capture.depth) {
+                if (eyeDepth.listIdentity && !eyeDepth.submittedQueue) {
+                    if (!identity && FAILED(list->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())))) {
+                        return;
+                    }
+                    if (eyeDepth.listIdentity.Get() == identity.Get()) {
+                        if (!SameDevice(queue, capture)) {
+                            capture.depthFailed = true;
+                            continue;
+                        }
+                        eyeDepth.submittedQueue = queue;
+                        if (!SignalCopy(*installed, eyeDepth) || capture.queue.Get() != queue) {
+                            capture.depthFailed = true;
+                        }
+                    }
+                }
+            }
             for (auto& hudPass : capture.hud) {
                 if (hudPass.listIdentity && !hudPass.submittedQueue) {
                     if (!identity && FAILED(list->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())))) {
                         return;
                     }
-                    if (hudPass.listIdentity.Get() == identity.Get() && SameDevice(queue, capture)) {
+                    if (hudPass.listIdentity.Get() == identity.Get()) {
+                        if (!SameDevice(queue, capture)) {
+                            capture.hudFailed = true;
+                            continue;
+                        }
                         hudPass.submittedQueue = queue;
-                        SignalCopy(*installed, hudPass);
+                        if (!SignalCopy(*installed, hudPass) || capture.queue.Get() != queue) {
+                            capture.hudFailed = true;
+                        }
                     }
                 }
             }
@@ -531,7 +691,8 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     }
                 }
             }
-            if (!capture.abandoned && !capture.published && capture.eyes[0].fenced && capture.eyes[1].fenced) {
+            if (capture.CanPublish(capture.eyes[0].fenced, capture.eyes[1].fenced,
+                                   capture.hud[0].fenced, capture.hud[1].fenced)) {
                 capture.published = true;
                 if (&capture == installed->active) {
                     installed->active = nullptr;
@@ -542,10 +703,18 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     capture.hud[1].submittedQueue.Get() == capture.queue.Get()) {
                     hudTextures = {capture.hud[0].destination, capture.hud[1].destination};
                 }
+                std::array<ComPtr<ID3D12Resource>, 2> depthTextures{};
+                if (!capture.depthFailed && capture.depth[0].fenced && capture.depth[1].fenced &&
+                    capture.depth[0].submittedQueue.Get() == capture.queue.Get() &&
+                    capture.depth[1].submittedQueue.Get() == capture.queue.Get()) {
+                    depthTextures = {capture.depth[0].destination, capture.depth[1].destination};
+                }
                 readyList[readyCount++] = {
                     capture.pair,
                     {capture.eyes[0].destination, capture.eyes[1].destination},
                     std::move(hudTextures),
+                    std::move(depthTextures),
+                    capture.depthInfo,
                     capture.queue,
                 };
             }
@@ -566,10 +735,20 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
             {hasDualHud ? ready.hudTextures[1].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0,
              hasDualHud ? ready.queue.Get() : nullptr},
         }};
-        // The session rechecks the exact frame and retains both outputs (and optional dual HUD) for the
-        // XR transfer. Publication runs outside the capture lock.
-        PublishKatanaStereoEyes(ready.pair, outputs, hudOutputs);
+        const bool hasDepth = ready.depthTextures[0] && ready.depthTextures[1];
+        const std::array<KatanaEyeDepthOutput, 2> depthOutputs{{
+            {hasDepth ? ready.depthTextures[0].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
+             hasDepth ? ready.queue.Get() : nullptr, ready.depthInfo[0].nearZ, ready.depthInfo[0].farZ,
+             ready.depthInfo[0].activeUvRect},
+            {hasDepth ? ready.depthTextures[1].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
+             hasDepth ? ready.queue.Get() : nullptr, ready.depthInfo[1].nearZ, ready.depthInfo[1].farZ,
+             ready.depthInfo[1].activeUvRect},
+        }};
+        // The session rechecks the exact frame and retains both outputs (plus optional dual HUD
+        // and per-eye depth) for the XR transfer. Publication runs outside the capture lock.
+        PublishKatanaStereoEyes(ready.pair, outputs, hudOutputs, depthOutputs);
     }
+    ConfirmKatanaFlashProbe(queue, list);
 }
 
 void ResetKatanaEyeCapture(std::uint64_t frameSerial) noexcept {

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "katana_flash_probe.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
+#include "katana_water_parity.hpp"
 
 #include <safetyhook.hpp>
 
@@ -37,10 +39,19 @@ inline constexpr std::size_t kPushColorBinding = 0x9d8b90;
 inline constexpr std::size_t kCopyColorBinding = 0x220c040;
 inline constexpr std::size_t kPopColorBinding = 0x9d8060;
 inline constexpr std::size_t kClearBindings = 0x1c7d790;
+inline constexpr std::size_t kWriterSetViewport = 0xce1840;
+inline constexpr std::size_t kWriterSetScissorRect = 0xce13a0;
+inline constexpr std::size_t kWriterRingFlush = 0x220dfd0;
 
 struct ColorBinding {
     std::int32_t depth{};
     const void* surface{};
+};
+
+struct TargetBinding {
+    std::int32_t depth{};
+    const void* colorSurface{};
+    const void* depthSurface{};
 };
 
 struct Recording {
@@ -52,9 +63,24 @@ struct Recording {
     const void* graph{};
     const void* rightGraphOwner{};
     void* writer{};
+    std::int32_t entryDepth{};
     ColorBinding base;
+    const void* beginSceneInstance{};
+    std::int32_t beginScenePreDepth{-1};
+    const void* beginScenePreSurface{};
     const void* primarySceneColor{};
+    std::int32_t worldDepthStackIndex{-1};
+    const void* worldDepthColorSurface{};
+    const void* worldDepthSurface{};
+    std::uint32_t depthEyes{};
     const void* primaryExposureTexture{};
+    const void* primaryEa2Texture{};
+    std::uint16_t primaryEa2Width{};
+    std::uint16_t primaryEa2Height{};
+    bool rightEyeUsingPrimaryEa2{};
+    bool rightEyeSkipEa2Compute{};
+    bool primaryLensFirstExec{};
+    std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
     std::optional<float> primaryApplyExposure;
@@ -73,8 +99,30 @@ struct Recording {
     std::uint32_t skyCompositeEyes{};
     std::array<std::uint32_t, 2> skyResults{};
     std::uint32_t skyCenterMask{};
+    std::array<KatanaCameraBasis, 3> primarySky{};
+    KatanaSkyRays skyRays{};
     KatanaCloudSamplePair cloudSamples{};
+    KatanaCloudWindPair cloudWind{};
+    KatanaCloudHistoryPair cloudHistory{};
+    KatanaCloudCoordinatePair cloudCoordinates{};
+    std::array<std::uintptr_t, 2> cloudRenderers{};
+    std::optional<std::array<float, 2>> staticNatureUv1{};
+    std::optional<std::array<float, 2>> staticNatureUv2{};
+    KatanaWaterParityState waterParity{};
     bool overheadSnapshotReady{};
+    float overheadTanX{}, overheadTanY{};
+    std::array<unsigned, 2> overheadSortZ{};
+    std::array<unsigned, 2> overheadDecoded{};
+    unsigned overheadUnits{}, overheadLayouts{};
+    std::array<unsigned, 2> overheadWorld{};
+    std::array<unsigned, 2> overheadTextOwned{};
+    std::array<unsigned, 2> overheadPivotHits{};
+    std::array<unsigned, 2> overheadDepthOff{};
+    std::array<unsigned, 2> overheadCase6Fixed{};
+    std::array<unsigned, 2> overheadEmptyList{};
+    std::array<unsigned, 2> overheadBadVp{};
+    std::array<unsigned, 2> overheadOffRoot{};
+    std::array<unsigned, 2> overheadRawFail{};
     std::array<std::byte, 64> overheadHeadToWorld{};
     std::array<unsigned, 2> overheadMatched{};
     std::array<unsigned, 2> overheadFallback{};
@@ -82,6 +130,22 @@ struct Recording {
     bool worldPackage{};
     bool rightReflectionBindings{};
     bool hudCaptured{};
+    unsigned hudClearFixes{};
+    unsigned hudGlyphFlagMask{};
+    unsigned hudBlurDoCopyMask{};
+    std::int32_t hudBlurMaxW{};
+    std::int32_t hudBlurMaxH{};
+    std::array<unsigned, 2> hudCase5{};
+    std::array<unsigned, 2> hudCase6{};
+    std::array<unsigned, 2> hudSubRtDraws{};
+    std::array<unsigned, 2> hudBlurComposites{};
+    std::array<unsigned, 2> hudBlurNested{};
+    std::array<unsigned, 2> hudBlurOnRoot{};
+    std::array<unsigned, 2> hudBlurMatUploads{};
+    std::array<unsigned, 2> hudCase8Composites{};
+    std::array<unsigned, 2> hudWideQuads{};
+    bool flashProbeActive{};
+    std::array<FlashProbeEyeCpu, 2> flashProbeCpu{};
 };
 
 enum class Stage : std::uint64_t {
@@ -91,6 +155,7 @@ enum class Stage : std::uint64_t {
     Draw = 1ull << 3,
     RightOwner = 1ull << 4,
     StereoColors = 1ull << 5,
+    WaterObjAUpdateSynced = 1ull << 6,
     StereoWorldBindingsMissing = 1ull << 7,
     ShadowBounds = 1ull << 8,
     BattleChildren = 1ull << 9,
@@ -100,6 +165,7 @@ enum class Stage : std::uint64_t {
     SceneLighting = 1ull << 13,
     StereoExposure = 1ull << 14,
     RightReflectionHistory = 1ull << 15,
+    StaticNatureWaterUvSynced = 1ull << 16,
     RightSceneClear = 1ull << 17,
     DlssViewports = 1ull << 18,
     RightNativeSceneClear = 1ull << 19,
@@ -136,6 +202,17 @@ enum class Stage : std::uint64_t {
     RightSslViewRemapped = 1ull << 50,
     TransparentHudCaptureActive = 1ull << 51,
     WorldSpaceOverheadUiActive = 1ull << 52,
+    StaticNatureFlag4Optics = 1ull << 53,
+    CloudWindStateSynced = 1ull << 54,
+    OverheadDepthDisabled = 1ull << 55,
+    HudClearClipFixed = 1ull << 56,
+    ApplySunLightFallback = 1ull << 57,
+    RightEa2SharedReadOnly = 1ull << 58,
+    RightEa2FallbackOwnUav = 1ull << 59,
+    EyeAdaptation4KCBIsolated = 1ull << 60,
+    DeferredPointLightShadowRight = 1ull << 61,
+    LensSimulateModeIsolated = 1ull << 62,
+    HudMatteClearedAfterCapture = 1ull << 63,
 };
 
 struct Site {
@@ -146,11 +223,14 @@ struct Site {
 
 extern thread_local Recording recording;
 extern std::atomic<bool> ready;
+extern std::atomic<bool> packetTrackingActive;
 extern const std::byte* gameImage;
 
 bool FirstReport(Stage stage) noexcept;
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept;
+std::optional<TargetBinding> GetTargetBinding(const void* writer) noexcept;
 void CaptureKatanaStereoEyeColor(Recording& work, std::uint32_t eye) noexcept;
+void ReportKatanaStereoLeave(const Recording& work, bool stateRestored) noexcept;
 
 template <typename T>
 inline T Read(const void* address, std::size_t offset = 0) noexcept {
@@ -187,5 +267,7 @@ inline bool HasSkyLight(const void* record) noexcept {
 
 std::span<const Site> GetKatanaStereoSkySites() noexcept;
 std::span<const Site> GetKatanaStereoShadowFxSites() noexcept;
+std::span<const Site> GetKatanaStereoExposureFxSites() noexcept;
+std::span<const Site> GetKatanaStereoWaterFxSites() noexcept;
 
 }  // namespace dwvr::stock_stereo_detail

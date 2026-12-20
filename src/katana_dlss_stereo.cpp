@@ -1,5 +1,6 @@
 #include "katana_dlss_stereo.hpp"
 
+#include "katana_flash_probe.hpp"
 #include "katana_native_views.hpp"
 #include "log.hpp"
 
@@ -7,6 +8,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <cstdio>
 #include <memory>
 #include <span>
 
@@ -67,7 +69,7 @@ constexpr std::uint8_t kDecodeTag3CallBytes[]{
     0x48, 0x8d, 0x55, 0xf7, 0xff, 0xd0, 0x85, 0xc0, 0x74, 0x0e,
 };
 constexpr std::uint8_t kDecodeEvaluateCallBytes[]{
-    0x48, 0x8b, 0x97, 0x80, 0x00, 0x00, 0x00, 0x4c, 0x8d, 0x45, 0xa7, 0x41, 0xb9, 0x01, 0x00, 0x00,
+    0x4c, 0x8d, 0x45, 0xa7, 0x41, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x74, 0x24, 0x20,
 };
 constexpr std::uint8_t kDecodeExitBytes[]{
     0x48, 0x8b, 0x4d, 0x37, 0x48, 0x33, 0xcc, 0xe8, 0xf1, 0x12, 0x35, 0x01,
@@ -76,7 +78,7 @@ constexpr std::uint8_t kFreeResourcesCallBytes[]{
     0xff, 0xd7, 0x85, 0xc0, 0x74, 0x0e, 0x8b, 0xd0, 0x48, 0x8d,
 };
 constexpr std::uint8_t kCleanupPlanesBytes[]{
-    0x48, 0x8b, 0xb4, 0x24, 0xc0, 0x01, 0x00, 0x00, 0x49, 0x8b, 0xbe, 0xf0, 0x00, 0x00, 0x00,
+    0x49, 0x8b, 0xbe, 0xf0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x93, 0x98, 0x01, 0x00, 0x00,
 };
 constexpr std::uint8_t kReleasePlaneBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48,
@@ -88,6 +90,7 @@ struct DlssEvalPayload {
     std::uintptr_t adapter{};
     std::uint32_t viewportId{};
     std::uint32_t slot{};
+    KatanaDlssSnapshot snapshot{};
 };
 
 struct ViewSettingContext {
@@ -97,8 +100,10 @@ struct ViewSettingContext {
 };
 
 struct DecodeWorkerContext {
+    std::size_t payloadIndex{KatanaDlssPayloadSlots::capacity};
     std::uintptr_t adapter{};
-    const std::byte* rightViewport{};
+    alignas(8) std::array<std::byte, 40> rightViewport{};
+    KatanaDlssSnapshot snapshot{};
     std::uint32_t viewportId{};
     bool active{};
 };
@@ -107,6 +112,7 @@ enum class Stage : std::uint32_t {
     FrameGenDisabled = 1u << 0,
     RightPlanesIsolated = 1u << 1,
     MultiViewportActive = 1u << 2,
+    PayloadsExhausted = 1u << 3,
 };
 
 std::atomic<bool> ready{false};
@@ -115,12 +121,14 @@ std::atomic<std::uint32_t> observedViewports{0};
 std::atomic<std::uint64_t> statLeftEvals{0};
 std::atomic<std::uint64_t> statRightEvals{0};
 std::atomic<bool> statFrameGenForcedOff{false};
-std::atomic<std::size_t> nextPayloadIndex{0};
+std::atomic<std::uint64_t> historyResetGeneration{}, tokenCorrections{}, extentCorrections{}, jitterReuses{};
+std::array<std::atomic<std::uint64_t>, 2> resetCounts{};
+KatanaDlssPayloadSlots payloadSlots;
 const std::byte* gameImage{};
 
 SRWLOCK stateLock = SRWLOCK_INIT;
 std::array<KatanaDlssAdapterState, 8> adapterStates{};
-std::array<DlssEvalPayload, 32> evalPayloads{};
+std::array<DlssEvalPayload, KatanaDlssPayloadSlots::capacity> evalPayloads{};
 
 thread_local ViewSettingContext viewSettingCtx{};
 thread_local DecodeWorkerContext workerCtx{};
@@ -220,16 +228,47 @@ void EnterDlssViewSetting(SafetyHookContext& ctx) noexcept {
     }
 }
 
+// The history projections at 189AEED and 189AF24 use a 0x150 slot stride.
+std::array<std::uintptr_t, 3> ProjectionAddresses(std::uintptr_t package, std::uintptr_t view,
+                                                   std::uint32_t slot) noexcept {
+    const auto bank = package + slot * 0x150u;
+    return {view + 0xc0, bank + 0xa00, bank + 0x3400};
+}
+
+KatanaDlssProjections ReadProjections(const std::array<std::uintptr_t, 3>& addresses) noexcept {
+    KatanaDlssProjections result{};
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        std::memcpy(result[i].data(), reinterpret_cast<const void*>(addresses[i]), result[i].size());
+    }
+    return result;
+}
+
 void PropagateDlssReset(SafetyHookContext& ctx) noexcept {
     if (!viewSettingCtx.active || ctx.rsi != viewSettingCtx.adapter) {
         return;
     }
+    // R13 = render context (189DEAB), also used for the jitter index at 189E0B4.
+    const auto frame = ReadAt<std::uint32_t>(ctx.r13 + 0x844);
+    const auto generation = historyResetGeneration.load(std::memory_order_acquire);
+    const auto slot = viewSettingCtx.slot;
+    const auto eye = slot != 0;
+    const auto package = ReadAt<std::uintptr_t>(ctx.r14);
+    const auto addresses = ProjectionAddresses(package, ctx.r15, slot);
     AcquireSRWLockExclusive(&stateLock);
     if (auto* state = GetOrCreateAdapterLocked(viewSettingCtx.adapter)) {
-        const bool reset = PropagateKatanaDlssResetFlag(*state, viewSettingCtx.slot, (ctx.rbx & 1u) != 0);
-        if (reset) {
-            ctx.rbx = 1;
+        const auto& last = state->eyes[eye];
+        const bool duplicate = last.valid && last.frame == frame && last.generation == generation;
+        auto& jitter = state->jitter[eye];
+        if (jitter.Begin(package, ctx.r15, duplicate, ReadProjections(addresses))) {
+            for (std::size_t i = 0; i < addresses.size(); ++i) WriteAt(addresses[i], jitter.before[i]);
+            jitterReuses.fetch_add(1, std::memory_order_relaxed);
         }
+        const bool nativeReset = (ctx.rbx & 1u) != 0;
+        if (PropagateKatanaDlssResetFlag(*state, slot, nativeReset, frame, generation)) {
+            ctx.rbx = 1;
+            resetCounts[eye].fetch_add(1, std::memory_order_relaxed);
+        }
+        RecordKatanaFlashProbeDlssReset(eye ? 1u : 0u, nativeReset, (ctx.rbx & 1u) != 0);
     }
     ReleaseSRWLockExclusive(&stateLock);
 }
@@ -262,7 +301,17 @@ void RedirectDlssSetConstants(SafetyHookContext& ctx) noexcept {
     ReleaseSRWLockExclusive(&stateLock);
 }
 
-void LeaveDlssViewSetting(SafetyHookContext&) noexcept {
+void LeaveDlssViewSetting(SafetyHookContext& ctx) noexcept {
+    if (viewSettingCtx.active && ctx.rsi == viewSettingCtx.adapter) {
+        AcquireSRWLockExclusive(&stateLock);
+        if (auto* state = FindAdapterLocked(viewSettingCtx.adapter)) {
+            auto& jitter = state->jitter[viewSettingCtx.slot != 0];
+            if (jitter.package && jitter.view == ctx.r15) {
+                jitter.after = ReadProjections(ProjectionAddresses(jitter.package, jitter.view, viewSettingCtx.slot));
+            }
+        }
+        ReleaseSRWLockExclusive(&stateLock);
+    }
     viewSettingCtx = {};
 }
 
@@ -303,12 +352,37 @@ void AllocateDlssEvalPayload(SafetyHookContext& ctx) noexcept {
     if (slot != 0 && slot != kKatanaStereoRightSlot) {
         return;
     }
-    const auto index = nextPayloadIndex.fetch_add(1, std::memory_order_relaxed) % evalPayloads.size();
+    const auto index = payloadSlots.Claim();
+    if (index == evalPayloads.size()) {
+        if (FirstReport(Stage::PayloadsExhausted)) {
+            Log("Katana DLSS payload pool full. Falling back to native payload for this command.");
+        }
+        return;
+    }
     auto& payload = evalPayloads[index];
     payload.magic = kEvalPayloadMagic;
     payload.adapter = ctx.rdi;
     payload.viewportId = slot == kKatanaStereoRightSlot ? 1u : 0u;
     payload.slot = slot;
+    const auto adapter = ctx.rdi;
+    const auto w = ReadAt<std::uint32_t>(adapter + 0x20);
+    const auto h = ReadAt<std::uint32_t>(adapter + 0x24);
+    const auto drsW = ReadAt<float>(adapter + 0x1c0);
+    const auto drsH = ReadAt<float>(adapter + 0x1c4);
+    payload.snapshot = SnapshotKatanaDlss(ReadAt<std::uintptr_t>(adapter + 0x80), w, h, drsW, drsH);
+    RecordKatanaFlashProbeDlssEval(payload.viewportId, payload.viewportId,
+                                   payload.snapshot.extent[2], payload.snapshot.extent[3]);
+    static thread_local std::array<std::uint32_t, 5> lastParams{};
+    const std::array params{w, h, ReadAt<std::uint32_t>(adapter + 0x18),
+                            ReadAt<std::uint32_t>(adapter + 0x1c), ReadAt<std::uint32_t>(adapter + 0xb0)};
+    if (params != lastParams) {
+        lastParams = params;
+        char msg[192]{};
+        std::snprintf(msg, sizeof(msg), "Katana DLSS mode=%u input=%ux%u output=%ux%u drs=%.4fx%.4f "
+                      "tags=%ux%u sharpness=%.3f.", params[4], w, h, params[2], params[3], drsW, drsH,
+                      payload.snapshot.extent[2], payload.snapshot.extent[3], ReadAt<float>(adapter + 0x34));
+        Log(msg);
+    }
     ctx.r13 = reinterpret_cast<std::uintptr_t>(payload.native.data());
 }
 
@@ -344,34 +418,54 @@ void EnterDlssDecode(SafetyHookContext& ctx) noexcept {
     if (!payload) {
         return;
     }
-    const std::byte* rightViewport = nullptr;
+    workerCtx.payloadIndex = static_cast<std::size_t>(payload - evalPayloads.data());
+    workerCtx.adapter = payload->adapter;
+    workerCtx.viewportId = payload->viewportId;
+    workerCtx.snapshot = payload->snapshot;
+    workerCtx.active = true;
     if (payload->viewportId == 1) {
         AcquireSRWLockShared(&stateLock);
         if (const auto* state = FindAdapterLocked(payload->adapter); state && state->rightViewportInitialized) {
-            rightViewport = state->rightViewport.data();
+            workerCtx.rightViewport = state->rightViewport;
+        } else {
+            workerCtx.active = false;
         }
         ReleaseSRWLockShared(&stateLock);
     }
-    workerCtx = {payload->adapter, rightViewport, payload->viewportId, true};
 }
 
-void RedirectDlssTag1Or2(SafetyHookContext& ctx) noexcept {
-    if (workerCtx.active && workerCtx.rightViewport && ctx.rbx == workerCtx.adapter &&
-        ctx.rcx == workerCtx.adapter + kAdapterViewportOffset) {
-        ctx.rcx = reinterpret_cast<std::uintptr_t>(workerCtx.rightViewport);
+void CorrectInputTag(std::uintptr_t address) noexcept {
+    auto extent = ReadAt<std::array<std::uint32_t, 4>>(address);
+    if (workerCtx.snapshot.CorrectExtent(extent)) {
+        WriteAt(address, extent);
+        extentCorrections.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
+void RedirectDlssTag1Or2(SafetyHookContext& ctx, bool first) noexcept {
+    if (!workerCtx.active || ctx.rbx != workerCtx.adapter ||
+        ctx.rcx != workerCtx.adapter + kAdapterViewportOffset) return;
+    if (workerCtx.viewportId == 1) ctx.rcx = reinterpret_cast<std::uintptr_t>(workerCtx.rightViewport.data());
+    CorrectInputTag(ctx.rbp + (first ? 0x100 : 0x110));
+    if (first) CorrectInputTag(ctx.rbp + 0x140);  // Tag2's output extent comes from GetDesc.
+}
+
+void RedirectDlssTag1(SafetyHookContext& ctx) noexcept { RedirectDlssTag1Or2(ctx, true); }
+void RedirectDlssTag2(SafetyHookContext& ctx) noexcept { RedirectDlssTag1Or2(ctx, false); }
+
 void RedirectDlssTag3(SafetyHookContext& ctx) noexcept {
-    if (workerCtx.active && workerCtx.rightViewport && ctx.rdi == workerCtx.adapter &&
+    if (workerCtx.active && workerCtx.viewportId == 1 && ctx.rdi == workerCtx.adapter &&
         ctx.rcx == workerCtx.adapter + kAdapterViewportOffset) {
-        ctx.rcx = reinterpret_cast<std::uintptr_t>(workerCtx.rightViewport);
+        ctx.rcx = reinterpret_cast<std::uintptr_t>(workerCtx.rightViewport.data());
     }
 }
 
 void RedirectDlssEvaluate(SafetyHookContext& ctx) noexcept {
     if (!workerCtx.active || ctx.rdi != workerCtx.adapter) {
         return;
+    }
+    if (workerCtx.snapshot.CorrectToken(ctx.rdx)) {
+        tokenCorrections.fetch_add(1, std::memory_order_relaxed);
     }
     if (workerCtx.viewportId == 1) {
         // 0x189e8dc copied the 40-byte ViewportHandle onto [rbp - 0x49]; its uint32_t value is at [rbp - 0x29].
@@ -389,6 +483,7 @@ void RedirectDlssEvaluate(SafetyHookContext& ctx) noexcept {
 }
 
 void LeaveDlssDecode(SafetyHookContext&) noexcept {
+    payloadSlots.Release(workerCtx.payloadIndex);
     workerCtx = {};
 }
 
@@ -477,13 +572,13 @@ constexpr std::array kSites{
     Site{0x189e3b2, kApplyPayloadFillBytes, &AllocateDlssEvalPayload},
     Site{0x189e69f, kApplyDrsClearBytes, &ClearRightEffectsDrsRect},
     Site{0x189e700, kDecodeEntryBytes, &EnterDlssDecode},
-    Site{0x18a0752, kDecodeTag1CallBytes, &RedirectDlssTag1Or2},
-    Site{0x18a09fb, kDecodeTag2CallBytes, &RedirectDlssTag1Or2},
+    Site{0x18a0752, kDecodeTag1CallBytes, &RedirectDlssTag1},
+    Site{0x18a09fb, kDecodeTag2CallBytes, &RedirectDlssTag2},
     Site{0x189e87f, kDecodeTag3CallBytes, &RedirectDlssTag3},
-    Site{0x189e8f7, kDecodeEvaluateCallBytes, &RedirectDlssEvaluate},
+    Site{0x189e8fe, kDecodeEvaluateCallBytes, &RedirectDlssEvaluate},
     Site{0x189e933, kDecodeExitBytes, &LeaveDlssDecode},
     Site{0x189dcce, kFreeResourcesCallBytes, &FreeRightDlssResources},
-    Site{0x189dd90, kCleanupPlanesBytes, &CleanupRightDlssPlanes},
+    Site{0x189dd98, kCleanupPlanesBytes, &CleanupRightDlssPlanes},
 };
 
 }  // namespace
@@ -521,12 +616,20 @@ bool InstallKatanaDlssStereo(HMODULE game) noexcept {
     }
 }
 
+void NotifyKatanaDlssHistoryReset() noexcept {
+    historyResetGeneration.fetch_add(1, std::memory_order_release);
+}
+
 KatanaDlssStats GetKatanaDlssStats() noexcept {
     return KatanaDlssStats{
         statLeftEvals.load(std::memory_order_relaxed),
         statRightEvals.load(std::memory_order_relaxed),
         statFrameGenForcedOff.load(std::memory_order_relaxed),
         (observedViewports.load(std::memory_order_relaxed) & 3u) == 3u,
+        tokenCorrections.load(std::memory_order_relaxed),
+        extentCorrections.load(std::memory_order_relaxed),
+        {resetCounts[0].load(std::memory_order_relaxed), resetCounts[1].load(std::memory_order_relaxed)},
+        jitterReuses.load(std::memory_order_relaxed),
     };
 }
 

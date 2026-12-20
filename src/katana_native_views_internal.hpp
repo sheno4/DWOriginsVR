@@ -86,6 +86,9 @@ enum class RegistrationStage : std::uint32_t {
     HeadCullingFrustum,
     HeadCullingSoldiers,
     HeadCullingBattleObjects,
+    HeadCullingUnitModels,
+    HeadCullingCharPriority,
+    HeadCullingEffectsVisibility,
     HeadCullingSceneFrustum,
     HeadCullingScreenChecks,
     HeadTrackedUiDepth,
@@ -132,5 +135,6 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept;
 std::span<const Site> GetKatanaSceneRegistrationSites() noexcept;
+std::span<const Site> GetKatanaHeadCullingSites() noexcept;
 
 }  // namespace dwvr::native_views_detail

@@ -1,28 +1,35 @@
 #pragma once
 
+#include "katana_native_views.hpp"
+
+#include <array>
 #include <cstdint>
 #include <d3d12.h>
 #include <dxgi1_4.h>
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
-#include "katana_native_views.hpp"
+#include <optional>
 #include <wrl/client.h>
-#endif
 
 namespace dwvr {
 
 void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexcept;
 void OnGameResize(IDXGISwapChain3* swapchain) noexcept;
-#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 void OnKatanaGameFrame(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
-                       ID3D12Resource* renderedBuffer, std::uint64_t present) noexcept;
-#endif
+                       ID3D12Resource* renderedBuffer) noexcept;
 
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 struct KatanaEyeOutput {
     ID3D12Resource* texture{};
     D3D12_RESOURCE_STATES state{};
     std::uint32_t subresource{};
     ID3D12CommandQueue* queue{};
+};
+
+struct KatanaEyeDepthOutput {
+    ID3D12Resource* texture{};
+    D3D12_RESOURCE_STATES state{};
+    ID3D12CommandQueue* queue{};
+    float nearZ{};
+    float farZ{};
+    std::array<float, 4> activeUvRect{0.0f, 0.0f, 1.0f, 1.0f};
 };
 
 struct KatanaEyeTargets {
@@ -40,11 +47,12 @@ std::optional<KatanaNativeViewPair> ClaimKatanaStereoViews(const KatanaScenePack
 std::optional<KatanaEyeTargets> GetKatanaEyeTargets(const KatanaNativeViewPair& pair) noexcept;
 
 // The recorder has enqueued both eye writes (and optional dual-background HUD
-// pair: [0] = black bg, [1] = gray bg) and retained their final resources.
-// The Katana Present callback will close the corresponding OpenXR frame.
+// pair: [0] = black bg, [1] = gray bg, plus optional per-eye 3D scene depth
+// snapshots for OpenXR XR_KHR_composition_layer_depth) and retained their final
+// resources. The Katana Present callback will close the corresponding OpenXR frame.
 bool PublishKatanaStereoEyes(const KatanaNativeViewPair& pair,
                              const std::array<KatanaEyeOutput, 2>& outputs,
-                             const std::array<KatanaEyeOutput, 2>& hud = {}) noexcept;
-#endif
+                             const std::array<KatanaEyeOutput, 2>& hud = {},
+                             const std::array<KatanaEyeDepthOutput, 2>& depth = {}) noexcept;
 
 }

@@ -3,6 +3,7 @@
 #include "log.hpp"
 #include "xr_blit.hpp"
 #include "xr_curved_hud.hpp"
+#include "xr_depth_blit.hpp"
 #include "xr_session.hpp"
 
 #ifndef XR_USE_GRAPHICS_API_D3D12
@@ -29,7 +30,7 @@ inline constexpr auto kViewConfiguration = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_ST
 inline constexpr auto kBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 inline constexpr auto kRetryDelay = std::chrono::seconds(2);
 inline constexpr XrDuration kMaxImageWait = 5'000'000;
-inline constexpr XrDuration kMaxCachedAge = 60'000'000;
+inline constexpr XrDuration kMaxDisplayPeriodClamp = 60'000'000;
 inline constexpr XrDuration kMaxStereoReprojectAge = 250'000'000;
 inline constexpr float kMenuDistanceMeters = 1.8f;
 inline constexpr float kMenuMaxWidthMeters = 2.0f;
@@ -152,6 +153,26 @@ inline bool SupportsStereoSourceState(const D3D12_RESOURCE_DESC& desc, D3D12_RES
     }
 }
 
+inline bool SupportsStereoDepthSourceState(const D3D12_RESOURCE_DESC& desc,
+                                           D3D12_RESOURCE_STATES state) {
+    constexpr auto shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto readStates = D3D12_RESOURCE_STATE_DEPTH_READ | shaderRead |
+                                D3D12_RESOURCE_STATE_COPY_SOURCE;
+    switch (state) {
+    case D3D12_RESOURCE_STATE_COMMON:
+    case D3D12_RESOURCE_STATE_COPY_DEST:
+        return true;
+    case D3D12_RESOURCE_STATE_DEPTH_WRITE:
+        return (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    default:
+        return (state & ~readStates) == 0 &&
+               ((state & D3D12_RESOURCE_STATE_DEPTH_READ) == 0 ||
+                (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) &&
+               ((state & shaderRead) == 0 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0);
+    }
+}
+
 inline bool SamePose(const XrPosef& first, const XrPosef& second) {
     return first.orientation.x == second.orientation.x && first.orientation.y == second.orientation.y &&
            first.orientation.z == second.orientation.z && first.orientation.w == second.orientation.w &&
@@ -179,7 +200,6 @@ inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* texture, D3D12_RESOURCE
 }  // namespace xr_detail
 
 struct XrSession::Impl {
-    enum class Mode { None, Alternating, SameFrame };
     enum class CopySourceLifetime { Retained, Borrowed };
 
     struct Swapchain {
@@ -191,23 +211,30 @@ struct XrSession::Impl {
 
     struct StereoPair {
         std::array<Swapchain, 2> eyes;
+        std::array<Swapchain, 2> depthEyes;
         std::array<XrView, 2> views{};
+        std::array<float, 2> depthNearZ{};
+        std::array<float, 2> depthFarZ{};
+        bool hasDepth{};
         XrTime displayTime{};
-    };
-
-    struct IncompletePair {
-        EyeFrame poses;
-        XrTime displayTime;
-        std::uint64_t present;
     };
 
     struct CopyCommands {
         xr_detail::ComPtr<ID3D12CommandAllocator> allocator;
         xr_detail::ComPtr<ID3D12GraphicsCommandList> list;
         xr_detail::ComPtr<ID3D12Resource> source;
+        xr_detail::ComPtr<ID3D12Resource> depthSource;
         xr_detail::ComPtr<ID3D12Resource> hudBlackSource;
         xr_detail::ComPtr<ID3D12Resource> hudGraySource;
         std::uint64_t fenceValue{};
+    };
+
+    struct DepthDrawArgs {
+        ID3D12Resource* resource{};
+        D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_COMMON};
+        XrBlitUvRect uvRect{};
+        float nearZ{};
+        float farZ{};
     };
 
     struct HudDrawArgs {
@@ -225,8 +252,11 @@ struct XrSession::Impl {
     DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT submissionFormat{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT blitSourceView{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT depthSubmissionFormat{DXGI_FORMAT_UNKNOWN};
     bool directCopyCompatible{};
+    bool depthExtensionEnabled{};
     XrBlit blit;
+    XrDepthBlit depthBlit;
     XrCurvedHud curvedHud;
     std::uint32_t width{};
     std::uint32_t height{};
@@ -242,24 +272,22 @@ struct XrSession::Impl {
     std::array<StereoPair, 2> stereoPairs;
     Swapchain menuSwapchain;
     std::optional<std::size_t> displayedPair;
-    std::optional<IncompletePair> incompletePair;
-    Mode mode{Mode::None};
     bool running{};
     bool reopen{};
     bool exiting{};
     bool frameBegun{};
     bool canSubmit{};
     bool swapchainsReady{};
+    bool depthSwapchainsReady{};
     bool stereoAllocationFailed{};
     bool copyCommandsReady{};
     bool loggedStereo{};
+    bool loggedDepthSubmission{};
     bool loggedSymmetricCrop{};
     bool loggedCurvedHud{};
     bool loggedMenu{};
-    std::uint32_t loggedCopiedEyes{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
-    std::optional<EyeFrame> pendingEye;
     std::optional<StereoFrame> pendingStereo;
     std::uint64_t trackingOrigin{};
 
@@ -277,6 +305,7 @@ struct XrSession::Impl {
     bool SelectColorTransfer();
     bool CreateSwapchains();
     bool CreateSwapchain(Swapchain& swapchain, const XrExtent2Di& extent);
+    bool CreateDepthSwapchain(Swapchain& swapchain, const XrExtent2Di& extent);
     void DestroySwapchain(Swapchain& swapchain);
     bool CreateCopyCommands();
     void RecordDirectCopy(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
@@ -292,37 +321,40 @@ struct XrSession::Impl {
     void PollEvents();
     void SessionStateChanged(XrSessionState state);
     bool CheckSession(XrResult result, const char* operation);
-    void SetMode(Mode requested);
     std::optional<StereoFrame> BeginTrackedFrame();
-    std::optional<EyeFrame> BeginFrame();
     std::optional<StereoFrame> BeginStereoFrame(std::uint64_t serial);
     std::optional<StereoFrame> SampleNextStereoViews(std::uint64_t serial);
     bool PrepareTransfer();
     bool PrepareStereoSubmission();
     std::optional<XrExtent2Di> GetMenuExtent();
     bool PrepareMenuSubmission();
-    void EndFrame(ID3D12Resource* renderedEye, std::uint64_t present = 0);
     bool EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                         const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
                         const HudOverlaySource* hudOverlay = nullptr,
-                        const XrPosef* hudAnchor = nullptr);
+                        const XrPosef* hudAnchor = nullptr,
+                        const std::array<EyeDepthSource, 2>* depthSources = nullptr);
     bool EndMenuFrame(const StereoFrame& frame, ID3D12Resource* presentedMenu,
                       const XrPosef* menuAnchor = nullptr);
     bool MatchesPendingStereoFrame(const StereoFrame& frame) const;
     bool HasUnchangedStereoFrame(const StereoFrame& frame) const;
     bool ValidateStereoSources(const StereoFrame& frame, const std::array<EyeRenderSource, 2>& sources) const;
+    bool ValidateStereoDepthSources(const std::array<EyeDepthSource, 2>* depthSources) const;
     bool ValidateHudOverlay(const HudOverlaySource* hudOverlay) const;
     bool FinishFrame(const StereoPair* pair = nullptr, const XrCompositionLayerQuad* quad = nullptr);
-    bool CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
+    bool CopyEye(CopyCommands& commands, Swapchain& eye, Swapchain* depthEye, ID3D12Resource* source,
                  D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect = {},
-                 const HudDrawArgs* hudDraw = nullptr);
-    bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                            D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                            const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr);
+                 const HudDrawArgs* hudDraw = nullptr, const DepthDrawArgs* depthDraw = nullptr,
+                 bool* outDepthCopied = nullptr);
+    bool CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, Swapchain* depthSwapchain,
+                            ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
+                            CopySourceLifetime lifetime, const XrBlitUvRect& uvRect = {},
+                            const HudDrawArgs* hudDraw = nullptr, const DepthDrawArgs* depthDraw = nullptr,
+                            bool* outDepthCopied = nullptr);
     std::array<CopyCommands*, 2> GetReadyCopies();
-    bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
-                   D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                   const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr);
+    bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* depthDestination,
+                   ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                   const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr,
+                   const DepthDrawArgs* depthDraw = nullptr, bool* outDepthCopied = nullptr);
     void ClearHistory();
     const StereoPair* RecentPair(XrDuration maxAge) const noexcept;
 };

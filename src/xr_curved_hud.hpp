@@ -16,6 +16,32 @@ struct CurvedHudParams {
     float cylinderRadiusMeters{2.65f};  // Gentle inward wrap (~0.51 m at left/right edges)
 };
 
+struct FullscreenHudFade {
+    std::array<float, 3> premulSrgb{};  // Premultiplied sRGB fade color (0 for black; a for white)
+    float alpha{};                       // [0, 1] uniform fullscreen fade coverage
+};
+
+// Detects a uniform fullscreen fade (black fade, white fade, or dark curtain)
+// across 13 widely-spaced probe points on the dual-background #334 HUD canvas.
+// Matches the GPU vertex shader DetectFullscreenHudFade() bit-for-bit.
+FullscreenHudFade DetectFullscreenHudFadeFromProbes(
+    const std::array<std::array<float, 3>, 13>& blackProbes,
+    const std::array<std::array<float, 3>, 13>& grayProbes) noexcept;
+
+// Computes the premultiplied RGB + alpha output of the full-FOV fade pass
+// drawn across 100% of each eye swapchain before the curved HUD cylinder.
+std::array<float, 4> EvaluateFullscreenHudFadePass(const FullscreenHudFade& fade,
+                                                   bool convertSrgbToLinear) noexcept;
+
+// Recovers premultiplied RGB + opacity coverage (outRgba[0..3]) from a pair of
+// identical 2D HUD renders captured over opaque black (0xFF000000) and opaque
+// mid-gray (0xFF808080, 128/255), factoring out any uniform fullscreen fade so
+// the fade spans 100% of the VR eye FOV instead of forming a dark HUD box.
+std::array<float, 4> RecoverDualBackgroundHudSampleWithFade(const std::array<float, 3>& blackSrgb,
+                                                            const std::array<float, 3>& graySrgb,
+                                                            const FullscreenHudFade& fade,
+                                                            bool convertSrgbToLinear) noexcept;
+
 // Recovers premultiplied RGB + opacity coverage (outRgba[0..3]) from a pair of
 // identical 2D HUD renders captured over opaque black (0xFF000000) and opaque
 // mid-gray (0xFF808080, 128/255). Matches the GPU pixel shader exactly.
@@ -41,7 +67,8 @@ static_assert(sizeof(CurvedHudConstants) == 36 * sizeof(float));
 bool BuildCurvedHudConstants(const XrPosef& anchor, const std::array<XrView, 2>& views,
                              std::uint32_t eyeIndex, const CurvedHudParams& params,
                              bool sourceIsSrgb, bool targetIsSrgb,
-                             CurvedHudConstants& out) noexcept;
+                             CurvedHudConstants& out,
+                             float nearZ = 0.05f, float farZ = 100.0f) noexcept;
 
 // Evaluates a point (u, v) in [0, 1]^2 on the curved HUD in localSpace and
 // projects it to D3D12 NDC (x, y in [-1, 1], z in [0, 1]).
@@ -51,28 +78,39 @@ bool EvaluateCurvedHudPoint(const CurvedHudConstants& constants, float u, float 
 
 class XrCurvedHud {
 public:
-    bool Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetFormat, UINT commandSlots);
+    bool Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetFormat, UINT commandSlots,
+                    DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN);
 
     // Draws the dual-background matted 2D HUD onto `destination` (already in
     // RENDER_TARGET state) using a 64-column tessellated curved cylinder mesh.
+    // When `depthDestination` (already in DEPTH_WRITE state) is supplied with
+    // valid eye near/far planes, stamps exact curved-cylinder depth for visible
+    // HUD pixels (excluding full-FOV fade and transparent gaps) for SSW/ASW.
     // Restores both HUD textures to their original states before returning.
     bool Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                 ID3D12Resource* destination,
                 ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
                 ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState,
                 const XrPosef& anchor, const std::array<XrView, 2>& views,
-                std::uint32_t eyeIndex, const CurvedHudParams& params = {});
+                std::uint32_t eyeIndex, const CurvedHudParams& params = {},
+                ID3D12Resource* depthDestination = nullptr,
+                float depthNearZ = 0.05f, float depthFarZ = 100.0f);
 
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> fadePipeline_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> depthStampPipeline_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_;
     DXGI_FORMAT targetFormat_{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT depthFormat_{DXGI_FORMAT_UNKNOWN};
     UINT commandSlots_{};
     UINT srvStride_{};
     UINT rtvStride_{};
+    UINT dsvStride_{};
 };
 
 }  // namespace dwvr

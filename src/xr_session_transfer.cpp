@@ -1,6 +1,7 @@
 #include "xr_session_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -80,6 +81,17 @@ bool XrSession::Impl::SelectColorTransfer() {
     submissionFormat = transfer->target;
     blitSourceView = transfer->sourceView;
     directCopyCompatible = transfer->directCopyCompatible;
+    depthSubmissionFormat = depthExtensionEnabled ? ChooseOpenXrDepthFormat(formats) : DXGI_FORMAT_UNKNOWN;
+    if (depthExtensionEnabled) {
+        if (depthSubmissionFormat != DXGI_FORMAT_UNKNOWN) {
+            char msg[128]{};
+            std::snprintf(msg, sizeof(msg), "OpenXR selected depth swapchain format DXGI %u.",
+                          static_cast<unsigned>(depthSubmissionFormat));
+            Log(msg);
+        } else {
+            Log("OpenXR runtime did not offer a compatible D3D12 depth swapchain format; continuing color-only.");
+        }
+    }
     return true;
 }
 
@@ -89,6 +101,31 @@ bool XrSession::Impl::CreateSwapchains() {
             if (!CreateSwapchain(pair.eyes[i], eyeExtents[i])) {
                 return false;
             }
+        }
+    }
+    depthSwapchainsReady = false;
+    if (depthExtensionEnabled && depthSubmissionFormat != DXGI_FORMAT_UNKNOWN) {
+        bool allDepthOk = true;
+        for (auto& pair : stereoPairs) {
+            for (std::size_t i = 0; i < pair.depthEyes.size(); ++i) {
+                if (!CreateDepthSwapchain(pair.depthEyes[i], eyeExtents[i])) {
+                    allDepthOk = false;
+                    break;
+                }
+            }
+            if (!allDepthOk) {
+                break;
+            }
+        }
+        if (allDepthOk) {
+            depthSwapchainsReady = true;
+        } else {
+            for (auto& pair : stereoPairs) {
+                for (auto& depthEye : pair.depthEyes) {
+                    DestroySwapchain(depthEye);
+                }
+            }
+            Log("OpenXR depth swapchain creation failed; falling back to color-only submission.");
         }
     }
     return true;
@@ -137,6 +174,47 @@ bool XrSession::Impl::CreateSwapchain(Swapchain& swapchain, const XrExtent2Di& e
     return true;
 }
 
+bool XrSession::Impl::CreateDepthSwapchain(Swapchain& swapchain, const XrExtent2Di& extent) {
+    if (depthSubmissionFormat == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    info.format = depthSubmissionFormat;
+    info.sampleCount = 1;
+    info.width = static_cast<std::uint32_t>(extent.width);
+    info.height = static_cast<std::uint32_t>(extent.height);
+    info.faceCount = 1;
+    info.arraySize = 1;
+    info.mipCount = 1;
+    if (!CheckSession(xrCreateSwapchain(session, &info, &swapchain.handle), "xrCreateSwapchain(depth)")) {
+        return false;
+    }
+
+    std::uint32_t count{};
+    if (!CheckSession(xrEnumerateSwapchainImages(swapchain.handle, 0, &count, nullptr),
+                      "xrEnumerateSwapchainImages(depth)") || count == 0) {
+        return false;
+    }
+    swapchain.images.assign(count, XrSwapchainImageD3D12KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    auto* images = reinterpret_cast<XrSwapchainImageBaseHeader*>(swapchain.images.data());
+    if (!CheckSession(xrEnumerateSwapchainImages(swapchain.handle, count, &count, images),
+                      "xrEnumerateSwapchainImages(depth)")) {
+        return false;
+    }
+    for (const auto& image : swapchain.images) {
+        const auto desc = image.texture ? image.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+        if (!HasCopyDimensions(desc, info.width, info.height) ||
+            (desc.Format != depthSubmissionFormat && desc.Format != TypelessDepthFormat(depthSubmissionFormat)) ||
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
+            Log("An OpenXR depth swapchain texture is incompatible with the selected depth format.");
+            return false;
+        }
+    }
+    swapchain.extent = extent;
+    return true;
+}
+
 void XrSession::Impl::DestroySwapchain(Swapchain& swapchain) {
     if (swapchain.handle != XR_NULL_HANDLE) {
         CheckXr(xrDestroySwapchain(swapchain.handle), "xrDestroySwapchain");
@@ -150,9 +228,19 @@ bool XrSession::Impl::CreateCopyCommands() {
         return false;
     }
     const auto nodeMask = queue->GetDesc().NodeMask;
+    DXGI_FORMAT activeDepthFormat = DXGI_FORMAT_UNKNOWN;
+    if (depthExtensionEnabled && depthSubmissionFormat != DXGI_FORMAT_UNKNOWN) {
+        if (depthBlit.Initialize(device.Get(), nodeMask, depthSubmissionFormat, static_cast<UINT>(copies.size()))) {
+            activeDepthFormat = depthSubmissionFormat;
+        } else {
+            Log("OpenXR depth blit pipeline failed to initialize; continuing color-only.");
+            depthSubmissionFormat = DXGI_FORMAT_UNKNOWN;
+        }
+    }
     if (!blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
                          width, height, static_cast<UINT>(copies.size())) ||
-        !curvedHud.Initialize(device.Get(), nodeMask, submissionFormat, static_cast<UINT>(copies.size()))) {
+        !curvedHud.Initialize(device.Get(), nodeMask, submissionFormat, static_cast<UINT>(copies.size()),
+                              activeDepthFormat)) {
         return false;
     }
     for (auto& copy : copies) {
@@ -187,10 +275,15 @@ void XrSession::Impl::DrainCopies() {
 }
 
 void XrSession::Impl::InvalidateSource() {
-    SetMode(Mode::None);
+    FinishFrame();
+    ClearHistory();
+    loggedStereo = false;
+    loggedDepthSubmission = false;
+    loggedSymmetricCrop = false;
     DrainCopies();
     for (auto& copy : copies) {
         copy.source.Reset();
+        copy.depthSource.Reset();
         copy.hudBlackSource.Reset();
         copy.hudGraySource.Reset();
     }
@@ -204,8 +297,13 @@ void XrSession::Impl::ReleaseStereoSwapchains() {
         for (auto& eye : pair.eyes) {
             DestroySwapchain(eye);
         }
+        for (auto& depthEye : pair.depthEyes) {
+            DestroySwapchain(depthEye);
+        }
+        pair.hasDepth = false;
     }
     swapchainsReady = false;
+    depthSwapchainsReady = false;
 }
 
 void XrSession::Impl::ReleaseSubmission() {
@@ -214,6 +312,7 @@ void XrSession::Impl::ReleaseSubmission() {
     DestroySwapchain(menuSwapchain);
     submissionFormat = DXGI_FORMAT_UNKNOWN;
     blitSourceView = DXGI_FORMAT_UNKNOWN;
+    depthSubmissionFormat = DXGI_FORMAT_UNKNOWN;
     directCopyCompatible = false;
     canSubmit = false;
 }
@@ -222,16 +321,17 @@ void XrSession::Impl::ReleaseCopyCommands() {
     InvalidateSource();
     copies = {};
     blit = {};
+    depthBlit = {};
     curvedHud = {};
     fence.Reset();
     lastFence = 0;
     signalFailed = false;
     copyCommandsReady = false;
     loggedStereo = false;
+    loggedDepthSubmission = false;
     loggedSymmetricCrop = false;
     loggedCurvedHud = false;
     loggedMenu = false;
-    loggedCopiedEyes = 0;
     warnedSource = false;
 }
 
@@ -261,6 +361,7 @@ std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() 
     for (auto& copy : copies) {
         if (copy.fenceValue <= completed) {
             copy.source.Reset();
+            copy.depthSource.Reset();
             copy.hudBlackSource.Reset();
             copy.hudGraySource.Reset();
             if (count < ready.size()) {
@@ -289,9 +390,14 @@ void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
     commands->ResourceBarrier(count, transitions.data());
 }
 
-bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* source,
+bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination,
+                                ID3D12Resource* depthDestination, ID3D12Resource* source,
                                 D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                                const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw) {
+                                const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw,
+                                const DepthDrawArgs* depthDraw, bool* outDepthCopied) {
+    if (outDepthCopied) {
+        *outDepthCopied = false;
+    }
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
@@ -311,6 +417,16 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         }
     }
 
+    ID3D12Resource* retainedDepth = nullptr;
+    bool depthCopied = false;
+    if (depthDestination && depthDraw && depthDraw->resource) {
+        if (depthBlit.Record(commands.list.Get(), commandSlot, depthDestination, depthDraw->resource,
+                             depthDraw->state, depthDraw->uvRect)) {
+            retainedDepth = depthDraw->resource;
+            depthCopied = true;
+        }
+    }
+
     ID3D12Resource* retainedHudBlack = nullptr;
     ID3D12Resource* retainedHudGray = nullptr;
     if (hudDraw && hudDraw->blackResource && hudDraw->grayResource) {
@@ -318,7 +434,10 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         if (curvedHud.Record(commands.list.Get(), commandSlot, destination,
                              hudDraw->blackResource, hudDraw->blackState,
                              hudDraw->grayResource, hudDraw->grayState,
-                             hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex, hudParams)) {
+                             hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex, hudParams,
+                             depthCopied ? depthDestination : nullptr,
+                             depthCopied ? depthDraw->nearZ : 0.05f,
+                             depthCopied ? depthDraw->farZ : 100.0f)) {
             retainedHudBlack = hudDraw->blackResource;
             retainedHudGray = hudDraw->grayResource;
             if (!loggedCurvedHud) {
@@ -343,6 +462,7 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     }
 
     commands.source = source;
+    commands.depthSource = retainedDepth;
     commands.hudBlackSource = retainedHudBlack;
     commands.hudGraySource = retainedHudGray;
     ID3D12CommandList* list = commands.list.Get();
@@ -364,15 +484,20 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
             return false;
         }
         commands.source.Reset();
+        commands.depthSource.Reset();
         commands.hudBlackSource.Reset();
         commands.hudGraySource.Reset();
+    }
+    if (outDepthCopied) {
+        *outDepthCopied = depthCopied;
     }
     return true;
 }
 
-bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Resource* source,
-                              D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect,
-                              const HudDrawArgs* hudDraw) {
+bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, Swapchain* depthEye,
+                              ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
+                              const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw,
+                              const DepthDrawArgs* depthDraw, bool* outDepthCopied) {
     const auto desc = source->GetDesc();
     if (!HasAcceptedEyeDimensions(desc, eye.extent, width, height) || !CompatibleColorFormat(desc.Format, format)) {
         if (!warnedSource) {
@@ -381,12 +506,18 @@ bool XrSession::Impl::CopyEye(CopyCommands& commands, Swapchain& eye, ID3D12Reso
         }
         return false;
     }
-    return CopySwapchainImage(commands, eye, source, sourceState, CopySourceLifetime::Retained, uvRect, hudDraw);
+    return CopySwapchainImage(commands, eye, depthEye, source, sourceState, CopySourceLifetime::Retained,
+                              uvRect, hudDraw, depthDraw, outDepthCopied);
 }
 
-bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, ID3D12Resource* source,
-                                         D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                                         const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw) {
+bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swapchain, Swapchain* depthSwapchain,
+                                         ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
+                                         CopySourceLifetime lifetime, const XrBlitUvRect& uvRect,
+                                         const HudDrawArgs* hudDraw, const DepthDrawArgs* depthDraw,
+                                         bool* outDepthCopied) {
+    if (outDepthCopied) {
+        *outDepthCopied = false;
+    }
     if (!swapchain.acquired) {
         XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         std::uint32_t index{};
@@ -406,20 +537,60 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
         return false;
     }
 
+    ID3D12Resource* depthTarget = nullptr;
+    bool depthWaited = false;
+    if (depthSwapchain && depthSwapchain->handle != XR_NULL_HANDLE && depthDraw && depthDraw->resource) {
+        bool acquiredOk = depthSwapchain->acquired.has_value();
+        if (!acquiredOk) {
+            XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            std::uint32_t dIndex{};
+            if (CheckSession(xrAcquireSwapchainImage(depthSwapchain->handle, &acquire, &dIndex),
+                             "xrAcquireSwapchainImage(depth)")) {
+                depthSwapchain->acquired = dIndex;
+                acquiredOk = true;
+            }
+        }
+        if (acquiredOk) {
+            const auto dWait = xrWaitSwapchainImage(depthSwapchain->handle, &wait);
+            if (dWait == XR_SUCCESS) {
+                depthWaited = true;
+                const auto dIndex = *depthSwapchain->acquired;
+                if (dIndex < depthSwapchain->images.size()) {
+                    depthTarget = depthSwapchain->images[dIndex].texture;
+                }
+            } else if (dWait != XR_TIMEOUT_EXPIRED) {
+                CheckSession(dWait, "xrWaitSwapchainImage(depth)");
+            }
+        }
+    }
+
     const auto index = *swapchain.acquired;
     const bool validIndex = index < swapchain.images.size();
     if (!validIndex) {
         Log("The OpenXR runtime acquired an unknown swapchain image index.");
         reopen = true;
     }
-    const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, source, sourceState,
-                                                lifetime, uvRect, hudDraw);
+    bool depthCopied = false;
+    const bool copied = validIndex && CopyImage(commands, swapchain.images[index].texture, depthTarget,
+                                                source, sourceState, lifetime, uvRect, hudDraw,
+                                                depthTarget ? depthDraw : nullptr, &depthCopied);
+    if (depthWaited) {
+        XrSwapchainImageReleaseInfo depthRelease{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        if (!CheckSession(xrReleaseSwapchainImage(depthSwapchain->handle, &depthRelease),
+                          "xrReleaseSwapchainImage(depth)")) {
+            depthCopied = false;
+        }
+        depthSwapchain->acquired.reset();
+    }
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (!CheckSession(xrReleaseSwapchainImage(swapchain.handle, &release), "xrReleaseSwapchainImage")) {
         reopen = true;
         return false;
     }
     swapchain.acquired.reset();
+    if (outDepthCopied) {
+        *outDepthCopied = copied && depthCopied;
+    }
     return copied;
 }
 
@@ -443,7 +614,7 @@ bool XrSession::Impl::PrepareTransfer() {
 }
 
 bool XrSession::Impl::PrepareStereoSubmission() {
-    if (!frameBegun || (!pendingEye && !pendingStereo) || stereoAllocationFailed || !PrepareTransfer()) {
+    if (!frameBegun || !pendingStereo || stereoAllocationFailed || !PrepareTransfer()) {
         return false;
     }
     if (!swapchainsReady) {
@@ -518,40 +689,6 @@ bool XrSession::Impl::PrepareMenuSubmission() {
     return false;
 }
 
-void XrSession::Impl::EndFrame(ID3D12Resource* renderedEye, std::uint64_t present) {
-    if (!frameBegun || mode != Mode::Alternating) {
-        return;
-    }
-    const auto displayTime = frameState.predictedDisplayTime;
-    if (renderedEye && present != 0 && PrepareStereoSubmission()) {
-        const auto writePair = displayedPair ? 1 - *displayedPair : 0;
-        auto& pair = stereoPairs[writePair];
-        const auto eyeIndex = pendingEye->eye;
-        const bool followsLeft = incompletePair && present == incompletePair->present + 1;
-        auto* commands = eyeIndex == 0 || followsLeft ? GetReadyCopies()[0] : nullptr;
-        const auto uvRect = ComputeSymmetricFovUvRect(pendingEye->views[eyeIndex].fov);
-        if (commands && CopyEye(*commands, pair.eyes[eyeIndex], renderedEye, D3D12_RESOURCE_STATE_PRESENT, uvRect)) {
-            const auto eyeBit = 1U << eyeIndex;
-            if ((loggedCopiedEyes & eyeBit) == 0) {
-                loggedCopiedEyes |= eyeBit;
-                Log(eyeIndex == 0 ? "Copied a game-rendered left eye to OpenXR."
-                                  : "Copied a game-rendered right eye to OpenXR.");
-            }
-            if (eyeIndex == 0) {
-                incompletePair = IncompletePair{*pendingEye, displayTime, present};
-            } else {
-                pair.views = pendingEye->views;
-                pair.displayTime = incompletePair->displayTime;
-                displayedPair = writePair;
-            }
-        }
-    }
-    if (pendingEye && pendingEye->eye == 1) {
-        incompletePair.reset();
-    }
-    FinishFrame(pendingEye ? RecentPair(kMaxCachedAge) : nullptr);
-}
-
 bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
                                             const std::array<EyeRenderSource, 2>& sources) const {
     const auto epoch = sources[0].sceneEpoch;
@@ -605,6 +742,45 @@ bool XrSession::Impl::ValidateStereoSources(const StereoFrame& frame,
     return resources[0].Get() != resources[1].Get();
 }
 
+bool XrSession::Impl::ValidateStereoDepthSources(
+    const std::array<EyeDepthSource, 2>* depthSources) const {
+    if (!depthSources || !depthExtensionEnabled || !depthSwapchainsReady ||
+        depthSubmissionFormat == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    const auto boundQueue = ComIdentity(queue.Get());
+    const auto boundDevice = ComIdentity(device.Get());
+    if (!boundQueue || !boundDevice) {
+        return false;
+    }
+    std::array<ComPtr<IUnknown>, 2> ids;
+    for (std::size_t eye = 0; eye < depthSources->size(); ++eye) {
+        const auto& src = (*depthSources)[eye];
+        if (!src.resource || !src.producerQueue ||
+            !std::isfinite(src.nearZ) || !std::isfinite(src.farZ) ||
+            src.nearZ <= 0.0f || src.farZ <= src.nearZ ||
+            ComIdentity(src.producerQueue).Get() != boundQueue.Get()) {
+            return false;
+        }
+        const auto desc = src.resource->GetDesc();
+        if (!HasValidRenderDimensions(desc) ||
+            ResolveDepthSrvFormat(desc.Format) == DXGI_FORMAT_UNKNOWN ||
+            !SupportsStereoDepthSourceState(desc, src.sourceState)) {
+            return false;
+        }
+        ComPtr<ID3D12Device> resDevice;
+        if (FAILED(src.resource->GetDevice(IID_PPV_ARGS(resDevice.GetAddressOf()))) || !resDevice ||
+            ComIdentity(resDevice.Get()).Get() != boundDevice.Get()) {
+            return false;
+        }
+        ids[eye] = ComIdentity(src.resource);
+        if (!ids[eye]) {
+            return false;
+        }
+    }
+    return ids[0].Get() != ids[1].Get();
+}
+
 bool XrSession::Impl::ValidateHudOverlay(const HudOverlaySource* hudOverlay) const {
     if (!hudOverlay || !hudOverlay->blackResource || !hudOverlay->grayResource || !hudOverlay->producerQueue) {
         return false;
@@ -656,7 +832,8 @@ bool XrSession::Impl::HasUnchangedStereoFrame(const StereoFrame& frame) const {
 
 bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame& rendered,
                                      const std::array<EyeRenderSource, 2>& sources, bool repeatOnMissing,
-                                     const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor) {
+                                     const HudOverlaySource* hudOverlay, const XrPosef* hudAnchor,
+                                     const std::array<EyeDepthSource, 2>* depthSources) {
     if (!MatchesPendingStereoFrame(frame)) {
         return false;
     }
@@ -669,6 +846,8 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
     const auto writePair = displayedPair ? 1 - *displayedPair : 0;
     auto& pair = stereoPairs[writePair];
     bool copied = false;
+    bool depthCopied0 = false;
+    bool depthCopied1 = false;
     try {
         const bool validRendered = rendered.serial != 0 &&
                                    rendered.trackingOrigin == pendingStereo->trackingOrigin;
@@ -688,11 +867,24 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
                         hudOverlay->blackState, hudOverlay->grayState,
                         anchorPose, rendered.views, 1u};
             }
+            const bool useDepth = ValidateStereoDepthSources(depthSources);
+            DepthDrawArgs depth0{};
+            DepthDrawArgs depth1{};
+            if (useDepth) {
+                depth0 = {(*depthSources)[0].resource, (*depthSources)[0].sourceState,
+                          ComposeDepthUvRect((*depthSources)[0].activeUvRect, uv0),
+                          (*depthSources)[0].nearZ, (*depthSources)[0].farZ};
+                depth1 = {(*depthSources)[1].resource, (*depthSources)[1].sourceState,
+                          ComposeDepthUvRect((*depthSources)[1].activeUvRect, uv1),
+                          (*depthSources)[1].nearZ, (*depthSources)[1].farZ};
+            }
             copied = commands[1] &&
-                     CopyEye(*commands[0], pair.eyes[0], sources[0].resource, sources[0].sourceState, uv0,
-                             useHud ? &hud0 : nullptr) &&
-                     CopyEye(*commands[1], pair.eyes[1], sources[1].resource, sources[1].sourceState, uv1,
-                             useHud ? &hud1 : nullptr);
+                     CopyEye(*commands[0], pair.eyes[0], useDepth ? &pair.depthEyes[0] : nullptr,
+                             sources[0].resource, sources[0].sourceState, uv0,
+                             useHud ? &hud0 : nullptr, useDepth ? &depth0 : nullptr, &depthCopied0) &&
+                     CopyEye(*commands[1], pair.eyes[1], useDepth ? &pair.depthEyes[1] : nullptr,
+                             sources[1].resource, sources[1].sourceState, uv1,
+                             useHud ? &hud1 : nullptr, useDepth ? &depth1 : nullptr, &depthCopied1);
             if (copied && !loggedSymmetricCrop) {
                 loggedSymmetricCrop = true;
                 char message[192]{};
@@ -713,6 +905,11 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
     }
 
     pair.views = rendered.views;
+    pair.hasDepth = depthCopied0 && depthCopied1 && depthSources != nullptr;
+    if (pair.hasDepth) {
+        pair.depthNearZ = {(*depthSources)[0].nearZ, (*depthSources)[1].nearZ};
+        pair.depthFarZ = {(*depthSources)[0].farZ, (*depthSources)[1].farZ};
+    }
     pair.displayTime = pendingStereo->predictedDisplayTime;
     if (!FinishFrame(&pair)) {
         return false;
@@ -743,7 +940,7 @@ bool XrSession::Impl::EndMenuFrame(const StereoFrame& frame, ID3D12Resource* pre
                 SUCCEEDED(presentedMenu->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()))) && resourceDevice &&
                 boundDevice && ComIdentity(resourceDevice.Get()).Get() == boundDevice.Get() && PrepareMenuSubmission()) {
                 auto* commands = GetReadyCopies()[0];
-                copied = commands && CopySwapchainImage(*commands, menuSwapchain, presentedMenu,
+                copied = commands && CopySwapchainImage(*commands, menuSwapchain, nullptr, presentedMenu,
                                                          D3D12_RESOURCE_STATE_PRESENT, CopySourceLifetime::Borrowed);
             }
         }

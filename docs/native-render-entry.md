@@ -119,8 +119,6 @@ python tools/prepare_geometry_eye.py --output build/unpacked/geometry-bindings.j
 
 ## 已实现并验证的提交端
 
-`XrSession::BeginStereoFrame/EndStereoFrame` 接受两张由引擎生成的眼图。验证同一采样令牌、原始姿态/FOV、同一非零场景标识、眼序、资源/设备/队列、尺寸格式与输入状态。两眼全部复制成功才发布。复制前预留两个可用命令槽；任一失败结束为零层。API 的场景标识由真正的生成器提供，此 API 不自行证明世界状态一致。
+`XrSession::BeginStereoFrame/EndStereoFrame` 接受两张由引擎在同一帧内生成的立体眼图。提交前严格验证同一采样令牌、原始姿态/FOV、同一非零场景标识、眼序、资源/设备/队列、尺寸格式与输入状态；两眼全部复制成功才发布，复制前预留两个可用命令槽，任一失败均以零层结束帧。
 
-`tests/xr_stereo_pair_test.cpp` 直接链接生产实现，以模拟 OpenXR 和 D3D12 WARP 检查成功、拒绝错帧/错姿态/错资源、部分失败恢复、命令槽不足、缩放路径、帧生命周期，以及 AFR 原始采样年龄。2026-11-16 一次完整执行通过，没有读取像素、截图、启动游戏或真实 OpenXR。Windows D3D12 调试层不可用，该项明确跳过，不能宣称调试层验证通过。
-
-游戏适配器目前仍调用 AFR 路径。新增 API 的通过不代表游戏已经生成同帧双眼。
+`tests/xr_stereo_pair_test.cpp` 与 `tests/xr_curved_hud_test.cpp` 直接链接生产实现，通过模拟 OpenXR 与 D3D12 WARP 覆盖同帧双眼提交、错帧/错姿态/错资源拒绝、部分失败回滚、6 槽拷贝容量耗尽与恢复、缩放路径、菜单 Quad 切换、帧生命周期平衡，以及 4:3 弧面 HUD 抠图与全视场淡入淡出验证。

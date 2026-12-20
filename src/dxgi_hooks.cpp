@@ -180,14 +180,12 @@ struct SwapChainHooks {
 SwapChainHooks g_nativeHooks;
 SwapChainHooks g_factoryHooks;
 
-#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 struct ResizeHooks {
     Hook<ResizeBuffers> resizeBuffers;
     Hook<ResizeBuffers1> resizeBuffers1;
 };
 ResizeHooks g_proxyResizes[2];
 std::atomic<IDXGISwapChain3*> g_katanaGameChain{};
-#endif
 
 template <bool Native>
 SwapChainHooks& ChainHooks() noexcept {
@@ -272,12 +270,10 @@ bool NotifyResize(IDXGISwapChain* chain) noexcept {
     if (FAILED(chain->QueryInterface(IID_PPV_ARGS(chain3.GetAddressOf())))) {
         return false;
     }
-#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
     if (chain3.Get() == g_katanaGameChain.load(std::memory_order_acquire)) {
         OnGameResize(chain3.Get());
         return true;
     }
-#endif
     if (!GetTrackedQueue(chain) && !IsDesktopChain(chain3.Get())) {
         return false;
     }
@@ -388,7 +384,6 @@ bool InstallChainHooks(IDXGISwapChain3* chain) noexcept {
     return present && present1 && resize && resize1;
 }
 
-#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 template <std::size_t Slot>
 HRESULT STDMETHODCALLTYPE OnProxyResize(
     IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
@@ -422,7 +417,6 @@ bool InstallResizeMethod(void* target, Hook<Function> SwapChainHooks::*nativeMet
     return (g_proxyResizes[0].*proxyMethod).InstallLocked(target, first) ||
            (g_proxyResizes[1].*proxyMethod).InstallLocked(target, second);
 }
-#endif
 
 bool TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND window) noexcept {
     if (!IsGameWindow(window) || device == nullptr || chain == nullptr) {
@@ -649,7 +643,6 @@ bool AttachNativePresentation(CreateFactory createFactory) noexcept {
 
 } // namespace
 
-#ifdef DWORIGINSVR_KATANA_PRESENT_SOURCE
 bool TrackKatanaSwapchainResize(IDXGISwapChain3* chain) noexcept {
     const InstallLock lock;
     if (!InstallResizeMethod<ResizeBuffers>(MethodAddress(chain, kResizeBuffersSlot), &SwapChainHooks::resizeBuffers,
@@ -667,7 +660,6 @@ bool TrackKatanaSwapchainResize(IDXGISwapChain3* chain) noexcept {
     g_katanaGameChain.store(chain, std::memory_order_release);
     return true;
 }
-#endif
 
 bool InstallKatanaQueueHandoff(HMODULE game) noexcept {
     if (game == nullptr || game != GetModuleHandleW(nullptr)) {

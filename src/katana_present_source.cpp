@@ -22,12 +22,10 @@ constexpr std::size_t kPresentFunction = 0x21fcd70;
 constexpr std::size_t kTargetRecord = 0x21fd069;
 constexpr std::size_t kExecuteQueueLoad = 0x22554da;
 constexpr std::size_t kExecuteCall = 0x22554e8;
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 constexpr std::size_t kPostSignal = 0x225550a;
 constexpr std::uint8_t kPostSignalBytes[]{
     0x48, 0x8b, 0x05, 0xef, 0x62, 0x96, 0x01, 0x80, 0x78, 0x12, 0x00,
 };
-#endif
 constexpr std::size_t kGameSubmitCall = 0x21fd147;
 constexpr std::size_t kPresentCallSetup = 0x21fd22f;
 constexpr std::size_t kPresentCall = 0x21fd235;
@@ -82,9 +80,7 @@ struct SourceHooks {
     SafetyHookMid entry;
     SafetyHookMid record;
     SafetyHookMid execute;
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     SafetyHookMid postSignal;
-#endif
     SafetyHookMid present;
 };
 
@@ -101,11 +97,9 @@ enum class Report : std::uint32_t {
 
 std::atomic<bool> ready{false};
 std::atomic<std::uint32_t> reported{0};
-std::atomic<std::uint64_t> gamePresents{0};
 std::uintptr_t submitReturn = 0;
 thread_local PresentScope capture;
 std::atomic<bool> streamlineRetained{false};
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 struct SubmittedList {
     ID3D12CommandQueue* queue{};
     ID3D12CommandList* list{};
@@ -115,7 +109,6 @@ struct SubmittedList {
 
 std::atomic<KatanaSubmissionObserver> submissionObserver{};
 thread_local SubmittedList submittedList;
-#endif
 
 void ReportOnce(Report reason, const char* message) noexcept {
     const auto bit = static_cast<std::uint32_t>(reason);
@@ -171,14 +164,12 @@ void CaptureExactSubmission(SafetyHookContext& context) noexcept {
     if (!ready.load(std::memory_order_acquire)) {
         return;
     }
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     submittedList = {};
     if (submissionObserver.load(std::memory_order_acquire) && context.r14 && context.rcx &&
         context.r8 && static_cast<UINT>(context.rdx) == 1) {
         submittedList = {reinterpret_cast<ID3D12CommandQueue*>(context.rcx),
                          Read<ID3D12CommandList*>(context.r8), context.r14, context.rsp};
     }
-#endif
     if (capture.source == nullptr ||
         capture.finishingList == nullptr || context.rcx == 0 || context.r8 == 0 ||
         static_cast<UINT>(context.rdx) != 1 || context.r14 != capture.renderer + kRendererSubmitContext ||
@@ -240,7 +231,6 @@ ComPtr<ID3D12CommandQueue> ResolveDirectQueue(ID3D12CommandQueue* submitted) noe
     return queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT ? queue : nullptr;
 }
 
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 void ObserveSubmittedList(SafetyHookContext& context) noexcept {
     const auto submission = std::exchange(submittedList, {});
     const auto observer = submissionObserver.load(std::memory_order_acquire);
@@ -254,7 +244,6 @@ void ObserveSubmittedList(SafetyHookContext& context) noexcept {
         observer(queue.Get(), submission.list);
     }
 }
-#endif
 
 void ObserveGamePresent(SafetyHookContext& context) noexcept {
     if (!ready.load(std::memory_order_acquire) || !SameFrame(context)) {
@@ -266,8 +255,6 @@ void ObserveGamePresent(SafetyHookContext& context) noexcept {
     if ((static_cast<UINT>(context.r8) & DXGI_PRESENT_TEST) != 0) {
         return;
     }
-    // A frame that fails verification still advances the camera timeline.
-    const auto present = gamePresents.fetch_add(1, std::memory_order_relaxed) + 1;
     if (frame.source == nullptr || frame.sourceState == nullptr ||
         *frame.sourceState != D3D12_RESOURCE_STATE_PRESENT) {
         ReportOnce(Report::MissingSource, "Katana game Present did not have a verified render target in PRESENT.");
@@ -300,7 +287,7 @@ void ObserveGamePresent(SafetyHookContext& context) noexcept {
     }
 
     ReportOnce(Report::Accepted, "Verified Katana's game-facing render buffer and exact submitted DIRECT queue.");
-    OnKatanaGameFrame(chain.Get(), queue.Get(), source.Get(), present);
+    OnKatanaGameFrame(chain.Get(), queue.Get(), source.Get());
 }
 
 }
@@ -310,12 +297,10 @@ bool InstallKatanaPresentSource(HMODULE game) noexcept {
         return false;
     }
     auto* image = reinterpret_cast<std::byte*>(game);
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
     if (!Matches(image, kPostSignal, kPostSignalBytes)) {
         Log("Katana command submission observation skipped due to different queue instructions.");
         return false;
     }
-#endif
     if (!Matches(image, kPresentFunction, kEntryBytes) ||
         !Matches(image, kTargetRecord, kRecordBytes) ||
         !Matches(image, 0x21fd085, kTransitionListBytes) ||
@@ -332,12 +317,10 @@ bool InstallKatanaPresentSource(HMODULE game) noexcept {
         hooks->entry = safetyhook::create_mid(image + kPresentFunction, &BeginPresentScope);
         hooks->record = safetyhook::create_mid(image + kTargetRecord, &CaptureTargetRecord);
         hooks->execute = safetyhook::create_mid(image + kExecuteCall, &CaptureExactSubmission);
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
         hooks->postSignal = safetyhook::create_mid(image + kPostSignal, &ObserveSubmittedList);
         if (!hooks->postSignal) {
             return false;
         }
-#endif
         hooks->present = safetyhook::create_mid(image + kPresentCall, &ObserveGamePresent);
         if (!hooks->entry || !hooks->record || !hooks->execute || !hooks->present) {
             Log("Unable to install all exact Katana game-present source hooks.");
@@ -354,10 +337,8 @@ bool InstallKatanaPresentSource(HMODULE game) noexcept {
     }
 }
 
-#ifdef DWORIGINSVR_NATIVE_STEREO_DEVELOPMENT
 void SetKatanaSubmissionObserver(KatanaSubmissionObserver observer) noexcept {
     submissionObserver.store(observer, std::memory_order_release);
 }
-#endif
 
 }

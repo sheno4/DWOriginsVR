@@ -15,6 +15,8 @@
 namespace dwvr {
 namespace {
 
+constexpr auto kStereoHandoffDeadline = std::chrono::milliseconds(90);
+
 void UpdateLeveledAnchor(std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin,
                          const XrPosef& head, std::uint64_t trackingOrigin) noexcept {
     anchor = LevelXrAnchorPose(head);
@@ -60,8 +62,9 @@ void NativeStereoCoordinator::SelectScene(const void* scene, XrSession& xr, std:
 
 bool NativeStereoCoordinator::TrySupplyViews(const void* scene, bool configured, XrSession& xr,
                                              std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin) {
+    const auto presentation = InspectKatanaPresentationState(game_);
     if (!stereoReady_ || !stereoActive_ || !configured || !scene || scene != nativeScene_ ||
-        !anchor || IsKatanaFullScreenMenu(game_)) {
+        !anchor || presentation.UseMenuQuad()) {
         return false;
     }
     if (HasPendingKatanaNativeViews()) {
@@ -71,9 +74,7 @@ bool NativeStereoCoordinator::TrySupplyViews(const void* scene, bool configured,
     if (!next) {
         return false;
     }
-    if (anchorOrigin != next->trackingOrigin) {
-        UpdateLeveledAnchor(anchor, anchorOrigin, next->head, next->trackingOrigin);
-    }
+    SyncUnifiedAnchor(anchor, anchorOrigin, next->head, next->trackingOrigin, presentation);
     return IssueRequestLocked(*next, anchor);
 }
 
@@ -101,12 +102,10 @@ std::optional<KatanaNativeViewPair> NativeStereoCoordinator::ClaimViews(const Ka
     }
     // Immediately queue the next pipelined stereo request so CPU frame K+1
     // never runs as a wasted mono frame while frame K is decoding/presenting.
-    if (!HasPendingKatanaNativeViews()) {
+    const auto presentation = InspectKatanaPresentationState(game_);
+    if (!HasPendingKatanaNativeViews() && !presentation.UseMenuQuad()) {
         if (auto next = xr.SampleNextStereoViews()) {
-            if (anchorOrigin != next->trackingOrigin) {
-                anchor = next->head;
-                anchorOrigin = next->trackingOrigin;
-            }
+            SyncUnifiedAnchor(anchor, anchorOrigin, next->head, next->trackingOrigin, presentation);
             IssueRequestLocked(*next, anchor);
         }
     }
@@ -116,6 +115,7 @@ std::optional<KatanaNativeViewPair> NativeStereoCoordinator::ClaimViews(const Ka
 bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
                                           const std::array<KatanaEyeOutput, 2>& outputs,
                                           const std::array<KatanaEyeOutput, 2>& hud,
+                                          const std::array<KatanaEyeDepthOutput, 2>& depth,
                                           ID3D12CommandQueue* queue) {
     auto* claimed = FindClaimedPairLocked(pair);
     if (!claimed || !queue || outputs[0].queue != queue || outputs[1].queue != queue ||
@@ -134,6 +134,17 @@ bool NativeStereoCoordinator::PublishEyes(const KatanaNativeViewPair& pair,
         hud[0].texture != hud[1].texture) {
         ready.hud[0] = {hud[0].texture, hud[0].state, hud[0].subresource};
         ready.hud[1] = {hud[1].texture, hud[1].state, hud[1].subresource};
+    }
+    if (depth[0].texture && depth[1].texture && depth[0].queue == queue && depth[1].queue == queue &&
+        depth[0].texture != depth[1].texture &&
+        std::isfinite(depth[0].nearZ) && std::isfinite(depth[0].farZ) && depth[0].nearZ > 0.0f &&
+        depth[0].farZ > depth[0].nearZ &&
+        std::isfinite(depth[1].nearZ) && std::isfinite(depth[1].farZ) && depth[1].nearZ > 0.0f &&
+        depth[1].farZ > depth[1].nearZ) {
+        for (std::size_t eye = 0; eye < depth.size(); ++eye) {
+            ready.depth[eye] = {depth[eye].texture, depth[eye].state, depth[eye].nearZ, depth[eye].farZ,
+                                depth[eye].activeUvRect};
+        }
     }
     for (auto& slot : claimedPairs_) {
         if (slot && slot->pair == pair) {
@@ -256,89 +267,103 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
     nextNativeHealthLog_ = now + std::chrono::seconds(10);
     const auto viewStats = GetKatanaNativeViewStats();
     const auto dlssStats = GetKatanaDlssStats();
-    char message[288]{};
+    char message[704]{};
     sprintf_s(message,
-              "Katana stereo health (total): submitted=%llu missedHandoff=%llu missedColor=%llu "
-              "jobsReady=%llu unculled=%llu jobsMissed=%llu monoSkipped=%llu pkgMissing=%llu "
-              "dlss=%llu/%llu dlssgOff=%u.",
-              nativeSubmitted_, nativeMissedHandoff_, nativeMissedColor_, viewStats.pairsReady,
-              viewStats.pairsUnculled, viewStats.pairsMissedHandoff, viewStats.monoSkippedRight,
-              viewStats.packagesMissing, dlssStats.leftEvaluations, dlssStats.rightEvaluations,
-              static_cast<unsigned>(dlssStats.frameGenForcedOff));
+              "Katana stereo health (total): submitted=%llu depth=%llu missedHandoff=%llu missedColor=%llu hudHeld=%llu "
+              "menuFallback=%llu jobsReady=%llu unculled=%llu jobsMissed=%llu monoSkipped=%llu pkgMissing=%llu "
+              "dlss=%llu/%llu dlssgOff=%u tokenFix=%llu extentFix=%llu resets=%llu/%llu jitterReuse=%llu.",
+              nativeSubmitted_, nativeDepthSubmitted_, nativeMissedHandoff_, nativeMissedColor_, nativeHudHeld_,
+              stereoFallbacksToMenu_, viewStats.pairsReady, viewStats.pairsUnculled,
+              viewStats.pairsMissedHandoff, viewStats.monoSkippedRight, viewStats.packagesMissing,
+              dlssStats.leftEvaluations, dlssStats.rightEvaluations,
+              static_cast<unsigned>(dlssStats.frameGenForcedOff), dlssStats.tokenCorrections,
+              dlssStats.extentCorrections, dlssStats.resets[0], dlssStats.resets[1], dlssStats.jitterReuses);
     Log(message);
 }
 
-void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQueue* queue, XrSession& xr,
-                                      std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin) {
-    const auto now = Clock::now();
-    if (!stereoReady_ || !nativeScene_ || IsKatanaFullScreenMenu(game_)) {
-        if (nativeFrame_) {
-            CancelCapture();
-            const auto frame = *nativeFrame_;
-            nativeFrame_.reset();
-            if (!anchor || anchorOrigin != frame.trackingOrigin) {
-                UpdateLeveledAnchor(anchor, anchorOrigin, frame.head, frame.trackingOrigin);
-            }
-            xr.EndMenuFrame(frame, backbuffer, anchor ? &*anchor : nullptr);
-        } else if (const auto frame = xr.BeginStereoFrame()) {
-            if (!anchor || anchorOrigin != frame->trackingOrigin) {
-                UpdateLeveledAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin);
-            }
-            xr.EndMenuFrame(*frame, backbuffer, anchor ? &*anchor : nullptr);
-        }
-        return;
+bool NativeStereoCoordinator::SubmitReadyStereoFrame(const StereoFrame& presentFrame,
+                                                     const ReadyNativeOutput& ready,
+                                                     ID3D12CommandQueue* queue, XrSession& xr,
+                                                     const std::optional<XrPosef>& anchor) {
+    ++nativeSubmitted_;
+    std::array<EyeRenderSource, 2> sources{};
+    for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
+        const auto& output = ready.eyes[eye];
+        sources[eye] = {output.texture.Get(), output.state, output.subresource, queue,
+                        ready.pair.sceneEpoch, ready.frame.serial, eye};
     }
-    if (nativeFrame_) {
-        auto ready = PopNewestReadyOutputLocked();
-        // The next Present can precede the render worker's consumption
-        // of a newly built package. Keep its sample open through that
-        // handoff, up to a bounded deadline if the game stops producing.
-        if (!ready && now < nativeFrameDeadline_) {
-            return;
-        }
-        std::array<EyeRenderSource, 2> sources{};
-        if (ready) {
-            ++nativeSubmitted_;
-            for (std::uint32_t eye = 0; eye < sources.size(); ++eye) {
-                const auto& output = ready->eyes[eye];
-                sources[eye] = {output.texture.Get(), output.state, output.subresource, queue,
-                                ready->pair.sceneEpoch, ready->frame.serial, eye};
-            }
-            const bool hasHud = ready->hud[0].texture && ready->hud[1].texture;
-            const HudOverlaySource hudOverlay{
-                hasHud ? ready->hud[0].texture.Get() : nullptr,
-                hasHud ? ready->hud[1].texture.Get() : nullptr,
-                ready->hud[0].state,
-                ready->hud[1].state,
-                hasHud ? queue : nullptr,
-            };
-            const XrPosef* hudAnchor = ready->pair.hasPose ? &ready->pair.anchor : (anchor ? &*anchor : nullptr);
-            xr.EndStereoFrame(*nativeFrame_, ready->frame, sources, nativeScene_ != nullptr,
-                              hasHud ? &hudOverlay : nullptr, hudAnchor);
-        } else {
-            const bool hadClaimed = HasAnyClaimedPairLocked();
-            if (hadClaimed) {
-                ++nativeMissedColor_;
-            } else {
-                ++nativeMissedHandoff_;
-            }
-            if (nativeScene_ && !loggedNativeDeadline_) {
-                loggedNativeDeadline_ = true;
-                Log(hadClaimed ? "Katana eye color submission missed its frame deadline."
-                               : "Katana eye view handoff missed its frame deadline.");
-            }
-            xr.EndStereoFrame(*nativeFrame_, *nativeFrame_, {}, nativeScene_ != nullptr);
-        }
-        nativeFrame_.reset();
-        MaybeLogHealth(now, false);
+    const bool hasFreshHud = ready.hud[0].texture && ready.hud[1].texture;
+    const std::array<NativeEye, 2>* activeHud = nullptr;
+    if (hasFreshHud) {
+        lastValidHud_ = {ready.pair.scene, queue, ready.hud, 0u};
+        activeHud = &ready.hud;
+    } else if (lastValidHud_.scene == ready.pair.scene &&
+               lastValidHud_.queue == queue &&
+               lastValidHud_.hud[0].texture && lastValidHud_.hud[1].texture &&
+               lastValidHud_.staleFrames < 4u) {
+        ++lastValidHud_.staleFrames;
+        ++nativeHudHeld_;
+        activeHud = &lastValidHud_.hud;
+    } else {
+        lastValidHud_ = {};
     }
+    const bool hasHud = activeHud != nullptr;
+    const HudOverlaySource hudOverlay{
+        hasHud ? (*activeHud)[0].texture.Get() : nullptr,
+        hasHud ? (*activeHud)[1].texture.Get() : nullptr,
+        hasHud ? (*activeHud)[0].state : D3D12_RESOURCE_STATE_COMMON,
+        hasHud ? (*activeHud)[1].state : D3D12_RESOURCE_STATE_COMMON,
+        hasHud ? queue : nullptr,
+    };
+    const bool hasDepth = ready.depth[0].texture && ready.depth[1].texture;
+    std::array<EyeDepthSource, 2> depthSources{};
+    if (hasDepth) {
+        ++nativeDepthSubmitted_;
+        for (std::size_t eye = 0; eye < depthSources.size(); ++eye) {
+            const auto& eyeDepth = ready.depth[eye];
+            depthSources[eye] = {eyeDepth.texture.Get(), eyeDepth.state, queue, eyeDepth.nearZ,
+                                 eyeDepth.farZ, eyeDepth.activeUvRect};
+        }
+    }
+    const XrPosef* hudAnchor = ready.pair.hasPose ? &ready.pair.anchor : (anchor ? &*anchor : nullptr);
+    return xr.EndStereoFrame(presentFrame, ready.frame, sources, nativeScene_ != nullptr,
+                             hasHud ? &hudOverlay : nullptr, hudAnchor,
+                             hasDepth ? &depthSources : nullptr);
+}
+
+bool NativeStereoCoordinator::SyncUnifiedAnchor(std::optional<XrPosef>& anchor,
+                                                std::uint64_t& anchorOrigin, const XrPosef& head,
+                                                std::uint64_t trackingOrigin,
+                                                const KatanaPresentationState& presentation) noexcept {
+    if (IsKatanaBootOrResetState(presentation.topStateVtable)) {
+        pendingBootRecenter_ = true;
+    }
+    const AnchorRecenterInput decision{
+        anchor.has_value(),
+        anchor.has_value() && anchorOrigin != trackingOrigin,
+        pendingBootRecenter_,
+        presentation,
+    };
+    const bool recentered = ShouldRecenterUnifiedAnchor(decision);
+    if (recentered) {
+        UpdateLeveledAnchor(anchor, anchorOrigin, head, trackingOrigin);
+    }
+    if (pendingBootRecenter_ && !IsKatanaBootOrResetState(presentation.topStateVtable) &&
+        !presentation.IsLoadingOrMovie() && !presentation.opaqueFade &&
+        (presentation.topStateVtable == kKatanaTitleStateVtableRva || !presentation.UseMenuQuad())) {
+        pendingBootRecenter_ = false;
+    }
+    return recentered;
+}
+
+void NativeStereoCoordinator::BeginNextStereoFrame(XrSession& xr, std::optional<XrPosef>& anchor,
+                                                   std::uint64_t& anchorOrigin,
+                                                   const KatanaPresentationState& presentation) {
     auto frame = xr.BeginStereoFrame();
     if (!frame) {
         return;
     }
-    if (!anchor || anchorOrigin != frame->trackingOrigin) {
-        UpdateLeveledAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin);
-    }
+    SyncUnifiedAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin, presentation);
     if (!xr.PrepareStereoSubmission()) {
         xr.EndStereoFrame(*frame, {});
         return;
@@ -349,18 +374,146 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
         return;
     }
     nativeFrame_ = frame;
-    // Allow up to 120ms for heavy stereo scenes and scene transitions to
-    // complete their view job + GPU color copy handoff before dropping.
-    nativeFrameDeadline_ = Clock::now() + std::chrono::milliseconds(120);
+    nativeFrameDeadline_ = Clock::now() + kStereoHandoffDeadline;
+}
+
+void NativeStereoCoordinator::PresentMenuFrame(const StereoFrame& frame, ID3D12Resource* backbuffer,
+                                               XrSession& xr, std::optional<XrPosef>& anchor,
+                                               std::uint64_t& anchorOrigin,
+                                               const KatanaPresentationState& presentation) {
+    SyncUnifiedAnchor(anchor, anchorOrigin, frame.head, frame.trackingOrigin, presentation);
+    xr.EndMenuFrame(frame, backbuffer, anchor ? &*anchor : nullptr);
+}
+
+void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQueue* queue, XrSession& xr,
+                                      std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin) {
+    const auto now = Clock::now();
+    const auto presentation = InspectKatanaPresentationState(game_);
+    if (!stereoReady_ || !nativeScene_ || presentation.UseMenuQuad()) {
+        lastValidHud_ = {};
+        consecutiveMissedStereo_ = 0;
+        stereoWarmup_ = true;
+        if (nativeFrame_) {
+            CancelCapture();
+            const auto frame = *nativeFrame_;
+            nativeFrame_.reset();
+            PresentMenuFrame(frame, backbuffer, xr, anchor, anchorOrigin, presentation);
+        } else {
+            if (stereoActive_ || HasAnyClaimedPairLocked() || readyOutputs_[0] || readyOutputs_[1]) {
+                CancelCapture();
+            }
+            if (const auto frame = xr.BeginStereoFrame()) {
+                PresentMenuFrame(*frame, backbuffer, xr, anchor, anchorOrigin, presentation);
+            }
+        }
+        return;
+    }
+
+    if (stereoWarmup_) {
+        // Close any leftover pending frame cleanly onto the centered menu quad
+        // before running the flicker-free stereo warmup probe.
+        if (nativeFrame_) {
+            const auto frame = *nativeFrame_;
+            nativeFrame_.reset();
+            PresentMenuFrame(frame, backbuffer, xr, anchor, anchorOrigin, presentation);
+            return;
+        }
+        auto ready = PopNewestReadyOutputLocked();
+        auto frame = xr.BeginStereoFrame();
+        if (!frame) {
+            return;
+        }
+        const bool recentered =
+            SyncUnifiedAnchor(anchor, anchorOrigin, frame->head, frame->trackingOrigin, presentation);
+        // Only enter steady-state stereo once a verified dual-eye pair matching
+        // the current scene and leveled anchor has actually completed GPU copy.
+        const bool usableReady =
+            ready && !recentered && ready->pair.scene == nativeScene_ &&
+            ready->frame.trackingOrigin == frame->trackingOrigin;
+        if (usableReady && xr.PrepareStereoSubmission()) {
+            if (SubmitReadyStereoFrame(*frame, *ready, queue, xr, anchor)) {
+                stereoWarmup_ = false;
+                consecutiveMissedStereo_ = 0;
+                lastStereoReadyAt_ = now;
+                MaybeLogHealth(now, false);
+                BeginNextStereoFrame(xr, anchor, anchorOrigin, presentation);
+            }
+            return;
+        }
+        if (xr.PrepareStereoSubmission()) {
+            stereoActive_ = true;
+            IssueRequestLocked(*frame, anchor);
+        }
+        PresentMenuFrame(*frame, backbuffer, xr, anchor, anchorOrigin, presentation);
+        return;
+    }
+
+    if (nativeFrame_) {
+        auto ready = PopNewestReadyOutputLocked();
+        // The next Present can precede the render worker's consumption
+        // of a newly built package. Keep its sample open through that
+        // handoff, up to a bounded deadline if the game stops producing.
+        if (!ready && now < nativeFrameDeadline_) {
+            return;
+        }
+        if (ready) {
+            consecutiveMissedStereo_ = 0;
+            lastStereoReadyAt_ = now;
+            SubmitReadyStereoFrame(*nativeFrame_, *ready, queue, xr, anchor);
+            nativeFrame_.reset();
+            MaybeLogHealth(now, false);
+        } else {
+            const bool hadClaimed = HasAnyClaimedPairLocked();
+            if (hadClaimed) {
+                ++nativeMissedColor_;
+            } else {
+                ++nativeMissedHandoff_;
+            }
+            ++consecutiveMissedStereo_;
+            if (nativeScene_ && !loggedNativeDeadline_) {
+                loggedNativeDeadline_ = true;
+                Log(hadClaimed ? "Katana eye color submission missed its frame deadline."
+                               : "Katana eye view handoff missed its frame deadline.");
+            }
+            const auto sinceLastReady =
+                lastStereoReadyAt_ != Clock::time_point{}
+                    ? std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStereoReadyAt_)
+                    : std::chrono::milliseconds(0);
+            if (ShouldFallbackStalledStereo(consecutiveMissedStereo_, sinceLastReady)) {
+                // Stereo stopped arriving (e.g. an unlisted loading screen or
+                // cutscene transition). Fall back seamlessly to the centered 2D
+                // backbuffer instead of starving OpenXR or flashing 0-layer black.
+                ++stereoFallbacksToMenu_;
+                if (!loggedStereoFallback_) {
+                    loggedStereoFallback_ = true;
+                    Log("Katana stereo output stalled during transition; holding centered 2D quad until stereo resumes.");
+                }
+                const auto frame = *nativeFrame_;
+                nativeFrame_.reset();
+                lastValidHud_ = {};
+                stereoWarmup_ = true;
+                PresentMenuFrame(frame, backbuffer, xr, anchor, anchorOrigin, presentation);
+                MaybeLogHealth(now, false);
+                return;
+            }
+            xr.EndStereoFrame(*nativeFrame_, *nativeFrame_, {}, nativeScene_ != nullptr);
+            nativeFrame_.reset();
+            MaybeLogHealth(now, false);
+        }
+    }
+    BeginNextStereoFrame(xr, anchor, anchorOrigin, presentation);
 }
 
 void NativeStereoCoordinator::CancelCapture() noexcept {
     stereoActive_ = false;
+    stereoWarmup_ = true;
+    consecutiveMissedStereo_ = 0;
     FinishKatanaNativeFrame(true);
     ResetKatanaEyeCapture(0);
     issuedRequests_ = {};
     claimedPairs_ = {};
     readyOutputs_ = {};
+    lastValidHud_ = {};
 }
 
 void NativeStereoCoordinator::ResetPendingFrame() noexcept {
