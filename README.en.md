@@ -46,11 +46,12 @@ True same-frame stereoscopic VR built on Katana Engine's native dual-view pipeli
 
 ## Installation
 
-1. Download the release ZIP and extract `DWOriginsVR.asi` and `dinput8.dll` into the game root folder (next to `DWORIGINS.exe`). If building from source, obtain `dinput8.dll` from [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip).
-2. Start your OpenXR runtime with the headset connected, then launch the game normally.
+1. Download the latest release ZIP (`DWOriginsVR-<version>.zip`, which includes `DWOriginsVR.asi`, `dinput8.dll`, and `README.txt`) from [Releases](https://github.com/sheno4/DWOriginsVR/releases), and extract `DWOriginsVR.asi` and `dinput8.dll` directly into the game root folder (next to `DWORIGINS.exe`).
+2. Start your OpenXR runtime (VDXR / SteamVR / Meta Link, etc.) with the headset connected, then launch the game normally.
 
 > [!TIP]
-> **Uninstall**: delete `DWOriginsVR.asi`, `DWOriginsVR.log`, and `DWOriginsVR.prev.log` from the game folder (and `dinput8.dll` if unused by other ASI mods).
+> - **Upgrade / Source build**: overwrite `DWOriginsVR.asi` directly when updating; if building from source, obtain `dinput8.dll` from [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip).
+> - **Uninstall**: delete `DWOriginsVR.asi`, `DWOriginsVR.log`, and `DWOriginsVR.prev.log` from the game folder (and `dinput8.dll` if unused by other ASI mods).
 
 ---
 

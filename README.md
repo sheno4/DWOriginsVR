@@ -46,11 +46,12 @@
 
 ## 安装与使用
 
-1. 下载 Release 压缩包，将其中的 `DWOriginsVR.asi` 与 `dinput8.dll` 解压到游戏根目录（`DWORIGINS.exe` 同级）；若自行编译，可从 [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) 获取 `dinput8.dll`。
-2. 先启动 OpenXR 运行时并连接头显，然后正常启动游戏即可自动进入 VR。
+1. 从 [Releases](https://github.com/sheno4/DWOriginsVR/releases) 下载发布压缩包（`DWOriginsVR-<版本>.zip`，内置 `DWOriginsVR.asi`、`dinput8.dll` 与 `README.txt`），直接将 `DWOriginsVR.asi` 与 `dinput8.dll` 解压到游戏根目录（与 `DWORIGINS.exe` 同级）。
+2. 先启动 OpenXR 运行时（VDXR / SteamVR / Meta Link 等）并连接头显，然后正常启动游戏即可自动进入 VR。
 
 > [!TIP]
-> **卸载方式**：删除游戏目录下的 `DWOriginsVR.asi`、`DWOriginsVR.log`、`DWOriginsVR.prev.log`（无其他 ASI Mod 共用时可一并删除 `dinput8.dll`）。
+> - **升级**：直接覆盖同名 `DWOriginsVR.asi` 即可；若自行从源码编译，可从 [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) 获取 `dinput8.dll`。
+> - **卸载**：删除游戏目录下的 `DWOriginsVR.asi`、`DWOriginsVR.log`、`DWOriginsVR.prev.log`（无其他 ASI Mod 共用时可一并删除 `dinput8.dll`）。
 
 ---
 

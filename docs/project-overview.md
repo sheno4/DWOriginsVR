@@ -8,7 +8,7 @@
 > - 保持原版第三人称跟随视角 + **6DoF 头部自由观察**（头显平移与旋转直接驱动左右眼相机、全场景与全单位视野剔除）。
 > - 操作方式完全沿用原版手柄或键鼠（移动、视角环绕、锁定、战斗、菜单），不强行接管体感控制器，逻辑移动方向不受转头干扰。
 > - **非 VR 游玩零侵入**：默认 `auto` 启动模式在未连接头显时零 Hook 直接退出，不影响原版平面游玩与 DLSS 帧生成。
-> - **免配置 ZIP 直接分发**：无需额外配置文件或安装器，直接将 `DWOriginsVR.asi` 与 Ultimate ASI Loader（`dinput8.dll`）放入游戏目录即可使用。
+> - **免配置 ZIP 一键解压即玩**：Release 压缩包内置 `DWOriginsVR.asi`、`dinput8.dll`（Ultimate ASI Loader x64）与离线安装/许可文档 `README.txt`，直接解压到 `DWORIGINS.exe` 同目录即可，无需额外配置文件或安装器。
 
 ---
 
@@ -21,7 +21,7 @@
 | 校验 SHA-256 | `5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9` |
 | 编译环境 | Windows x64、MSVC（C++20、`/MT` 静态 CRT）、CMake ≥ 3.28、Ninja |
 | 核心插件依赖（固定版本） | OpenXR SDK `1.1.65`（静态加载器）、MinHook `1.3.4`、SafetyHook `0.7.0` |
-| 加载方式 | 导出 `InitializeASI()`，配合 ThirteenAG Ultimate ASI Loader x64（`v10.1.3`，`dinput8.dll`）加载游戏目录 `DWOriginsVR.asi` |
+| 加载方式 | 导出 `InitializeASI()`，配合 ThirteenAG Ultimate ASI Loader x64（`dinput8.dll`）加载游戏目录 `DWOriginsVR.asi` |
 
 入口安全校验位于 `src/game_build.cpp`：模块启动时先校验进程名与 `DWORIGINS.exe` 的精确文件长度与 SHA-256，防止游戏版本更新后向错误 RVA 写入补丁。
 
@@ -121,7 +121,9 @@ flowchart TD
 ```text
 DWOriginsVR/
 ├── CMakeLists.txt                       # VR 插件主构建配置（直接输出原生同帧双眼 DWOriginsVR.asi）
-├── README.md                            # 仓库首页与快速上手指南
+├── README.md                            # 仓库首页（简体中文，含中/英/日切换）
+├── README.en.md                         # 仓库首页（English）
+├── README.ja.md                         # 仓库首页（日本語）
 ├── CONTRIBUTING.md                      # 贡献规范、门禁检查与逆向提交纪律
 ├── THIRD-PARTY-NOTICES.md               # 第三方开源组件许可声明
 ├── docs/                                # 逆向分析与项目文档
@@ -133,8 +135,9 @@ DWOriginsVR/
 │   ├── katana-sky-overhead.md           # 双眼天空、体积云、3D 头顶 UI 与日志字段手册
 │   ├── native-render-entry.md           # 原生双视图封装图 0x4C54A89C 入口分析
 │   └── stereo-dlss-21711288.md          # 双目 DLSS 隔离、时间历史与关升频 UI 视口对齐逆向记录
-├── src/                                 # VR 核心插件 C++20 源码（80 个文件）
+├── src/                                 # VR 核心插件 C++20 源码（81 个文件）
 │   ├── mod.{hpp,cpp}                    # InitializeASI 入口、会话编排与回调分发
+│   ├── version.rc                       # Windows DLL 版本资源（嵌入 DWOriginsVR.asi 文件版本号）
 │   ├── game_build.{hpp,cpp}             # DWORIGINS.exe 文件大小与 SHA-256 精确校验
 │   ├── vr_launch_mode.{hpp,cpp}         # 启动模式（默认 auto，CLI/Env 覆盖）与防 SteamVR 冷启动
 │   ├── log.{hpp,cpp}                    # 线程安全日志输出（启动轮转 DWOriginsVR.prev.log + 单次 8 MiB 上限）
@@ -254,12 +257,15 @@ ctest --test-dir build/tests --output-on-failure
 ### 5.4 打包发布与用户安装
 
 ```powershell
-# 生成直接分发的 dist/<ver>/DWOriginsVR-<ver>.zip
-python tools/package_release.py --version 0.1.0 `
-  --asi build/native-stereo/DWOriginsVR.asi
+# 生成包含 DWOriginsVR.asi、dinput8.dll 与 README.txt 的发布包 dist/<ver>/DWOriginsVR-<ver>.zip
+python tools/package_release.py --version 1.0.0 `
+  --asi build/native-stereo/DWOriginsVR.asi `
+  --asi-loader "<路径>\dinput8.dll"
 ```
 
-将 Ultimate ASI Loader（`dinput8.dll`）与 `DWOriginsVR.asi` 解压到 `DWORIGINS.exe` 同目录，先启动 OpenXR 运行时并连接头显后正常启动游戏即可。
+- **普通玩家安装**：从 GitHub Releases 下载 `DWOriginsVR-<ver>.zip`，将包内的 `DWOriginsVR.asi` 与 `dinput8.dll` 直接解压到游戏根目录（与 `DWORIGINS.exe` 同级）；先启动 OpenXR 运行时并连接头显，再正常启动游戏即可自动进入 VR（升级新版本时直接覆盖同名文件即可）。
+- **自行编译安装**：将 `build/native-stereo/DWOriginsVR.asi` 与 Ultimate ASI Loader (x64) 的 `dinput8.dll` 放入游戏根目录。
+- **卸载**：删除游戏目录下的 `DWOriginsVR.asi`、`DWOriginsVR.log`、`DWOriginsVR.prev.log`（无其他 ASI Mod 共用时可一并删除 `dinput8.dll`）。
 
 ---
 

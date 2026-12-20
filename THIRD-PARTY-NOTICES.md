@@ -15,7 +15,7 @@
 
 | 组件 | 推荐版本 | 许可协议 | 项目主页 |
 | --- | --- | --- | --- |
-| **ThirteenAG Ultimate ASI Loader (x64)** | `v10.1.3` | MIT | https://github.com/ThirteenAG/Ultimate-ASI-Loader |
+| **ThirteenAG Ultimate ASI Loader (x64)** | `v10.x`（发行包内置 `dinput8.dll`） | MIT | https://github.com/ThirteenAG/Ultimate-ASI-Loader |
 
 ---
 

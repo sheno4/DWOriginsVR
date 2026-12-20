@@ -111,16 +111,18 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 
 ## 5. 正式发版 Checklist
 
-发布新版本（例如 `v0.1.0` 或 `v0.2.0`）时按顺序执行：
+发布新版本（例如 `v1.0.0`）时按顺序执行：
 
 1. **全量验证通过**：
+   - 同步 `CMakeLists.txt` 中的 `project(DWOriginsVR VERSION <ver>)`（自动写入 `src/version.rc` 文件版本）；
    - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `257 sites in 18 files, 0 findings`
    - `ctest --test-dir build/tests --output-on-failure` → `9/9 Passed`
    - Release 编译 `build/native-stereo` **0 错误、0 警告**，产出 `build/native-stereo/DWOriginsVR.asi`。
-2. **生成 ZIP 发布包**：
+2. **生成 ZIP 发布包**（自动包含 `DWOriginsVR.asi`、`dinput8.dll` 与 `README.txt`）：
    ```powershell
-   python tools/package_release.py --version 0.1.0 `
-     --asi build/native-stereo/DWOriginsVR.asi
+   python tools/package_release.py --version 1.0.0 `
+     --asi build/native-stereo/DWOriginsVR.asi `
+     --asi-loader "<路径>\dinput8.dll"
    ```
 3. **上传 GitHub Release**：
-   - 在 GitHub 创建 Tag `v0.1.0` 的 Release，上传 `dist/0.1.0/DWOriginsVR-0.1.0.zip`。
+   - 在 GitHub 创建 Tag `v1.0.0` 的 Release，上传 `dist/1.0.0/DWOriginsVR-1.0.0.zip`，并在发布说明附上适用游戏 Build `21711288` 与文件 SHA-256。
