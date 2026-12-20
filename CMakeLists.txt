@@ -63,6 +63,7 @@ add_library(DWOriginsVR MODULE
     src/katana_stereo_ui_ssl.cpp
     src/katana_stereo_water_fx.cpp
     src/katana_stock_stereo.cpp
+    src/katana_stock_stereo_passes.cpp
     src/katana_stock_stereo_report.cpp
     src/katana_view_handoff.cpp
     src/katana_xr_resolution.cpp
@@ -72,8 +73,10 @@ add_library(DWOriginsVR MODULE
     src/vr_launch_mode.cpp
     src/xr_blit.cpp
     src/xr_curved_hud.cpp
+    src/xr_curved_hud_math.cpp
     src/xr_depth_blit.cpp
     src/xr_session.cpp
+    src/xr_session_swapchains.cpp
     src/xr_session_transfer.cpp
 )
 set_target_properties(DWOriginsVR PROPERTIES SUFFIX ".asi")

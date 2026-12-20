@@ -247,6 +247,181 @@ bool ApplyKatanaHeadCameraWithTangents(std::span<std::byte> camera, const XrPose
     return true;
 }
 
+XrQuaternionf LevelAnchorOrientation(const XrQuaternionf& orientation) noexcept {
+    const float qx = orientation.x;
+    const float qy = orientation.y;
+    const float qz = orientation.z;
+    const float qw = orientation.w;
+    float fx = 0.0f;
+    float fz = -1.0f;
+    const float normSq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (std::isfinite(normSq) && normSq > 1.0e-6f) {
+        const float invNorm = 1.0f / std::sqrt(normSq);
+        const float nx = qx * invNorm;
+        const float ny = qy * invNorm;
+        const float nz = qz * invNorm;
+        const float nw = qw * invNorm;
+        float rx = -2.0f * (nx * nz + nw * ny);
+        float rz = -(1.0f - 2.0f * (nx * nx + ny * ny));
+        float horizLen = std::hypot(rx, rz);
+        if (!std::isfinite(horizLen) || horizLen <= 1.0e-4f) {
+            const float rightX = 1.0f - 2.0f * (ny * ny + nz * nz);
+            const float rightZ = 2.0f * (nx * nz - nw * ny);
+            rx = rightZ;
+            rz = -rightX;
+            horizLen = std::hypot(rx, rz);
+        }
+        if (std::isfinite(horizLen) && horizLen > 1.0e-4f) {
+            fx = rx / horizLen;
+            fz = rz / horizLen;
+        }
+    }
+    const float halfYaw = 0.5f * std::atan2(-fx, -fz);
+    return {0.0f, std::sin(halfYaw), 0.0f, std::cos(halfYaw)};
+}
+
+bool BuildZeroRollRayFrame(XMVECTOR unitRay, XMMATRIX& outFrame) noexcept {
+    // Right-handed frame looking along unitRay (-Z):
+    //   back  = -unitRay
+    //   right = normalize(worldUp x back)  (strictly horizontal, zero roll)
+    //   up    = back x right
+    // Row-vector mapping satisfies (0, 0, -1) * outFrame == unitRay.
+    const XMVECTOR back = XMVectorNegate(unitRay);
+    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    const XMVECTOR rawRight = XMVector3Cross(worldUp, back);
+    const float rightLenSq = XMVectorGetX(XMVector3LengthSq(rawRight));
+    if (!std::isfinite(rightLenSq) || rightLenSq <= 1.0e-6f) {
+        return false;
+    }
+    const XMVECTOR right = XMVectorScale(rawRight, 1.0f / std::sqrt(rightLenSq));
+    const XMVECTOR up = XMVector3Cross(back, right);
+    outFrame.r[0] = XMVectorSetW(right, 0.0f);
+    outFrame.r[1] = XMVectorSetW(up, 0.0f);
+    outFrame.r[2] = XMVectorSetW(back, 0.0f);
+    outFrame.r[3] = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
+    return true;
+}
+
+bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& leveledAnchorPose,
+                                  const XrView& eye, const XrVector3f& headMidPosition,
+                                  float unitsPerMeter, const KatanaHudEffectsLayout& layout) noexcept {
+    if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
+        !std::isfinite(layout.distanceMeters) || layout.distanceMeters <= 0.1f ||
+        !std::isfinite(layout.arcWidthMeters) || layout.arcWidthMeters <= 0.1f ||
+        !std::isfinite(layout.heightMeters) || layout.heightMeters <= 0.1f ||
+        !std::isfinite(layout.cylinderRadiusMeters) || layout.cylinderRadiusMeters <= 0.2f ||
+        !std::isfinite(layout.authoredAspect) || layout.authoredAspect <= 0.1f ||
+        !std::isfinite(layout.refU) || layout.refU < 0.0f || layout.refU > 1.0f ||
+        !std::isfinite(layout.refV) || layout.refV < 0.0f || layout.refV > 1.0f) {
+        return false;
+    }
+    const float halfArcAngle = 0.5f * layout.arcWidthMeters / layout.cylinderRadiusMeters;
+    constexpr float kRightAngle = std::numbers::pi_v<float> * 0.5f;
+    if (!std::isfinite(halfArcAngle) || halfArcAngle <= 0.0f || halfArcAngle >= kRightAngle) {
+        return false;
+    }
+
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
+        return false;
+    }
+    const float clipWScale = -fields.projection._34;
+    const float authoredTanHalfY = clipWScale / fields.projection._22;
+    const float authoredTanHalfX = authoredTanHalfY * layout.authoredAspect;
+    if (!std::isfinite(authoredTanHalfX) || authoredTanHalfX <= 1.0e-4f ||
+        !std::isfinite(authoredTanHalfY) || authoredTanHalfY <= 1.0e-4f) {
+        return false;
+    }
+
+    const XMMATRIX nativeView = XMLoadFloat4x4(&fields.view);
+    const auto eyeToTarget = XMVectorSubtract(XMLoadFloat4(&fields.at), XMLoadFloat4(&fields.eye));
+    const float distance = XMVectorGetX(XMVector3Length(eyeToTarget));
+    if (!std::isfinite(distance) || distance <= 0.0f) {
+        return false;
+    }
+
+    XMVECTOR anchorRotation{};
+    XMVECTOR anchorPosition{};
+    XMVECTOR eyeRotation{};
+    XMVECTOR eyePosition{};
+    if (!ReadPose(leveledAnchorPose, 1.0f, anchorRotation, anchorPosition) ||
+        !ReadPose(eye.pose, 1.0f, eyeRotation, eyePosition)) {
+        return false;
+    }
+
+    // Point (refU, refV) on the world-locked yaw-only 4:3 curved HUD cylinder
+    // in leveled anchor coordinates (meters relative to headMid).
+    const float phi = (2.0f * layout.refU - 1.0f) * halfArcAngle;
+    const float xHud = layout.cylinderRadiusMeters * std::sin(phi);
+    const float yHud = (0.5f - layout.refV) * layout.heightMeters;
+    const float zHud = layout.distanceMeters - layout.cylinderRadiusMeters * (1.0f - std::cos(phi));
+    if (!std::isfinite(xHud) || !std::isfinite(yHud) || !std::isfinite(zHud) || zHud <= 0.1f) {
+        return false;
+    }
+    const XMMATRIX anchorRotMat = XMMatrixRotationQuaternion(anchorRotation);
+    const XMMATRIX eyeRotMat = XMMatrixRotationQuaternion(eyeRotation);
+    const XMVECTOR eyeDeltaLocal = XMVectorSet(eye.pose.position.x - headMidPosition.x,
+                                               eye.pose.position.y - headMidPosition.y,
+                                               eye.pose.position.z - headMidPosition.z, 0.0f);
+    const XMVECTOR eyeDeltaAnchor = XMVector3TransformNormal(eyeDeltaLocal, XMMatrixTranspose(anchorRotMat));
+    const XMVECTOR pHudAnchor = XMVectorSet(xHud, yHud, -zHud, 0.0f);
+    const XMVECTOR vFromEyeAnchor = XMVectorSubtract(pHudAnchor, eyeDeltaAnchor);
+    if (!std::isfinite(XMVectorGetZ(vFromEyeAnchor)) || XMVectorGetZ(vFromEyeAnchor) >= -0.05f) {
+        return false;
+    }
+    const XMVECTOR dHud = XMVector3Normalize(vFromEyeAnchor);
+
+    // Authored ray for (refU, refV) in View 1's 16:9 camera space.
+    const float refNdcX = 2.0f * layout.refU - 1.0f;
+    const float refNdcY = 1.0f - 2.0f * layout.refV;
+    const XMVECTOR dAuth = XMVector3Normalize(
+        XMVectorSet(refNdcX * authoredTanHalfX, refNdcY * authoredTanHalfY, -1.0f, 0.0f));
+
+    // Rigid zero-roll rotation mapping View 1's authored corner ray directly
+    // onto this eye's ray to the 3D curved HUD point (refU, refV). Combined
+    // with the unscaled symmetric OpenXR projection, this yields exact HUD
+    // convergence in both eyes at every head yaw/pitch/roll with zero particle
+    // stretching, zero angular swimming, and zero sensitivity to .g1e depth.
+    XMMATRIX authFrame{};
+    XMMATRIX hudFrame{};
+    if (!BuildZeroRollRayFrame(dAuth, authFrame) || !BuildZeroRollRayFrame(dHud, hudFrame)) {
+        return false;
+    }
+    const XMMATRIX alignRot = XMMatrixTranspose(authFrame) * hudFrame;
+
+    if (!SetProjection(fields, eye.fov)) {
+        return false;
+    }
+
+    const XMMATRIX newView = nativeView * alignRot * anchorRotMat * XMMatrixTranspose(eyeRotMat);
+    XMStoreFloat4x4(&fields.view, newView);
+    if (!IsRigid(fields.view, newView)) {
+        return false;
+    }
+    fields.baseView = fields.view;
+    XMStoreFloat4x4(&fields.viewProjection, newView * XMLoadFloat4x4(&fields.projection));
+    const XMMATRIX eyeToWorld = InvertRigid(newView);
+    const auto eyeWorld = eyeToWorld.r[3];
+    const auto backward = XMVector3Normalize(eyeToWorld.r[2]);
+    const auto targetWorld = XMVectorSubtract(eyeWorld, XMVectorScale(backward, distance));
+    StoreXyz(fields.eye, eyeWorld);
+    StoreXyz(fields.at, targetWorld);
+    StoreXyz(fields.up, XMVector3Normalize(eyeToWorld.r[1]));
+    if (!IsFinite(fields.eye) || !IsFinite(fields.at) || !IsFinite(fields.up) ||
+        !IsFinite(fields.viewProjection)) {
+        return false;
+    }
+
+    std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
+    std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
+                sizeof(fields.verticalFov) + sizeof(fields.aspect));
+    ClearCameraRollAndDirtyFlags(camera);
+    return true;
+}
+
 }  // namespace
 
 bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& anchor,
@@ -421,6 +596,41 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
         if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true)) {
+            return std::nullopt;
+        }
+    }
+    return pair;
+}
+
+std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildHudAligned(
+    std::span<const std::byte> nativeCamera, const XrPosef& anchor,
+    const std::array<XrView, 2>& eyes, float unitsPerMeter,
+    const KatanaHudEffectsLayout& layout) noexcept {
+    KatanaEyeCameras pair;
+    if (nativeCamera.size() < pair.cameras_[0].size()) {
+        return std::nullopt;
+    }
+    const auto finiteVec3 = [](const XrVector3f& v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (!finiteVec3(eyes[0].pose.position) || !finiteVec3(eyes[1].pose.position)) {
+        return std::nullopt;
+    }
+    const auto& ao = anchor.orientation;
+    const float anchorNormSq = ao.x * ao.x + ao.y * ao.y + ao.z * ao.z + ao.w * ao.w;
+    if (!std::isfinite(anchorNormSq) || std::fabs(anchorNormSq - 1.0f) > 0.02f) {
+        return std::nullopt;
+    }
+    const XrVector3f headMid{
+        0.5f * (eyes[0].pose.position.x + eyes[1].pose.position.x),
+        0.5f * (eyes[0].pose.position.y + eyes[1].pose.position.y),
+        0.5f * (eyes[0].pose.position.z + eyes[1].pose.position.z),
+    };
+    const XrPosef leveledAnchorPose{LevelAnchorOrientation(anchor.orientation), headMid};
+    for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
+        auto& out = pair.cameras_[eye];
+        std::memcpy(out.data(), nativeCamera.data(), out.size());
+        if (!ApplyKatanaHudAlignedEyeImpl(out, leveledAnchorPose, eyes[eye], headMid, unitsPerMeter, layout)) {
             return std::nullopt;
         }
     }

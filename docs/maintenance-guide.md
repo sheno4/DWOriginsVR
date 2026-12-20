@@ -14,14 +14,14 @@
 | 子系统 | 核心文件 | 职责 |
 | --- | --- | --- |
 | **入口与启动判定** | `src/mod.*`、`src/game_build.*`、`src/vr_launch_mode.*`、`src/log.*` | `DWORIGINS.exe` SHA-256 校验、默认 `auto` 头显探测、非 VR 零 Hook 退出与会话编排 |
-| **OpenXR 与 D3D12 传输** | `src/dxgi_hooks.*`、`src/katana_present_source.*`、`src/xr_session*`、`src/xr_blit.*`、`src/xr_depth_blit.*`、`src/xr_curved_hud.*`、`src/native_stereo_session.*` | D3D12 队列捕获、同帧双眼颜色/深度交换链提交、非对称视锥裁剪、Reverse-Z 转换、菜单 Quad 切换与 4:3 弧面 HUD 渲染/深度盖章 |
+| **OpenXR 与 D3D12 传输** | `src/dxgi_hooks.*`、`src/katana_present_source.*`、`src/xr_session*`、`src/xr_blit.*`、`src/xr_depth_blit.*`、`src/xr_curved_hud*`、`src/native_stereo_session.*` | D3D12 队列捕获、同帧双眼颜色/深度交换链与命令槽生命周期、非对称视锥裁剪、Reverse-Z 转换、菜单 Quad 切换与 4:3 弧面 HUD 渲染/数学/深度盖章 |
 | **纯双目数学层** | `src/katana_stereo_camera.*`、`src/katana_stereo_sky_math.*`、`src/katana_stereo_ui_math.*`、`src/katana_ui_viewport.hpp`、`src/katana_eye_adaptation_parity.hpp`、`src/katana_water_parity.hpp` | 无 Hook 依赖的光学投影、历史跟踪、天空/云同步、UI 公告牌与状态机（全部由离线单测直接覆盖） |
-| **逻辑线程视图与剔除** | `src/katana_native_views*`、`src/katana_scene_registration.cpp`、`src/katana_head_culling.cpp`、`src/katana_view_handoff.cpp`、`src/katana_right_slot.*` | 左右眼视图槽位（`0`/`6`）生产、39 处 `Scene::Submit*` 与世界掩码镜像、全链路头显视锥单位剔除 |
-| **渲染图与私有资源** | `src/katana_stock_stereo.*`、`src/katana_stock_stereo_report.cpp`、`src/katana_eye_graph.*`、`src/katana_eye_resources.*`、`src/katana_eye_bindings.*`、`src/katana_eye_capture.*`、`src/katana_eye_output.*`、`src/katana_menu_state.*` | 双视图封装图 `0x4C54A89C` 调度、安全清屏守卫、右眼私有目标分配、场景色采集与诊断报告 |
+| **逻辑线程视图与剔除** | `src/katana_native_views*`、`src/katana_scene_registration.cpp`、`src/katana_head_culling.cpp`、`src/katana_view_handoff.cpp`、`src/katana_right_slot.*` | 左右眼视图槽位（`0`/`6`）生产、View 1 士气特效 HUD 对齐、39 处 `Scene::Submit*` 与世界掩码镜像、全链路头显视锥单位剔除 |
+| **渲染图与私有资源** | `src/katana_stock_stereo*`、`src/katana_eye_graph.*`、`src/katana_eye_resources.*`、`src/katana_eye_bindings.*`、`src/katana_eye_capture.*`、`src/katana_eye_output.*`、`src/katana_menu_state.*` | 双视图封装图 `0x4C54A89C` 调度、通道安全清屏与主深度抓帧、右眼私有目标分配、场景色采集与诊断报告 |
 | **分辨率与双目 DLSS** | `src/katana_xr_resolution.*`、`src/katana_dlss_stereo.*` | OpenXR 推荐分辨率同步、Streamline 双视口隔离、64 槽快照与帧生成禁用 |
 | **特效、曝光、天空与水面** | `src/katana_stereo_sky.cpp`、`src/katana_stereo_shadows_fx.cpp`、`src/katana_stereo_exposure_fx.cpp`、`src/katana_stereo_water_fx.cpp` | 天空/体积云、阴影/点光/体积雾/Glare、EA2 曝光/`4KCB`/`LensSimulate`、实时 `OceanSim` 水面同步 |
 | **3D 头顶 UI 与双底 HUD** | `src/katana_stereo_ui.*`、`src/katana_stereo_ui_overhead.cpp`、`src/katana_stereo_ui_packets.cpp`、`src/katana_stereo_ui_ssl.cpp` | `#334` 黑/灰双底 HUD 抠图与视口校验、`#328` 布局树与绘制包追踪、3D 世界空间单位/锁定/LT UI |
-| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/package_release.py` | 256 处 Hook 静态安全审计与 ZIP 发布包生成 |
+| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/package_release.py` | 257 处 Hook 静态安全审计与 ZIP 发布包生成 |
 
 ### 核心运行线程模型
 
@@ -85,7 +85,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 ## 4. 已知边界与推荐演进方向
 
 1. **强绑定单一游戏构建（Steam Build `21711288`）**
-   - 目前 256 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
+   - 目前 257 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
    - **演进方向**：可按 [docs/reverse-engineering-catalog.md](reverse-engineering-catalog.md) 第 5–6 节逐项迁移 RVA，长期可考虑为高频变动函数引入受控的 AOB/调用图重定位层（仍保留启动期签名与内部分支安全校验）。
 2. **多场景头显长期实测覆盖**
    - 离线测试覆盖全部数学模型、D3D12 WARP 抠图/传输、DLSS 状态机、曝光/清屏策略与水面同步逻辑，但无法替代真实头显在全章节（昼/夜/雨雾/水面/大地图/过场特写/不同 OpenXR 运行时 VDXR·SteamVR·Meta Link）的视觉验收。
@@ -100,7 +100,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 发布新版本（例如 `v0.1.0` 或 `v0.2.0`）时按顺序执行：
 
 1. **全量验证通过**：
-   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `256 sites in 17 files, 0 findings`
+   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `257 sites in 18 files, 0 findings`
    - `ctest --test-dir build/tests --output-on-failure` → `9/9 Passed`
    - Release 编译 `build/native-stereo` **0 错误、0 警告**，产出 `build/native-stereo/DWOriginsVR.asi`。
 2. **生成 ZIP 发布包**：

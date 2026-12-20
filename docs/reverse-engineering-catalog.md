@@ -1,13 +1,13 @@
-# Katana Engine 二进制逆向手册与 256 处 Hook 全景清单
+# Katana Engine 二进制逆向手册与 257 处 Hook 全景清单
 
-本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、256 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
+本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、257 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
 
 > **目标二进制基线**
 > - 可执行文件：`DWORIGINS.exe`（Steam App `2384580` / Steam Build `21711288` / 文件版本 `1.0.1.2`）
 > - 镜像基址：`0x140000000`（下文地址如无特殊说明均为相对镜像基址的十六进制 RVA）
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
-> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **17 个现役文件 / 256 处挂接点 / 0 项异常**
+> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 257 处挂接点 / 0 项异常**
 
 ---
 
@@ -46,7 +46,7 @@
 
 ---
 
-## 2. 256 处二进制挂接点按子系统分布总览
+## 2. 257 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
@@ -58,16 +58,17 @@
 | `src/katana_stereo_water_fx.cpp` | 12 | `WaterObjA` 与实时 `StaticNature` `OceanSim` 双生体水面同步：`FFT::Create` 确定性种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口时钟/风浪对齐（`0x26662B0`）与尾点泡沫/UV/涟漪池镜像（`0x26664CC`）、水面网格非对称投影保护（`0x2668B13`） |
 | `src/katana_stereo_exposure_fx.cpp` | 15 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、右眼切场重置禁清主眼平面（`0x1FD4E04`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
 | `src/katana_head_culling.cpp` | 13 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
-| `src/katana_native_views.cpp` | 12 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过重复全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`） |
+| `src/katana_native_views.cpp` | 13 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过重复全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`）、View 1 士气特效（`0x280`/`0x281`）提交检测与 4:3 弧面 HUD 锚定（`0x42B57C`） |
 | `src/katana_stereo_ui_overhead.cpp` | 12 | `#328` 头顶世界坐标投影（`0x184FDF0`）、深度标定（`0x17B24A9`）、锁定标记/LT 战区武将强制 3D 路由（`0x17E8980`）与各场景投影归属提交 |
-| `src/katana_stock_stereo.cpp` | 13 | 原生双视图封装图 `0x4C54A89C` 自动选择（`0xD8F909`/`0x18E76C0`）、右眼战场子图实例化（`0x7ADD8C`/`0x7ADE2E`）、`BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼安全清屏与离开恢复 |
+| `src/katana_stock_stereo.cpp` | 9 | 原生双视图封装图 `0x4C54A89C` 自动选择（`0xD8F909`/`0x18E76C0`）、右眼战场子图实例化（`0x7ADD8C`/`0x7ADE2E`）、子图进入/视角/DLSS 观察与 Hook 总装 |
+| `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_xr_resolution.cpp` | 11 | 推荐单眼分辨率同步、阻止桌面预设覆盖（`0xCC337A`/`0xCC3481`/`0xCC34E8`）、HDR Mode 1 离屏推送与深度尺寸校验、视口/裁剪按颜色目标校正（`0x1C7D900`/`0x1C9FE20`/`0x1C9FF9E`/`0x1CB8710`） |
 | `src/katana_stereo_ui_packets.cpp` | 10 | 单位根布局与附着外功盾枢轴绑定（`0x11CD2F0`/`0x17E59A0`）、串行/多线程绘制包克隆与节点归属追踪（`0x218F7C7`/`0x218F7F1`/`0x280BB22`/`0x283E2E5`/`0x2846EB6`/`0x2848E76`） |
 | `src/katana_present_source.cpp` | 5 | 游戏呈现流程（`0x21FCD70`/`0x21FD069`/`0x21FD235`）与 D3D12 DIRECT 队列执行信号采集（`0x22554E8`/`0x225550A`） |
 | `src/katana_eye_bindings.cpp` | 4 | 右眼几何/离屏/反射槽位绑定记录与替换（`0x4DAB0F`/`0x4DAB99`/`0x9185F0`/`0x1922F9F`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **256** | **覆盖 17 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **257** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 
 > 专项深度逆向文档：
 > - 渲染图节点与资源绑定：[docs/katana-render-pipeline.md](katana-render-pipeline.md)、[docs/native-render-entry.md](native-render-entry.md)
@@ -118,7 +119,7 @@
 
 | 工具脚本 | 功能 |
 | --- | --- |
-| `tools/audit_stereo_hooks.py` | **核心安全门禁**：解析全部 17 个 `src/*.cpp` 中的 Hook 站点，对照 `DWORIGINS.exe` 校验：① EXE SHA-256 一致；② 每个挂接点字节签名完全匹配；③ 任意两站点间距 ≥ 14 字节（零重叠）；④ 调用 `dumpbin /disasm` 扫描全 `.text` 段，确认没有任何直接跳转/调用落地在 `[rva+1, rva+13]` 补丁窗口内部 |
+| `tools/audit_stereo_hooks.py` | **核心安全门禁**：解析全部 18 个 `src/*.cpp` 中的 Hook 站点，对照 `DWORIGINS.exe` 校验：① EXE SHA-256 一致；② 每个挂接点字节签名完全匹配；③ 任意两站点间距 ≥ 14 字节（零重叠）；④ 调用 `dumpbin /disasm` 扫描全 `.text` 段，确认没有任何直接跳转/调用落地在 `[rva+1, rva+13]` 补丁窗口内部 |
 | `tools/native_view_pe.py` | PE 节映射、RVA/文件偏移互转、`.pdata` 函数边界查询与代码引用扫描基类 |
 | `tools/audit_native_graph_schema.py` | 从解包/二进制中提取 Katana 原生渲染图节点 Schema 与依赖边（需 Capstone/Unicorn） |
 | `tools/audit_render_bindings.py` | 审计渲染图资产的视图槽位资源绑定清单 |
@@ -150,7 +151,7 @@ python tools/audit_stereo_hooks.py `
 
 ---
 
-## 6. 附录：全部 256 处静态审计挂接点完整 RVA 清单（Build 21711288）
+## 6. 附录：全部 257 处静态审计挂接点完整 RVA 清单（Build 21711288）
 
 下表由源码与 `tools/audit_stereo_hooks.py` 直接提取，按源文件和 RVA 升序排列，供后续游戏补丁迁移时逐项核对。
 
@@ -209,10 +210,11 @@ python tools/audit_stereo_hooks.py `
 | `0x1811345` | `kBattleObjFadeBBytes` | `ApplyHeadTrackedBattleObjFade` | 16 |
 | `0x184FB40` | `kProjIntEntryBytes` | `ApplyHeadTrackedScreenChecks` | 16 |
 
-### `katana_native_views.cpp`（12 处）
+### `katana_native_views.cpp`（13 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
+| `0x42B57C` | `kEffectSubmitViewSelectBytes` | `ObserveEffectViewSubmit` | 16 |
 | `0x1AD8530` | `kBeginBytes` | `BeginJob` | 8 |
 | `0x1AD85A7` | `kCullMaskBytes` | `IncludeRightInCull` | 11 |
 | `0x1AD862C` | `kCulledBytes` | `ObserveCulledView` | 15 |
@@ -461,7 +463,7 @@ python tools/audit_stereo_hooks.py `
 | `0x2668B13` | `kOceanSimMeshProjBytes` | `PreserveOceanSimMeshProjection` | 14 |
 | `0x26B9119` | `kOceanFftCreateSeedBytes` | `SeedStereoOceanFft` | 17 |
 
-### `katana_stock_stereo.cpp`（13 处）
+### `katana_stock_stereo.cpp`（9 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -470,12 +472,17 @@ python tools/audit_stereo_hooks.py `
 | `0xD8F909` | `kSelectB` | `SelectGraph` | 9 |
 | `0x18A0C5D` | `kDlssEvaluation` | `ObserveDlssEvaluation` | 7 |
 | `0x18E76C0` | `kSelectA` | `SelectGraph` | 15 |
-| `0x1C54C07` | `kAfterApply` | `AfterWorldNode` | 12 |
 | `0x1CA0ED3` | `kGuardRight` | `GuardRightChild` | 9 |
 | `0x1CA0FB7` | `kEnter` | `EnterChild` | 10 |
-| `0x1CA1009` | `kLeave` | `LeaveWrapper` | 10 |
 | `0x1F9F135` | `kWorldView` | `ObserveWorldView` | 10 |
 | `0x1FCF6EB` | `kApplyView` | `ObserveApplyView` | 16 |
+
+### `katana_stock_stereo_passes.cpp`（4 处）
+
+| RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
+| --- | --- | --- | ---: |
+| `0x1C54C07` | `kAfterApply` | `AfterWorldNode` | 12 |
+| `0x1CA1009` | `kLeave` | `LeaveWrapper` | 10 |
 | `0x1FD6670` | `kBeginSceneExecuteBytes` | `BeforeBeginScene` | 18 |
 | `0x1FD718A` | `kEndSceneExecuteBytes` | `BeforeEndScene` | 14 |
 

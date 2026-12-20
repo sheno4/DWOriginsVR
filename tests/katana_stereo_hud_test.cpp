@@ -976,6 +976,182 @@ bool TestLockOnAndLtWorldSpaceUi() {
     return true;
 }
 
+bool TestMoraleHudAlignedView1Camera() {
+    // 1) Effect ID & grace-window classifiers.
+    if (!IsKatanaMoraleHudEffectId(0x280u) || !IsKatanaMoraleHudEffectId(0x281u) ||
+        IsKatanaMoraleHudEffectId(0u) || IsKatanaMoraleHudEffectId(0x27fu) || IsKatanaMoraleHudEffectId(0x282u)) {
+        std::fprintf(stderr, "FAIL: IsKatanaMoraleHudEffectId classification mismatch\n");
+        return false;
+    }
+    if (IsKatanaMoraleHudEffectActive(1000u, 0u) ||
+        !IsKatanaMoraleHudEffectActive(1000u, 1000u) ||
+        !IsKatanaMoraleHudEffectActive(1150u, 1000u) ||
+        IsKatanaMoraleHudEffectActive(1151u, 1000u) ||
+        IsKatanaMoraleHudEffectActive(999u, 1000u)) {
+        std::fprintf(stderr, "FAIL: IsKatanaMoraleHudEffectActive boundary mismatch\n");
+        return false;
+    }
+
+    constexpr float kUnitsPerMeter = 100.0f;
+    // View 1 native camera: fovY = 56.1 deg (0x3F7AA83E = 0.9791297 rad), with runtime
+    // aspect distorted by 3072/3264 (0.941176) just as 0x14042B150 writes in VR.
+    constexpr float kView1FovYDeg = 0.9791297f / kDeg;
+    constexpr float kDistortedVrAspect = 3072.0f / 3264.0f;
+    const auto nativeView1 = MakeNativeReverseDepthCamera(8.0f, 100000.0f, kView1FovYDeg, kDistortedVrAspect);
+    XMFLOAT4X4 nativeViewMatF{};
+    std::memcpy(&nativeViewMatF, nativeView1.data() + 0x80, sizeof(nativeViewMatF));
+    const XMMATRIX nativeCamToWorld = XMMatrixInverse(nullptr, XMLoadFloat4x4(&nativeViewMatF));
+
+    const KatanaHudEffectsLayout layout{};
+    const CurvedHudParams hudParams{
+        layout.distanceMeters, layout.arcWidthMeters, layout.heightMeters, layout.cylinderRadiusMeters,
+    };
+    const float authoredTanHalfY = std::tan(0.5f * 0.9791297f);
+    const float authoredTanHalfX = authoredTanHalfY * layout.authoredAspect;
+    const float refNdcX = 2.0f * layout.refU - 1.0f;
+    const float refNdcY = 1.0f - 2.0f * layout.refV;
+
+    // Pitched & rolled gameplay anchor to verify yaw-only leveling matches LevelXrAnchorPose.
+    const auto anchorQ = XMQuaternionNormalize(XMQuaternionRotationRollPitchYaw(-18.0f * kDeg, 25.0f * kDeg, 9.0f * kDeg));
+    XMFLOAT4 aq{};
+    XMStoreFloat4(&aq, anchorQ);
+    const XrPosef anchor{{aq.x, aq.y, aq.z, aq.w}, {0.15f, 1.55f, -0.35f}};
+
+    struct HeadPoseCase {
+        const char* label;
+        float pitchDeg;
+        float yawDeg;
+        float rollDeg;
+    };
+    const std::array<HeadPoseCase, 3> headCases{{
+        {"straight_ahead", 0.0f, 25.0f, 0.0f},
+        {"turned_right_to_hud", 0.0f, -8.0f, 0.0f},
+        {"looking_down_right_with_roll", -25.0f, -8.0f, 11.0f},
+    }};
+    constexpr std::array<float, 3> kAssetDepths{15.0f, 250.0f, 12000.0f};
+
+    for (const auto& hc : headCases) {
+        const auto headQ = XMQuaternionNormalize(
+            XMQuaternionRotationRollPitchYaw(hc.pitchDeg * kDeg, hc.yawDeg * kDeg, hc.rollDeg * kDeg));
+        XMFLOAT4 hq{};
+        XMStoreFloat4(&hq, headQ);
+        const XrQuaternionf headOri{hq.x, hq.y, hq.z, hq.w};
+        const auto eyeRightVec = XMVector3Rotate(XMVectorSet(0.032f, 0.0f, 0.0f, 0.0f), headQ);
+        XMFLOAT3 er{};
+        XMStoreFloat3(&er, eyeRightVec);
+        const XrVector3f headPos{0.40f, 1.62f, -0.10f};
+        const std::array<XrView, 2> eyes{{
+            {XR_TYPE_VIEW, nullptr, {headOri, {headPos.x - er.x, headPos.y - er.y, headPos.z - er.z}},
+             {-50.0f * kDeg, 42.0f * kDeg, 46.0f * kDeg, -48.0f * kDeg}},
+            {XR_TYPE_VIEW, nullptr, {headOri, {headPos.x + er.x, headPos.y + er.y, headPos.z + er.z}},
+             {-42.0f * kDeg, 50.0f * kDeg, 46.0f * kDeg, -48.0f * kDeg}},
+        }};
+
+        const auto hudCams = KatanaEyeCameras::BuildHudAligned(nativeView1, anchor, eyes, kUnitsPerMeter, layout);
+        if (!hudCams) {
+            std::fprintf(stderr, "FAIL: KatanaEyeCameras::BuildHudAligned failed for %s\n", hc.label);
+            return false;
+        }
+
+        std::array<float, 2> eyeXrNdcX{};
+        std::array<float, 2> eyeHudNdcX{};
+        for (std::uint32_t eyeIdx = 0; eyeIdx < 2; ++eyeIdx) {
+            auto eyeCam = nativeView1;
+            const float nonZeroRoll = 0.25f;
+            std::array<std::byte, 0x162> fullEyeCam{};
+            std::memcpy(fullEyeCam.data(), nativeView1.data(), nativeView1.size());
+            std::memcpy(fullEyeCam.data() + 0x150, &nonZeroRoll, sizeof(nonZeroRoll));
+            if (!hudCams->Write(eyeIdx, fullEyeCam)) {
+                std::fprintf(stderr, "FAIL: BuildHudAligned Write failed for %s eye %u\n", hc.label, eyeIdx);
+                return false;
+            }
+            std::memcpy(eyeCam.data(), fullEyeCam.data(), eyeCam.size());
+
+            // Check cleared roll and symmetric projection (_31 == 0, _32 == 0).
+            float writtenRoll = 1.0f;
+            std::memcpy(&writtenRoll, fullEyeCam.data() + 0x150, sizeof(writtenRoll));
+            XMFLOAT4X4 eyeProj{};
+            std::memcpy(&eyeProj, eyeCam.data() + 0xc0, sizeof(eyeProj));
+            if (!Near(writtenRoll, 0.0f, 1.0e-6f) || !Near(eyeProj._31, 0.0f, 1.0e-6f) ||
+                !Near(eyeProj._32, 0.0f, 1.0e-6f)) {
+                std::fprintf(stderr, "FAIL: BuildHudAligned roll/proj asymmetry for %s eye %u\n", hc.label, eyeIdx);
+                return false;
+            }
+
+            // Compute ground-truth curved HUD OpenXR NDC for (refU, refV).
+            CurvedHudConstants hudConst{};
+            std::array<float, 3> hudWorld{};
+            std::array<float, 3> hudNdc{};
+            if (!BuildCurvedHudConstants(anchor, eyes, eyeIdx, hudParams, true, true, hudConst) ||
+                !EvaluateCurvedHudPoint(hudConst, layout.refU, layout.refV, hudWorld, hudNdc)) {
+                std::fprintf(stderr, "FAIL: CurvedHud reference evaluation failed for %s eye %u\n", hc.label, eyeIdx);
+                return false;
+            }
+            const XrBlitUvRect uvRect = ComputeSymmetricFovUvRect(eyes[eyeIdx].fov);
+            const std::span<const std::byte, 64> eyeVp{eyeCam.data() + 0x100, 64};
+
+            // Verify exact convergence across all authored .g1e particle depths.
+            for (const float zAsset : kAssetDepths) {
+                const XMVECTOR pCam = XMVectorSet(refNdcX * authoredTanHalfX * zAsset,
+                                                  refNdcY * authoredTanHalfY * zAsset,
+                                                  -zAsset, 1.0f);
+                const XMVECTOR pWorld = XMVector4Transform(pCam, nativeCamToWorld);
+                XMFLOAT3 pw{};
+                XMStoreFloat3(&pw, pWorld);
+                float symNdcX{}, symNdcY{};
+                if (!ProjectKatanaWorldToNdc({pw.x, pw.y, pw.z}, eyeVp, symNdcX, symNdcY)) {
+                    std::fprintf(stderr, "FAIL: particle projection failed for %s eye %u z=%g\n",
+                                 hc.label, eyeIdx, zAsset);
+                    return false;
+                }
+                // Apply exact XrBlit crop from symmetric render target to asymmetric OpenXR swapchain.
+                const float uSym = 0.5f + 0.5f * symNdcX;
+                const float vSym = 0.5f - 0.5f * symNdcY;
+                const float uXr = (uSym - uvRect.uOffset) / uvRect.uScale;
+                const float vXr = (vSym - uvRect.vOffset) / uvRect.vScale;
+                const float xrNdcX = 2.0f * uXr - 1.0f;
+                const float xrNdcY = 1.0f - 2.0f * vXr;
+                if (!Near(xrNdcX, hudNdc[0], 1.0e-3f) || !Near(xrNdcY, hudNdc[1], 1.0e-3f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: %s eye %u z=%g VFX NDC (%g,%g) != CurvedHUD NDC (%g,%g)\n",
+                                 hc.label, eyeIdx, zAsset, xrNdcX, xrNdcY, hudNdc[0], hudNdc[1]);
+                    return false;
+                }
+                eyeXrNdcX[eyeIdx] = xrNdcX;
+                eyeHudNdcX[eyeIdx] = hudNdc[0];
+            }
+        }
+        // Verify stereo convergence disparity matches the 2.0m curved HUD cylinder.
+        const float vfxDisparity = eyeXrNdcX[0] - eyeXrNdcX[1];
+        const float hudDisparity = eyeHudNdcX[0] - eyeHudNdcX[1];
+        if (!Near(vfxDisparity, hudDisparity, 1.0e-3f)) {
+            std::fprintf(stderr, "FAIL: %s binocular disparity mismatch (%g vs HUD %g)\n",
+                         hc.label, vfxDisparity, hudDisparity);
+            return false;
+        }
+    }
+
+    // Reject invalid inputs cleanly.
+    const XrPosef badAnchor{{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+    std::array<XrView, 2> validEyes{};
+    for (auto& e : validEyes) {
+        e.type = XR_TYPE_VIEW;
+        e.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+        e.fov = {-0.8f, 0.8f, 0.8f, -0.8f};
+    }
+    if (KatanaEyeCameras::BuildHudAligned(nativeView1, badAnchor, validEyes, kUnitsPerMeter, layout).has_value()) {
+        std::fprintf(stderr, "FAIL: BuildHudAligned accepted zero anchor quaternion\n");
+        return false;
+    }
+    KatanaHudEffectsLayout badLayout = layout;
+    badLayout.refU = 1.5f;
+    if (KatanaEyeCameras::BuildHudAligned(nativeView1, anchor, validEyes, kUnitsPerMeter, badLayout).has_value()) {
+        std::fprintf(stderr, "FAIL: BuildHudAligned accepted out-of-range refU\n");
+        return false;
+    }
+    return true;
+}
+
 
 }  // namespace
 
@@ -984,6 +1160,7 @@ int main() {
     if (!TestCurvedHudMathAndDualMatting()) { std::fprintf(stderr, "FAIL: TestCurvedHudMathAndDualMatting\n"); return 1; }
     if (!TestScreenEdgeVfxCameraAndOverheadConstantAngularSize()) { std::fprintf(stderr, "FAIL: TestScreenEdgeVfxCameraAndOverheadConstantAngularSize\n"); return 1; }
     if (!TestLockOnAndLtWorldSpaceUi()) { std::fprintf(stderr, "FAIL: TestLockOnAndLtWorldSpaceUi\n"); return 1; }
+    if (!TestMoraleHudAlignedView1Camera()) { std::fprintf(stderr, "FAIL: TestMoraleHudAlignedView1Camera\n"); return 1; }
     std::printf("katana_stereo_hud_test: all assertions passed\n");
     return 0;
 }

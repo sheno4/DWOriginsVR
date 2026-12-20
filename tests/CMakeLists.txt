@@ -11,9 +11,11 @@ option(DWORIGINSVR_TEST_HUD_PIXELS "Check WARP HUD output pixels" ON)
 set(DWVR_XR_SESSION_SOURCES
     xr_mock_runtime.cpp
     ../src/xr_session.cpp
+    ../src/xr_session_swapchains.cpp
     ../src/xr_session_transfer.cpp
     ../src/xr_blit.cpp
     ../src/xr_curved_hud.cpp
+    ../src/xr_curved_hud_math.cpp
     ../src/xr_depth_blit.cpp
 )
 
@@ -69,6 +71,7 @@ add_executable(katana_stereo_hud_test
     ${DWVR_STEREO_MATH_SOURCES}
     ../src/xr_blit.cpp
     ../src/xr_curved_hud.cpp
+    ../src/xr_curved_hud_math.cpp
 )
 dwvr_configure_test(katana_stereo_hud_test)
 target_link_libraries(katana_stereo_hud_test PRIVATE d3d12 d3dcompiler)
@@ -85,6 +88,7 @@ add_executable(katana_stereo_runtime_test
     ${DWVR_STEREO_MATH_SOURCES}
     ../src/xr_blit.cpp
     ../src/xr_curved_hud.cpp
+    ../src/xr_curved_hud_math.cpp
 )
 dwvr_configure_test(katana_stereo_runtime_test)
 target_link_libraries(katana_stereo_runtime_test PRIVATE d3d12 d3dcompiler)

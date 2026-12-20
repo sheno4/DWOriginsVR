@@ -31,6 +31,10 @@ constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
 constexpr std::size_t kViewParamReadRva = 0x1cffdae;
 constexpr std::size_t kPostBuildViewParamRva = 0x1d00e01;
 constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
+constexpr std::size_t kEffectSubmitViewSelectRva = 0x42b57c;
+constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
+constexpr std::size_t kEffectInstanceIdOffset = 0x1c8;
+constexpr std::uint32_t kEffectView1FlagBit = 0x02u;
 constexpr std::size_t kViewHdriFogMaskOffset = 0x3a7c;
 constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kViewRect = 0x1e9c;
@@ -109,6 +113,11 @@ constexpr std::uint8_t kGlobalSceneSkipTargetBytes[]{
 constexpr std::uint8_t kViewParamReadBytes[]{
     0x48, 0x8b, 0x4d, 0xf0, 0x48, 0x83, 0xc1, 0x04, 0xe8, 0x55, 0xa8, 0x32, 0xfe,
 };
+// EffectManager::SubmitEffects: checks [rsi+0x180] bit 1 to route an effect
+// instance to View 1 ([0x143bf4b20]) instead of View 0 ([0x143bf4b08]).
+constexpr std::uint8_t kEffectSubmitViewSelectBytes[]{
+    0x8b, 0x86, 0x80, 0x01, 0x00, 0x00, 0xd1, 0xe8, 0xa8, 0x01, 0x4c, 0x8b, 0x0d, 0x93, 0x95, 0x7c,
+};
 
 struct PrimaryCameraClone {
     alignas(16) std::array<std::byte, kStackCameraSize> storage{};
@@ -135,6 +144,14 @@ struct PrimaryCameraClone {
 };
 
 std::atomic<std::uint32_t> reportedStages{};
+std::atomic<std::uint64_t> moraleHudEffectLastTickMs{};
+constexpr std::uint32_t kEmptyEffectLogSlot = 0xffffffffu;
+std::array<std::atomic<std::uint32_t>, 16> loggedView1EffectIds{
+    kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
+    kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
+    kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
+    kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
+};
 thread_local PrimaryCameraClone primaryCameraClone;
 
 enum class Stage : std::uint32_t {
@@ -152,7 +169,44 @@ enum class Stage : std::uint32_t {
     UnculledStereoViewsReady,
     RightPostBuildViewParamSynced,
     RightHdriFogMaskSynced,
+    MoraleHudEffectAligned,
 };
+
+void LogUniqueView1Effect(std::uint32_t effectId, bool hudAligned) noexcept {
+    if (effectId == kEmptyEffectLogSlot) {
+        return;
+    }
+    for (auto& slot : loggedView1EffectIds) {
+        auto current = slot.load(std::memory_order_relaxed);
+        if (current == effectId) {
+            return;
+        }
+        if (current == kEmptyEffectLogSlot &&
+            slot.compare_exchange_strong(current, effectId, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            char message[128]{};
+            std::snprintf(message, sizeof(message), "Katana View 1 effect observed: id=0x%x (hudAligned=%u).",
+                          effectId, static_cast<unsigned>(hudAligned));
+            Log(message);
+            return;
+        }
+    }
+}
+
+void ObserveEffectViewSubmit(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rsi) {
+        return;
+    }
+    const auto flags = Read<std::uint32_t>(ctx.rsi + kEffectInstanceFlagsOffset);
+    if ((flags & kEffectView1FlagBit) == 0u) {
+        return;
+    }
+    const auto effectId = Read<std::uint32_t>(ctx.rsi + kEffectInstanceIdOffset);
+    const bool hudAligned = IsKatanaMoraleHudEffectId(effectId);
+    if (hudAligned) {
+        moraleHudEffectLastTickMs.store(GetTickCount64(), std::memory_order_release);
+    }
+    LogUniqueView1Effect(effectId, hudAligned);
+}
 
 bool FirstReport(Stage stage) noexcept {
     const auto bit = 1u << static_cast<std::uint32_t>(stage);
@@ -319,12 +373,26 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
     const std::span camera{reinterpret_cast<std::byte*>(ctx.rbp + 0xd0), KatanaCameraBasis{}.size()};
     const auto& frame = job.request->frame;
     if (slot == kKatanaEffectsLeftSlot) {
-        // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
-        // fixed 45 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
-        // authored projection and apply only head-relative IPD displacement so
-        // screen-edge VFX stay on the VR perimeter instead of shrinking to center.
-        job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
-            camera, frame.head, frame.views, kUnitsPerMeter);
+        const auto nowMs = GetTickCount64();
+        const auto lastMoraleMs = moraleHudEffectLastTickMs.load(std::memory_order_acquire);
+        if (IsKatanaMoraleHudEffectActive(nowMs, lastMoraleMs)) {
+            // Morale-change VFX (0x280/0x281) live on View 1 and belong on the
+            // bottom-right corner of the world-locked 4:3 curved HUD rather than
+            // head-locked in front of the player's eyes.
+            job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
+                camera, job.request->anchor, frame.views, kUnitsPerMeter);
+            if (job.effectsCameras && FirstReport(Stage::MoraleHudEffectAligned)) {
+                Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
+            }
+        }
+        if (!job.effectsCameras) {
+            // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
+            // fixed 56.1 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
+            // authored projection and apply only head-relative IPD displacement so
+            // screen-edge VFX stay on the VR perimeter instead of shrinking to center.
+            job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
+                camera, frame.head, frame.views, kUnitsPerMeter);
+        }
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
         constexpr float zeroRoll = 0.0f;
@@ -613,6 +681,7 @@ void FinishJob(SafetyHookContext& ctx) noexcept {
 }
 
 constexpr std::array kViewJobSites{
+    Site{kEffectSubmitViewSelectRva, kEffectSubmitViewSelectBytes, &ObserveEffectViewSubmit},
     Site{0x1ad8530, kBeginBytes, &BeginJob},
     Site{0x1cfdda7, kCameraHdriBytes, &PrepareCameraHdri},
     Site{0x1cff569, kSavedCameraHistoryBytes, &ObserveNativeCameraHistoryWrite},

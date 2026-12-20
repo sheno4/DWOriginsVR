@@ -47,6 +47,29 @@ private:
 };
 
 
+struct KatanaHudEffectsLayout {
+    float distanceMeters{2.0f};
+    float arcWidthMeters{3.36f};
+    float heightMeters{2.52f};
+    float cylinderRadiusMeters{2.65f};
+    float authoredAspect{16.0f / 9.0f};
+    float refU{0.85f};
+    float refV{0.85f};
+};
+
+// Returns true for View-1 screen-space effect IDs that belong on the world-locked
+// 4:3 curved HUD rather than head-locked full-FOV eye space (morale UP/DOWN VFX
+// spawned at 0x140095740: 0x280 = morale up, 0x281 = morale down).
+constexpr bool IsKatanaMoraleHudEffectId(std::uint32_t effectId) noexcept {
+    return effectId == 0x280u || effectId == 0x281u;
+}
+
+// Returns true while a recently submitted morale HUD effect is within its active window.
+constexpr bool IsKatanaMoraleHudEffectActive(std::uint64_t nowMs, std::uint64_t lastSeenMs,
+                                             std::uint64_t graceMs = 150u) noexcept {
+    return lastSeenMs != 0u && nowMs >= lastSeenMs && (nowMs - lastSeenMs) <= graceMs;
+}
+
 class KatanaEyeCameras {
 public:
     // Both transforms start with the same unpublished native camera. A bad
@@ -64,6 +87,16 @@ public:
                                                                      const XrPosef& anchor,
                                                                      const std::array<XrView, 2>& eyes,
                                                                      float unitsPerMeter) noexcept;
+
+    // Anchors View 1 (views[1]/views[7]) onto the world-locked yaw-only 4:3 curved
+    // HUD cylinder using each eye's OpenXR symmetric bounding frustum so HUD-bound
+    // effects (such as morale-change bottom-right VFX 0x280/0x281) stay glued to
+    // the curved HUD instead of floating head-locked in front of the eyes.
+    static std::optional<KatanaEyeCameras> BuildHudAligned(std::span<const std::byte> nativeCamera,
+                                                           const XrPosef& anchor,
+                                                           const std::array<XrView, 2>& eyes,
+                                                           float unitsPerMeter,
+                                                           const KatanaHudEffectsLayout& layout = {}) noexcept;
 
     // Apply only the optical fields to the engine's own camera storage.
     bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;

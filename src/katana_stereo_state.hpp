@@ -37,6 +37,7 @@ inline constexpr std::size_t kSurfaceVtable = 0x355eb78;
 inline constexpr std::size_t kPushColorBinding = 0x9d8b90;
 inline constexpr std::size_t kCopyColorBinding = 0x220c040;
 inline constexpr std::size_t kPopColorBinding = 0x9d8060;
+inline constexpr std::size_t kClearColorValue = 0x1fd80e0;
 inline constexpr std::size_t kClearBindings = 0x1c7d790;
 inline constexpr std::size_t kWriterSetViewport = 0xce1840;
 inline constexpr std::size_t kWriterSetScissorRect = 0xce13a0;
@@ -263,6 +264,25 @@ inline bool HasSkyLight(const void* record) noexcept {
     return record && Read<const void*>(record, 8);
 }
 
+inline bool IsGraphNode(const void* record, const void* instance, std::uint32_t id, std::uint32_t type) noexcept {
+    if (!record || Read<const void*>(record, 0x30) != instance) {
+        return false;
+    }
+    const auto* headerRef = Read<const void*>(record, 0x20);
+    const auto* header = headerRef ? Read<const void*>(headerRef) : nullptr;
+    return header && Read<std::uint32_t>(header, 0x0c) == id && Read<std::uint32_t>(header, 0x10) == type;
+}
+
+inline bool IsGraphNodeClass(const void* record, const void* instance, std::uint32_t type) noexcept {
+    if (!record || Read<const void*>(record, 0x30) != instance) {
+        return false;
+    }
+    const auto* headerRef = Read<const void*>(record, 0x20);
+    const auto* header = headerRef ? Read<const void*>(headerRef) : nullptr;
+    return header && Read<std::uint32_t>(header, 0x10) == type;
+}
+
+std::span<const Site> GetKatanaStockStereoPassSites() noexcept;
 std::span<const Site> GetKatanaStereoSkySites() noexcept;
 std::span<const Site> GetKatanaStereoShadowFxSites() noexcept;
 std::span<const Site> GetKatanaStereoExposureFxSites() noexcept;

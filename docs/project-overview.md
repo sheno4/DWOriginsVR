@@ -2,7 +2,7 @@
 
 `DWOriginsVR` 是面向《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）的 Windows x64 **原生同帧双眼 OpenXR VR Mod**。
 
-该项目完全基于对光荣特库摩自研 **Katana Engine（Direct3D 12）** 可执行文件 `DWORIGINS.exe` 的深度二进制逆向工程实现——不依赖 UEVR 等外部通用注入框架，而是通过 256 处经静态反汇编校验的二进制挂接点，直接扩展引擎原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层提交（`XR_KHR_composition_layer_depth`）、6DoF 头部自由观察、全链路头显视锥单位剔除、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
+该项目完全基于对光荣特库摩自研 **Katana Engine（Direct3D 12）** 可执行文件 `DWORIGINS.exe` 的深度二进制逆向工程实现——不依赖 UEVR 等外部通用注入框架，而是通过 257 处经静态反汇编校验的二进制挂接点，直接扩展引擎原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层提交（`XR_KHR_composition_layer_depth`）、6DoF 头部自由观察、全链路头显视锥单位剔除、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
 
 > **核心定位与交互方式**
 > - 保持原版第三人称跟随视角 + **6DoF 头部自由观察**（头显平移与旋转直接驱动左右眼相机、全场景与全单位视野剔除）。
@@ -35,7 +35,7 @@
 flowchart TD
     A["InitializeASI (src/mod.cpp)"] --> B["Build SHA-256 校验 (game_build.cpp) + 启动模式判定 (vr_launch_mode.cpp)"]
     B -->|未激活 VR / 非目标构建| Z["直接返回（平面游玩零 Hook / 零开销）"]
-    B -->|激活 VR| C["安装 256 处校验挂接点（MinHook / SafetyHook）"]
+    B -->|激活 VR| C["安装 257 处校验挂接点（MinHook / SafetyHook）"]
     C --> D["DXGI 与 Present 队列接管<br/>dxgi_hooks.cpp / katana_present_source.cpp"]
     D --> E["OpenXR 会话、推荐单眼分辨率与帧同步<br/>xr_session.cpp / katana_xr_resolution.cpp / native_stereo_session.cpp"]
     E --> F["预测显示时刻采样 6DoF 位姿与双目非对称视锥"]
@@ -127,35 +127,38 @@ DWOriginsVR/
 ├── docs/                                # 逆向分析与项目文档
 │   ├── project-overview.md              # 本文档：完整架构、子系统、构建、测试与维护手册
 │   ├── maintenance-guide.md             # 维护与故障排查指南：模块边界、故障定位表、已知边界与发版流程
-│   ├── reverse-engineering-catalog.md   # 256 处完整 Hook RVA 附录、引擎内存布局、单位剔除与版本迁移手册
+│   ├── reverse-engineering-catalog.md   # 257 处完整 Hook RVA 附录、引擎内存布局、单位剔除与版本迁移手册
 │   ├── katana-camera.md                 # 游戏相机结构体偏移、矩阵约定与资产解包分析
 │   ├── katana-render-pipeline.md        # Katana 原版渲染管线深度逆向记录
 │   ├── katana-sky-overhead.md           # 双眼天空、体积云、3D 头顶 UI 与日志字段手册
 │   ├── native-render-entry.md           # 原生双视图封装图 0x4C54A89C 入口分析
 │   └── stereo-dlss-21711288.md          # 双目 DLSS 隔离、时间历史与关升频 UI 视口对齐逆向记录
-├── src/                                 # VR 核心插件 C++20 源码（73 个文件）
+├── src/                                 # VR 核心插件 C++20 源码（76 个文件）
 │   ├── mod.{hpp,cpp}                    # InitializeASI 入口、会话编排与回调分发
 │   ├── game_build.{hpp,cpp}             # DWORIGINS.exe 文件大小与 SHA-256 精确校验
 │   ├── vr_launch_mode.{hpp,cpp}         # 启动模式（默认 auto，CLI/Env 覆盖）与防 SteamVR 冷启动
-│   ├── log.{hpp,cpp}                    # 线程安全日志文件输出（DWOriginsVR.log）
+│   ├── log.{hpp,cpp}                    # 线程安全日志输出（启动轮转 DWOriginsVR.prev.log + 单次 8 MiB 上限）
 │   ├── dxgi_hooks.{hpp,cpp}             # DXGI 交换链与 D3D12 呈现拦截
 │   ├── xr_session.{hpp,cpp}             # OpenXR 实例/扩展协商（含深度层）/会话/同帧双目生命周期
 │   ├── xr_session_internal.hpp          # OpenXR 内部结构定义
-│   ├── xr_session_transfer.cpp          # D3D12 眼图、深度层与 HUD 资源转移、同步与层提交
+│   ├── xr_session_swapchains.cpp        # OpenXR 颜色/深度/菜单交换链与 D3D12 拷贝命令槽生命周期
+│   ├── xr_session_transfer.cpp          # 逐帧 D3D12 眼图、深度层与 HUD 资源转移、校验与层提交
 │   ├── xr_blit.{hpp,cpp}                # GPU 缩放/色彩空间转换与非对称 FOV 裁剪管线
 │   ├── xr_depth_blit.{hpp,cpp}          # GPU 点采样深度裁剪与 Reverse-Z 到标准 [0,1] 转换管线
-│   ├── xr_curved_hud.{hpp,cpp}          # 双底差值抠图、全 FOV 淡出、4:3 弧面圆柱 HUD 与深度盖章渲染器
+│   ├── xr_curved_hud.{hpp,cpp}          # 4:3 弧面圆柱 HUD 的 HLSL 着色器与 D3D12 渲染/深度盖章管线
+│   ├── xr_curved_hud_math.cpp           # 纯数学：双底差值抠图、全 FOV 淡出检测与圆柱投影常量计算
 │   ├── native_stereo_session.{hpp,cpp}  # 同帧双眼帧配对、锚点更新与健康度统计协调器
 │   ├── katana_present_source.{hpp,cpp}  # 游戏提交队列与真实后缓冲识别
 │   ├── katana_xr_resolution.{hpp,cpp}   # Katana 内部渲染分辨率与 OpenXR 单眼分辨率同步
 │   ├── katana_ui_viewport.hpp           # 颜色目标完整视口/裁剪矩形计算与校验纯逻辑头
 │   ├── katana_stereo.hpp                # 双目纯数学层聚合头（引入以下 3 个数学子模块）
 │   ├── katana_stereo_internal.hpp       # 相机字段布局与刚体矩阵内部辅助
-│   ├── katana_stereo_camera.{hpp,cpp}   # 纯数学：双目相机、头部剔除相机与按眼提交历史
+│   ├── katana_stereo_camera.{hpp,cpp}   # 纯数学：双目相机、头部剔除相机、HUD 对齐特效相机与按眼历史
 │   ├── katana_stereo_sky_math.{hpp,cpp} # 纯数学：天空/云对齐、四角光线、非对称视锥与太阳投影库
 │   ├── katana_stereo_ui_math.{hpp,cpp}  # 纯数学：3D 公告牌、HUD 平面、布局包映射与深度解码
 │   ├── katana_stereo_state.hpp          # 帧内 TLS Recording 状态、Stage 位与 Hook Site 定义
-│   ├── katana_stock_stereo.{hpp,cpp}    # 原生双视图封装图驱动、安全清屏隔离与核心渲染循环挂钩
+│   ├── katana_stock_stereo.{hpp,cpp}    # 原生双视图封装图驱动、子图实例化、视图观察与 Hook 总装
+│   ├── katana_stock_stereo_passes.cpp   # BeginScene 压栈守卫、EndScene 深度抓帧、右眼安全清屏与离开恢复
 │   ├── katana_stock_stereo_report.cpp   # 渲染目标采集辅助与周期/变化诊断日志报告
 │   ├── katana_native_views.{hpp,cpp}    # 原生双目视图生产、提交匹配与相机写入
 │   ├── katana_native_views_internal.hpp # 视图生产内部常量与注册阶段枚举
@@ -195,7 +198,7 @@ DWOriginsVR/
 │   ├── vr_launch_mode_test.cpp          # 启动模式优先级、CLI/Env 与 SteamVR 防冷启动测试
 │   └── katana_eye_adaptation_parity_test.cpp # EA2 2x1 UAV、右眼安全清屏、4KCB 与 LensSimulate 重置单测
 └── tools/                               # 离线二进制逆向、静态审计与发版打包工具
-    ├── audit_stereo_hooks.py            # 256 处 Hook 签名、重叠与内部分支静态审计门禁
+    ├── audit_stereo_hooks.py            # 257 处 Hook 签名、重叠与内部分支静态审计门禁
     ├── package_release.py               # 生成直接分发的 dist/<ver>/DWOriginsVR-<ver>.zip
     ├── native_view_pe.py                # PE 解析与代码引用扫描
     ├── audit_native_graph_schema.py     # 原版渲染图节点 Schema 提取
@@ -231,7 +234,7 @@ cmake --build build/native-stereo
 ### 5.3 全套静态审计与离线单元测试
 
 ```powershell
-# 1. 静态校验全部 256 处二进制 Hook（签名、间距、内部分支）
+# 1. 静态校验全部 257 处二进制 Hook（签名、间距、内部分支）
 python tools/audit_stereo_hooks.py `
   "<游戏目录>\DWORIGINS.exe" `
   "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
@@ -284,7 +287,7 @@ python tools/package_release.py --version 0.1.0 `
 3. **实机验证原则**：离线单元测试与日志只能证明代码路径和数值自洽，最终画面表现必须以头显实机游玩为准。
 4. **完整文档索引**：
    - [维护与故障排查指南](maintenance-guide.md)
-   - [逆向手册与 256 处 Hook 全景清单](reverse-engineering-catalog.md)
+   - [逆向手册与 257 处 Hook 全景清单](reverse-engineering-catalog.md)
    - [双目 DLSS 与关升频 UI 对齐](stereo-dlss-21711288.md)
    - [游戏相机静态分析](katana-camera.md)
    - [Katana 原版渲染管线逆向记录](katana-render-pipeline.md)
