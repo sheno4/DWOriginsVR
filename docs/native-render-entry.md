@@ -113,7 +113,7 @@ Perspective 的 `+0x4B8` 虚方法返回 HDRI 资源，`0x1CFFF67` 随后按实�
 使用已安装 Capstone 和 Unicorn 的 Python 3.10 或更新版本，从项目目录执行：
 
 ```powershell
-python tools/audit_native_graph_schema.py 'S:\SteamLibrary\steamapps\common\DWORIGINS\DWORIGINS.exe'
+python tools/audit_native_graph_schema.py '<游戏目录>\DWORIGINS.exe'
 python tools/prepare_geometry_eye.py --output build/unpacked/geometry-bindings.json
 ```
 

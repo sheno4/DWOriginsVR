@@ -27,11 +27,11 @@ bool TestValueParsing() {
 bool TestCommandLineParsing() {
     VrLaunchMode mode{};
     // Directory/exe name containing "vr" or "-vr" must NEVER trigger a VR flag.
-    if (ParseVrLaunchModeFromCommandLine(L"\"S:\\Games\\DWOriginsVR-vr\\DWORIGINS.exe\" -fullscreen", mode)) {
+    if (ParseVrLaunchModeFromCommandLine(L"\"D:\\Games\\DWOriginsVR-vr\\DWORIGINS.exe\" -fullscreen", mode)) {
         std::fprintf(stderr, "FAIL: argv[0] path falsely triggered VR mode\n");
         return false;
     }
-    if (!ParseVrLaunchModeFromCommandLine(L"\"S:\\SteamLibrary\\DWORIGINS.exe\" --vr", mode) ||
+    if (!ParseVrLaunchModeFromCommandLine(L"\"D:\\SteamLibrary\\DWORIGINS.exe\" --vr", mode) ||
         mode != VrLaunchMode::On) {
         std::fprintf(stderr, "FAIL: --vr not parsed\n");
         return false;
