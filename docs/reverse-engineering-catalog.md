@@ -1,13 +1,13 @@
-# Katana Engine 二进制逆向手册与 254 处 Hook 全景清单
+# Katana Engine 二进制逆向手册与 256 处 Hook 全景清单
 
-本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、254 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
+本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、256 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
 
 > **目标二进制基线**
 > - 可执行文件：`DWORIGINS.exe`（Steam App `2384580` / Steam Build `21711288` / 文件版本 `1.0.1.2`）
 > - 镜像基址：`0x140000000`（下文地址如无特殊说明均为相对镜像基址的十六进制 RVA）
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
-> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **17 个现役文件 / 254 处挂接点 / 0 项异常**
+> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **17 个现役文件 / 256 处挂接点 / 0 项异常**
 
 ---
 
@@ -41,21 +41,22 @@
 | `0x3C42744` | 静态阴影失效 Key 全局变量 | `0xCB752C` 按眼隔离，防止双眼互刷缓存 |
 | `0x3C2A2E4` | `plEyeAdaptation2` `4KCB` 全局标记字节 | `0x28A468A` 按当前实例持有的 Bloom 纹理尺寸同步，防右眼泛光/曝光错位 |
 | `0x3C2A080` | `LensSimulate::Exec` 模式全局变量 | `0x1DE01EF` 按眼隔离，并配合 `0x1DE0208` 跨 `monoSkipped` 断层同步右眼 `IsFirstExec` |
+| `RenderContext+0x330` / `+0x648` / `+0x6C8` | 每视槽 3 帧 EA2 曝光 GPU→CPU 读回环（步长 `0x18`）及读回曝光/平均亮度 | 切场后右眼 `Apply::ClearResetPlanes`（`0x1FD4D50`）曾清零共享 `EA2OutputExposureScale`，3 帧后 `0x1EC27F0` 得 `1/1e-7` 致右眼全白；现由 `0x1FD4E04` 禁清主眼平面、`0x1EC27F4` 将槽 6 预曝光对齐槽 0 |
 | `0x3B84D20` | `vmPrevW2P` 录制期全局矩阵 | 经 `0x2288C80` 提供器在录制期安全读取，不强改写 |
 
 ---
 
-## 2. 254 处二进制挂接点按子系统分布总览
+## 2. 256 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
-| `src/katana_scene_registration.cpp` | 60 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与旧特效合并镜像 |
+| `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与旧特效合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
 | `src/katana_stereo_shadows_fx.cpp` | 26 | 静态阴影缓存与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
 | `src/katana_stereo_sky.cpp` | 25 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼统一太阳光照输入与地平线裁剪、天空穹顶偏移、体积云采样相位（模 16）、28 组风速累加器与 `VCLOUD` UV 坐标同步（`0x2617FBE`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动序列与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 深度测试禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
 | `src/katana_stereo_water_fx.cpp` | 12 | `WaterObjA` 与实时 `StaticNature` `OceanSim` 双生体水面同步：`FFT::Create` 确定性种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口时钟/风浪对齐（`0x26662B0`）与尾点泡沫/UV/涟漪池镜像（`0x26664CC`）、水面网格非对称投影保护（`0x2668B13`） |
-| `src/katana_stereo_exposure_fx.cpp` | 14 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
+| `src/katana_stereo_exposure_fx.cpp` | 15 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、右眼切场重置禁清主眼平面（`0x1FD4E04`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
 | `src/katana_head_culling.cpp` | 13 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
 | `src/katana_native_views.cpp` | 12 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过重复全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`） |
 | `src/katana_stereo_ui_overhead.cpp` | 12 | `#328` 头顶世界坐标投影（`0x184FDF0`）、深度标定（`0x17B24A9`）、锁定标记/LT 战区武将强制 3D 路由（`0x17E8980`）与各场景投影归属提交 |
@@ -66,7 +67,7 @@
 | `src/katana_eye_bindings.cpp` | 4 | 右眼几何/离屏/反射槽位绑定记录与替换（`0x4DAB0F`/`0x4DAB99`/`0x9185F0`/`0x1922F9F`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **254** | **覆盖 17 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **256** | **覆盖 17 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 
 > 专项深度逆向文档：
 > - 渲染图节点与资源绑定：[docs/katana-render-pipeline.md](katana-render-pipeline.md)、[docs/native-render-entry.md](native-render-entry.md)
@@ -149,7 +150,7 @@ python tools/audit_stereo_hooks.py `
 
 ---
 
-## 6. 附录：全部 254 处静态审计挂接点完整 RVA 清单（Build 21711288）
+## 6. 附录：全部 256 处静态审计挂接点完整 RVA 清单（Build 21711288）
 
 下表由源码与 `tools/audit_stereo_hooks.py` 直接提取，按源文件和 RVA 升序排列，供后续游戏补丁迁移时逐项核对。
 
@@ -235,7 +236,7 @@ python tools/audit_stereo_hooks.py `
 | `0x22554E8` | `kExecuteBytes` | *(inline/manual hook)* | 21 |
 | `0x225550A` | `kPostSignalBytes` | *(inline/manual hook)* | 11 |
 
-### `katana_scene_registration.cpp`（60 处）
+### `katana_scene_registration.cpp`（61 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -297,10 +298,11 @@ python tools/audit_stereo_hooks.py `
 | `0x1DFE097` | `kDirectionalMaskBytes` | `RegisterRightLightsRbx` | 10 |
 | `0x1DFE225` | `kDirectionalAltMaskBytes` | `RegisterRightLightsRax` | 13 |
 | `0x1E08D30` | `kShadowMaskLoopBytes` | `ExtendShadowMaskLoop` | 16 |
+| `0x1EC27F4` | `kPreExposureLightTableBytes` | `SyncRightPreExposure` | 15 |
 | `0x1F554DE` | `kStaticTerrainMaskBytes` | `RegisterRightStaticTerrain` | 9 |
 | `0x1F56A81` | `kFrustumR15Bytes` | `ExtendFrustumCheckR15` | 12 |
 
-### `katana_stereo_exposure_fx.cpp`（14 处）
+### `katana_stereo_exposure_fx.cpp`（15 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -316,6 +318,7 @@ python tools/audit_stereo_hooks.py `
 | `0x1FD2F4D` | `kApplyEa2SwapGateBytes` | `GuardRightApplyEa2Swap` | 16 |
 | `0x1FD2F90` | `kApplyEa2SwapAfterGetBytes` | `SubstituteRightApplyEa2Texture` | 16 |
 | `0x1FD305E` | `kApplyEa2FinalizeBytes` | `FinalizeApplyEa2Texture` | 16 |
+| `0x1FD4E04` | `kApplyResetPlaneClearBytes` | `ProtectPrimaryEa2ResetClear` | 16 |
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 

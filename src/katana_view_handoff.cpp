@@ -152,6 +152,33 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
            IsKatanaGameplayDepthRange(Read<float>(rightView + 0x140), Read<float>(rightView + 0x144));
 }
 
+bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept {
+    // Never true without an active OpenXR stereo session (flatscreen untouched).
+    if (!ready.load(std::memory_order_acquire) || !packageAddress) {
+        return false;
+    }
+    if (job.stack && job.captureRequested && job.package == packageAddress && job.views[0] && job.views[1]) {
+        return true;
+    }
+    if (inFlightStereoPackage.load(std::memory_order_acquire) == packageAddress) {
+        return true;
+    }
+    const auto* package = reinterpret_cast<const void*>(packageAddress);
+    AcquireSRWLockShared(&handoff);
+    const bool matches = std::ranges::any_of(preparedScenes, [package](const auto& entry) {
+        return entry.stereoViewsReady && entry.package == package;
+    });
+    ReleaseSRWLockShared(&handoff);
+    if (matches) {
+        return true;
+    }
+    const auto leftView = Read<std::uintptr_t>(packageAddress + kViewSlots);
+    const auto rightView = Read<std::uintptr_t>(packageAddress + kViewSlots + sizeof(void*) * kKatanaStereoRightSlot);
+    return leftView != 0 && rightView != 0 && leftView != rightView &&
+           IsKatanaGameplayDepthRange(Read<float>(leftView + 0x140), Read<float>(leftView + 0x144)) &&
+           IsKatanaGameplayDepthRange(Read<float>(rightView + 0x140), Read<float>(rightView + 0x144));
+}
+
 bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene) noexcept {
     if (!ready.load(std::memory_order_acquire) || selectedScene.load(std::memory_order_acquire) == 0) {

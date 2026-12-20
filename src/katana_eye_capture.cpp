@@ -1,7 +1,6 @@
 #include "katana_eye_capture.hpp"
 
 #include "katana_eye_output.hpp"
-#include "katana_flash_probe.hpp"
 #include "katana_present_source.hpp"
 #include "log.hpp"
 #include "mod.hpp"
@@ -318,9 +317,6 @@ bool RecordEye(CaptureState& state, Capture& capture, std::uint32_t eye, const P
         !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
         return false;
     }
-    RecordKatanaFlashProbeDirectCopy(capture.pair.frameSerial, eye, FlashProbeStage::P6_PreHdr3Eye,
-                                     list, copy.destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                     capture.device.Get());
     copy.source = std::move(source->resource);
     capture.eyes[eye] = std::move(copy);
     ++capture.decodedEyes;
@@ -386,10 +382,6 @@ bool RecordHudPass(CaptureState& state, Capture& capture, std::uint32_t passInde
         !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
         return false;
     }
-    RecordKatanaFlashProbeDirectCopy(capture.pair.frameSerial, passIndex,
-                                     passIndex == 0u ? FlashProbeStage::P7_HudBlack : FlashProbeStage::P7_HudGray,
-                                     list, copy.destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                     capture.device.Get());
     copy.source = std::move(source->resource);
     capture.hud[passIndex] = std::move(copy);
     if (capture.hud[0].destination && capture.hud[1].destination) {
@@ -748,7 +740,6 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
         // and per-eye depth) for the XR transfer. Publication runs outside the capture lock.
         PublishKatanaStereoEyes(ready.pair, outputs, hudOutputs, depthOutputs);
     }
-    ConfirmKatanaFlashProbe(queue, list);
 }
 
 void ResetKatanaEyeCapture(std::uint64_t frameSerial) noexcept {

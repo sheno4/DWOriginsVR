@@ -1,6 +1,5 @@
 #pragma once
 
-#include "katana_flash_probe.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
 #include "katana_water_parity.hpp"
@@ -75,6 +74,7 @@ struct Recording {
     std::uint32_t depthEyes{};
     const void* primaryExposureTexture{};
     const void* primaryEa2Texture{};
+    const void* primaryLensPlaneTable{};
     std::uint16_t primaryEa2Width{};
     std::uint16_t primaryEa2Height{};
     bool rightEyeUsingPrimaryEa2{};
@@ -144,8 +144,6 @@ struct Recording {
     std::array<unsigned, 2> hudBlurMatUploads{};
     std::array<unsigned, 2> hudCase8Composites{};
     std::array<unsigned, 2> hudWideQuads{};
-    bool flashProbeActive{};
-    std::array<FlashProbeEyeCpu, 2> flashProbeCpu{};
 };
 
 enum class Stage : std::uint64_t {

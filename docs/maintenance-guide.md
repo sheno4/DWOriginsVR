@@ -21,7 +21,7 @@
 | **分辨率与双目 DLSS** | `src/katana_xr_resolution.*`、`src/katana_dlss_stereo.*` | OpenXR 推荐分辨率同步、Streamline 双视口隔离、64 槽快照与帧生成禁用 |
 | **特效、曝光、天空与水面** | `src/katana_stereo_sky.cpp`、`src/katana_stereo_shadows_fx.cpp`、`src/katana_stereo_exposure_fx.cpp`、`src/katana_stereo_water_fx.cpp` | 天空/体积云、阴影/点光/体积雾/Glare、EA2 曝光/`4KCB`/`LensSimulate`、实时 `OceanSim` 水面同步 |
 | **3D 头顶 UI 与双底 HUD** | `src/katana_stereo_ui.*`、`src/katana_stereo_ui_overhead.cpp`、`src/katana_stereo_ui_packets.cpp`、`src/katana_stereo_ui_ssl.cpp` | `#334` 黑/灰双底 HUD 抠图与视口校验、`#328` 布局树与绘制包追踪、3D 世界空间单位/锁定/LT UI |
-| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/package_release.py` | 254 处 Hook 静态安全审计与 ZIP 发布包生成 |
+| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/package_release.py` | 256 处 Hook 静态安全审计与 ZIP 发布包生成 |
 
 ### 核心运行线程模型
 
@@ -85,7 +85,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 ## 4. 已知边界与推荐演进方向
 
 1. **强绑定单一游戏构建（Steam Build `21711288`）**
-   - 目前 254 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
+   - 目前 256 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
    - **演进方向**：可按 [docs/reverse-engineering-catalog.md](reverse-engineering-catalog.md) 第 5–6 节逐项迁移 RVA，长期可考虑为高频变动函数引入受控的 AOB/调用图重定位层（仍保留启动期签名与内部分支安全校验）。
 2. **多场景头显长期实测覆盖**
    - 离线测试覆盖全部数学模型、D3D12 WARP 抠图/传输、DLSS 状态机、曝光/清屏策略与水面同步逻辑，但无法替代真实头显在全章节（昼/夜/雨雾/水面/大地图/过场特写/不同 OpenXR 运行时 VDXR·SteamVR·Meta Link）的视觉验收。
@@ -100,7 +100,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 发布新版本（例如 `v0.1.0` 或 `v0.2.0`）时按顺序执行：
 
 1. **全量验证通过**：
-   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `254 sites in 17 files, 0 findings`
+   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `256 sites in 17 files, 0 findings`
    - `ctest --test-dir build/tests --output-on-failure` → `9/9 Passed`
    - Release 编译 `build/native-stereo` **0 错误、0 警告**，产出 `build/native-stereo/DWOriginsVR.asi`。
 2. **生成 ZIP 发布包**：

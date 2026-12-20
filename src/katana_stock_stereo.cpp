@@ -4,7 +4,6 @@
 #include "katana_eye_adaptation_parity.hpp"
 #include "katana_eye_bindings.hpp"
 #include "katana_eye_capture.hpp"
-#include "katana_flash_probe.hpp"
 #include "katana_stereo.hpp"
 #include "katana_stereo_state.hpp"
 #include "katana_stereo_ui.hpp"
@@ -51,7 +50,6 @@ constexpr std::uint32_t kHdrOutputEndNode = 0x01880985;
 constexpr std::uint32_t kHdrOutputClass = 0x28916ad0;
 constexpr std::uint32_t kBeginSceneClass = 0xe2c0442a;
 constexpr std::uint32_t kClearSceneClass = 0xcd713e46;
-constexpr std::uint32_t kNatureSkyClass = 0x1709f9d7;
 constexpr std::size_t kAuthoredViewTable = 0x2f945e8;
 constexpr std::size_t kDrsRect = 0x1e88;
 constexpr std::size_t kViewport = 0x1e9c;
@@ -314,8 +312,6 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             pair->views[1] == View(package, kKatanaStereoRightSlot) &&
             IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
             recording.pair = pair;
-            recording.flashProbeActive =
-                BeginKatanaFlashProbeFrame(*pair, GetKatanaNativeViewStats().monoSkippedRight);
         }
         return;
     }
@@ -354,9 +350,6 @@ void ObserveWorldView(SafetyHookContext& ctx) noexcept {
     const auto* expected = work.pair ? work.pair->views[eye] : View(work.scene.package, work.slot);
     if (view && view == expected) {
         work.viewEyes |= 1u << eye;
-        if (work.flashProbeActive) {
-            work.flashProbeCpu[eye].viewAccepted = 1u;
-        }
     }
 }
 
@@ -385,10 +378,6 @@ void ObserveApplyView(SafetyHookContext& ctx) noexcept {
             } else if (work.primaryApplyDeltaTime) {
                 const float dt = *work.primaryApplyDeltaTime;
                 std::memcpy(reinterpret_cast<void*>(ctx.rbp + kApplyDeltaTimeOffset), &dt, sizeof(dt));
-            }
-            if (work.flashProbeActive) {
-                work.flashProbeCpu[eye].applyEntered = 1u;
-                work.flashProbeCpu[eye].applyDeltaTime = ReadAt<float>(ctx.rbp + kApplyDeltaTimeOffset);
             }
         }
     }
@@ -424,10 +413,6 @@ void BeforeEndScene(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    if (work.flashProbeActive && current->colorSurface) {
-        MarkKatanaFlashProbeBoundColor(work.pair->frameSerial, eye, FlashProbeStage::P0b_PreEndScene,
-                                       work.writer, current->colorSurface);
-    }
     work.worldDepthStackIndex = -1;
     work.worldDepthColorSurface = nullptr;
     work.worldDepthSurface = nullptr;
@@ -507,14 +492,6 @@ void CompleteWorldColorClear(const void* record, const void* instance, bool& exe
         }
         return;
     }
-    if (work.flashProbeActive && IsNode(record, instance, kWorldColorClear, kClearSceneClass)) {
-        const auto curEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-        work.flashProbeCpu[curEye].checkSkip780 =
-            static_cast<std::int32_t>(Read<std::uint32_t>(work.context, 0x780));
-        if (executed) {
-            work.flashProbeCpu[curEye].sceneClearState = 1u;
-        }
-    }
     if (work.slot != kKatanaStereoRightSlot || !IsNode(record, instance, kWorldColorClear, kClearSceneClass)) {
         return;
     }
@@ -531,17 +508,11 @@ void CompleteWorldColorClear(const void* record, const void* instance, bool& exe
         Read<std::uint32_t>(instance, 0x18) != 0x0f ||
         (Read<std::uint32_t>(instance, 0x28) & 5u) ||
         static_cast<std::int32_t>(Read<std::uint32_t>(work.context, 0x780)) >= 0) {
-        if (work.flashProbeActive) {
-            work.flashProbeCpu[1].sceneClearState = 3u;
-        }
         return;
     }
     const auto depth = Read<std::int32_t>(work.context, 0x820);
     if (depth < 1 || depth > 32 ||
         Read<std::uint32_t>(work.context, 0x834 + (static_cast<std::size_t>(depth) - 1) * 4) != 0) {
-        if (work.flashProbeActive) {
-            work.flashProbeCpu[1].sceneClearState = 3u;
-        }
         return;
     }
 
@@ -553,9 +524,6 @@ void CompleteWorldColorClear(const void* record, const void* instance, bool& exe
     const auto settings = Read<const void*>(work.scene.package, 0x288);
     const auto packed = reinterpret_cast<ColorValue>(gameImage + kClearColorValue)(instance, settings);
     executed = reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, packed, 1.0f, 0);
-    if (work.flashProbeActive) {
-        work.flashProbeCpu[1].sceneClearState = executed ? 2u : 3u;
-    }
     if (executed && FirstReport(Stage::RightSceneClear)) {
         Log("Katana cleared the reused scene color before drawing the native right eye.");
     }
@@ -630,17 +598,11 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
             if (checkBeginScenePushed()) {
                 // Clear shared DirectOcclusion (0x521c7ded:3) to (1,1,1,1) unoccluded
                 // because DeferredIndirectPass only writes Alpha and SDF is skipped.
-                if (work.flashProbeActive) {
-                    work.flashProbeCpu[1].directOccCleared = 1u;
-                }
                 if (reinterpret_cast<Clear>(gameImage + kClearBindings)(work.context, 0x0f, 0xffffffffu, 1.0f, 0) &&
                     FirstReport(Stage::RightDirectOcclusionCleared)) {
                     Log("Katana cleared shared DirectOcclusion before right-eye indirect lighting.");
                 }
             } else {
-                if (work.flashProbeActive) {
-                    work.flashProbeCpu[1].directOccCleared = 2u;
-                }
                 static std::atomic<bool> loggedSkippedDirectOcclusionClear{};
                 if (!loggedSkippedDirectOcclusionClear.exchange(true, std::memory_order_acq_rel)) {
                     Log("Katana blocked right-eye DirectOcclusion white clear on a skipped BeginScene frame.");
@@ -654,11 +616,6 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
     work.beginScenePreSurface = nullptr;
 
     const auto eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    if (work.flashProbeActive && work.pair && work.worldDepthColorSurface &&
-        IsNodeClass(record, instance, kNatureSkyClass)) {
-        MarkKatanaFlashProbeBoundColor(work.pair->frameSerial, eye, FlashProbeStage::P0a_PostSky,
-                                       work.writer, work.worldDepthColorSurface);
-    }
     if (IsNode(record, instance, kMainUiNode, kUiNodeClass)) {
         // Ensure pure eye capture ran even on any graph without #331 HdrOutput Mode=3.
         if (work.colorEyes == eye) {
@@ -667,13 +624,6 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
         return;
     }
 
-    if (work.flashProbeActive && work.pair && IsNode(record, instance, kWorldApply, kApplyClass)) {
-        work.flashProbeCpu[eye].applyExecuted = executed ? 1u : 0u;
-        const auto curColor = GetColorBinding(work.writer);
-        work.flashProbeCpu[eye].postApplySurface = curColor ? curColor->surface : nullptr;
-        MarkKatanaFlashProbeBoundColor(work.pair->frameSerial, eye, FlashProbeStage::P5b_PostApplyRt,
-                                       work.writer, curColor ? curColor->surface : nullptr);
-    }
     if (!executed || !IsNode(record, instance, kWorldApply, kApplyClass)) {
         return;
     }
@@ -696,32 +646,6 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
     const auto activeColor = GetColorBinding(work.writer);
     const bool stateRestored = activeColor && activeColor->depth == work.base.depth &&
                                activeColor->surface == work.base.surface;
-    if (work.flashProbeActive && work.pair) {
-        const auto worldEntries = [](const std::byte* view) {
-            if (!view) return 0u;
-            const auto count = Read<std::int32_t>(view, 0x3a9c);
-            return count >= 0 ? static_cast<std::uint32_t>(count) :
-                                std::min(static_cast<std::uint32_t>(~count), Read<std::uint32_t>(view, 0x3a98));
-        };
-        for (std::uint32_t e = 0; e < 2u; ++e) {
-            auto& cpu = work.flashProbeCpu[e];
-            cpu.eye = e;
-            cpu.slot = e == 0u ? 0u : kKatanaStereoRightSlot;
-            cpu.scene = work.pair->scene;
-            cpu.package = work.pair->package;
-            cpu.skyResult = work.skyResults[e];
-            cpu.cloudPhase = work.cloudSamples.inputs[e]
-                                 ? static_cast<std::int32_t>(work.cloudSamples.inputs[e]->phase)
-                                 : -1;
-            cpu.worldEntries = worldEntries(work.pair->views[e]);
-            cpu.primaryLum = work.primaryLuminance.value_or(-1.0f);
-            cpu.primaryExpScale = work.primaryExposureScale.value_or(-1.0f);
-            cpu.applyExpMult = work.primaryApplyExposure.value_or(-1.0f);
-            cpu.toneMapScale = work.primaryToneMapScale.value_or(-1.0f);
-            CommitKatanaFlashProbeCpu(work.pair->frameSerial, cpu);
-        }
-        EndKatanaFlashProbeRecording(work.pair->frameSerial);
-    }
     ReportKatanaStereoLeave(work, stateRestored);
     const bool hasColor = work.colorEyes != 0 && stateRestored;
     if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {

@@ -1,9 +1,12 @@
 #include "katana_native_views_internal.hpp"
 
+#include "katana_eye_adaptation_parity.hpp"
 #include "log.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace dwvr::native_views_detail {
@@ -335,6 +338,58 @@ void SyncRightViewLightBuildPost(SafetyHookContext& ctx) noexcept {
     }
 }
 
+thread_local KatanaPreExposureSyncState preExposureSync{};
+
+// ScenePackage::UpdateViewsPreExposure (0x1EC2690) at 0x1EC27F4: both the EA2
+// readback path and the fallback path have computed xmm2 = 1 / max(exposure, 1e-7)
+// for package view slot esi; rbx = ScenePackage, r12 = &renderCtx[0x648 + slot*4],
+// [rbp-11h] = renderCtx. Right's 3-frame readback ring can hold 0.0f after a
+// scene-load reset (1e7 inverse exposure -> pure white right eye) or its 1e6
+// boot value (black right eye). Feed slot 6 the primary eye's inverse exposure.
+void SyncRightPreExposure(SafetyHookContext& ctx) noexcept {
+    const auto slot = static_cast<std::uint32_t>(ctx.rsi);
+    if (slot != 0u && slot != kKatanaStereoRightSlot) {
+        return;
+    }
+    const auto package = ctx.rbx;
+    if (!HasPreparedStereoPackage(package)) {
+        if (slot == 0u) {
+            preExposureSync.Reset();
+        }
+        return;
+    }
+    auto& invExposure = ctx.xmm2.f32[0];
+    if (slot == 0u) {
+        preExposureSync.RecordPrimary(reinterpret_cast<const void*>(package), invExposure);
+        return;
+    }
+    const auto synced = preExposureSync.ConsumeRight(reinterpret_cast<const void*>(package));
+    if (!synced) {
+        return;
+    }
+    const float original = invExposure;
+    invExposure = *synced;
+    constexpr std::size_t kEa2ReadbackExposure = 0x648;
+    constexpr std::size_t kEa2ReadbackAvgLum = 0x80;
+    const auto renderCtx = Read<std::uintptr_t>(ctx.rbp - 0x11);
+    if (renderCtx && ctx.r12 == renderCtx + kEa2ReadbackExposure + kKatanaStereoRightSlot * sizeof(float)) {
+        const auto leftExposure = Read<float>(renderCtx + kEa2ReadbackExposure);
+        const auto leftAvgLum = Read<float>(renderCtx + kEa2ReadbackExposure + kEa2ReadbackAvgLum);
+        std::memcpy(reinterpret_cast<void*>(ctx.r12), &leftExposure, sizeof(leftExposure));
+        std::memcpy(reinterpret_cast<void*>(ctx.r12 + kEa2ReadbackAvgLum), &leftAvgLum, sizeof(leftAvgLum));
+    }
+    const bool diverged = !std::isfinite(original) || std::fabs(original - *synced) > 0.25f * *synced;
+    static std::atomic<unsigned> divergedCount{};
+    const auto count = diverged ? divergedCount.fetch_add(1u, std::memory_order_relaxed) + 1u : 0u;
+    if (FirstRegistrationReport(RegistrationStage::RightPreExposureSynced) || (diverged && count <= 16u)) {
+        char message[192]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana synced right-eye pre-exposure to primary (nativeInv=%g primaryInv=%g diverged=%u).",
+                      static_cast<double>(original), static_cast<double>(*synced), count);
+        Log(message);
+    }
+}
+
 
 // Provider dispatchers (call qword ptr [reg+30h]) — all 9 sites in DWORIGINS.exe.
 constexpr std::uint8_t kWorkerReg1Bytes[]{0xff, 0x50, 0x30, 0x48, 0x8b, 0x05, 0xf1, 0x3d, 0x0e, 0x02};
@@ -367,6 +422,10 @@ constexpr std::uint8_t kOldEffectMergeBytes[]{
 };
 constexpr std::uint8_t kViewLightBuildPostBytes[]{
     0x83, 0x7c, 0x24, 0x50, 0x00, 0x49, 0x8b, 0x44, 0xde, 0x08, 0x4d, 0x8b, 0xac, 0xf5, 0x58, 0x01,
+};
+// mov rdx,[rbx+288h]; mov rcx,r15; call View::BuildLightTable (0x1EA3410).
+constexpr std::uint8_t kPreExposureLightTableBytes[]{
+    0x48, 0x8b, 0x93, 0x88, 0x02, 0x00, 0x00, 0x49, 0x8b, 0xcf, 0xe8, 0x0d, 0x0c, 0xfe, 0xff,
 };
 
 // Verified 8-byte entry prologues for all 39 Scene::Submit* functions (Build 21711288).
@@ -434,6 +493,7 @@ constexpr std::array kRegistrationSites{
     Site{0x1e08d30, kShadowMaskLoopBytes, &ExtendShadowMaskLoop},
     Site{0x1a1bd1c, kOldEffectMergeBytes, &MirrorOldEffectMergeMask},
     Site{0x1d00e54, kViewLightBuildPostBytes, &SyncRightViewLightBuildPost},
+    Site{0x1ec27f4, kPreExposureLightTableBytes, &SyncRightPreExposure},
     // Scene::Submit* Group 1 (terrain, roads/splines/decals, sky/env, static nature).
     Site{0x1cfb910, kSub_1cfb910, &ExtendSubmitR8},
     Site{0x1cfba20, kSub_1cfba20, &ExtendSubmitR8},

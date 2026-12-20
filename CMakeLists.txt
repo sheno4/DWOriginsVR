@@ -45,7 +45,6 @@ add_library(DWOriginsVR MODULE
     src/katana_eye_graph.cpp
     src/katana_eye_output.cpp
     src/katana_eye_resources.cpp
-    src/katana_flash_probe.cpp
     src/katana_head_culling.cpp
     src/katana_menu_state.cpp
     src/katana_native_views.cpp

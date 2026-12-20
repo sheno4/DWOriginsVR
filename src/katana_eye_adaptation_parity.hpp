@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -158,6 +159,57 @@ private:
     std::uint64_t lastFrameSerial_{};
     const void* lastScene_{};
     const void* lastLensObj_{};
+};
+
+// Apply::OnSceneReset (0x1FCD050) arms [Apply+0x3A4] |= 0x400000. During
+// monoSkipped loading only Left runs Apply and consumes it; Right later reaches
+// Apply::ExecuteInner (0x1FD04C3) with the bit still armed and calls
+// Apply::ClearResetPlanes (0x1FD4D50), which clears every persistent plane in
+// the LensSimulate plane table, including Left's live EA2OutputExposureScale.
+// PostEa2Compute then copies (0,0) into Right's 3-deep exposure readback ring.
+// Returns true when the candidate plane at 0x1FD4E04 belongs to the primary eye
+// and must not be cleared by the right stereo eye.
+inline bool ShouldSkipRightApplyResetPlaneClear(bool isRightStereoApply, const void* candidateTexture,
+                                                const void* candidatePlaneTable,
+                                                const void* primaryEa2Texture,
+                                                const void* primaryLensPlaneTable) noexcept {
+    if (!isRightStereoApply || candidateTexture == nullptr) {
+        return false;
+    }
+    return (primaryEa2Texture != nullptr && candidateTexture == primaryEa2Texture) ||
+           (primaryLensPlaneTable != nullptr && candidatePlaneTable == primaryLensPlaneTable);
+}
+
+// ScenePackage::UpdateViewsPreExposure (0x1EC2690) reads each view slot's
+// 3-frame-latent EA2 readback and computes invExposure = 1 / max(exposure, 1e-7)
+// at 0x1EC27F0 before View::BuildLightTable. A poisoned 0.0f right-slot readback
+// yields 1e7 and saturates every lit pixel to white. Within one loop the primary
+// slot (0) is processed before the right slot (6); the right slot consumes the
+// primary value only for the same package.
+class KatanaPreExposureSyncState {
+public:
+    void RecordPrimary(const void* package, float value) noexcept {
+        package_ = package;
+        value_ = value;
+        valid_ = package != nullptr && std::isfinite(value) && value > 0.0f;
+    }
+
+    std::optional<float> ConsumeRight(const void* package) noexcept {
+        const bool matches = valid_ && package != nullptr && package == package_;
+        valid_ = false;
+        return matches ? std::optional<float>{value_} : std::nullopt;
+    }
+
+    void Reset() noexcept {
+        package_ = nullptr;
+        value_ = 0.0f;
+        valid_ = false;
+    }
+
+private:
+    const void* package_{};
+    float value_{};
+    bool valid_{};
 };
 
 }  // namespace dwvr

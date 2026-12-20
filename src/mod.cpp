@@ -3,7 +3,6 @@
 #include "dxgi_hooks.hpp"
 #include "game_build.hpp"
 #include "katana_eye_capture.hpp"
-#include "katana_flash_probe.hpp"
 #include "katana_native_views.hpp"
 #include "katana_present_source.hpp"
 #include "katana_stock_stereo.hpp"
@@ -220,9 +219,6 @@ void Initialize() {
     if (InstallKatanaPresentSource(game)) {
         const bool stereoReady = InstallKatanaNativeViewProducer(game) && InstallKatanaEyeCapture(game) &&
                                  InstallKatanaStockStereoGraph(game);
-        if (stereoReady) {
-            InstallKatanaFlashProbe(game);
-        }
         if (!stereoReady) {
             Log("Katana native stereo unavailable; the game can still be presented as an OpenXR menu panel.");
         }
@@ -239,7 +235,6 @@ void OnGamePresent(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue) noexce
 
 void OnKatanaGameFrame(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
                        ID3D12Resource* renderedBuffer) noexcept {
-    DrainKatanaFlashProbe();
     if (auto* session = gameSession.load(std::memory_order_acquire)) {
         try {
             session->Present(swapchain, queue, renderedBuffer);

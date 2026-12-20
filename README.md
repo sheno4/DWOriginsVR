@@ -2,12 +2,12 @@
 
 《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）的 Windows x64 **原生同帧双眼 OpenXR VR Mod**。
 
-在保留原版第三人称跟随视角及原有手柄/键鼠操作体验的前提下，通过直接对光荣特库摩自研 **Katana Engine（D3D12）** 进行二进制逆向（共 254 处经静态反汇编审计的挂接点）并扩展原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层提交（`XR_KHR_composition_layer_depth`）、6DoF 头部自由观察、全链路头显视锥单位剔除、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
+在保留原版第三人称跟随视角及原有手柄/键鼠操作体验的前提下，通过直接对光荣特库摩自研 **Katana Engine（D3D12）** 进行二进制逆向（共 256 处经静态反汇编审计的挂接点）并扩展原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层提交（`XR_KHR_composition_layer_depth`）、6DoF 头部自由观察、全链路头显视锥单位剔除、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
 
 > **完整文档入口：**
 > - **[项目架构与开发文档（docs/project-overview.md）](docs/project-overview.md)** — 系统全景、模块地图、构建测试、安装与排障指南
 > - **[维护与故障排查指南（docs/maintenance-guide.md）](docs/maintenance-guide.md)** — 模块边界、现象定位矩阵、实机调试、已知边界与发版 Checklist
-> - **[Katana 逆向手册与 254 处 Hook 全景清单（docs/reverse-engineering-catalog.md）](docs/reverse-engineering-catalog.md)** — 引擎内存布局、全局符号、单位剔除逆向、254 处完整 RVA 表与游戏更新迁移手册
+> - **[Katana 逆向手册与 256 处 Hook 全景清单（docs/reverse-engineering-catalog.md）](docs/reverse-engineering-catalog.md)** — 引擎内存布局、全局符号、单位剔除逆向、256 处完整 RVA 表与游戏更新迁移手册
 
 ## 支持版本
 
@@ -38,7 +38,7 @@ cmake -S tests -B build/tests -G Ninja `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 对全部 254 处二进制 Hook 执行静态签名、重叠与内部分支审计
+# 3. 对全部 256 处二进制 Hook 执行静态签名、重叠与内部分支审计
 python tools/audit_stereo_hooks.py `
   "<游戏目录>\DWORIGINS.exe" `
   "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
@@ -69,7 +69,7 @@ python tools/package_release.py --version 0.1.0 `
 
 - [项目架构与开发文档](docs/project-overview.md) — 系统全景、模块地图、构建测试、安装与维护规范
 - [维护与故障排查指南](docs/maintenance-guide.md) — 模块边界、故障定位速查表、实机调试闭环、已知边界与发版流程
-- [Katana 逆向手册与 254 处 Hook 全景清单](docs/reverse-engineering-catalog.md) — 引擎核心结构、全局符号、单位剔除逆向、全部 254 处 RVA 附录与版本迁移手册
+- [Katana 逆向手册与 256 处 Hook 全景清单](docs/reverse-engineering-catalog.md) — 引擎核心结构、全局符号、单位剔除逆向、全部 256 处 RVA 附录与版本迁移手册
 - [双目 DLSS 与关升频 UI 对齐](docs/stereo-dlss-21711288.md) — 双目 DLSS 视口/历史隔离与关升频视口校正逆向记录
 - [游戏相机静态分析](docs/katana-camera.md) — 相机结构体偏移、矩阵约定与资产解包分析
 - [Katana 原版渲染管线逆向记录](docs/katana-render-pipeline.md) — 渲染图、通道与资源绑定逆向细节

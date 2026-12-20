@@ -1,7 +1,6 @@
 #include "katana_stereo_state.hpp"
 
 #include "katana_eye_capture.hpp"
-#include "katana_flash_probe.hpp"
 #include "log.hpp"
 
 #include <windows.h>
@@ -252,8 +251,6 @@ void CaptureKatanaStereoEyeColor(Recording& work, std::uint32_t eye) noexcept {
         if (!MarkKatanaEyeCapture(*work.pair, eye, work.writer, color->surface)) {
             ResetKatanaEyeCapture(work.pair->frameSerial);
             work.pair.reset();
-        } else if (work.flashProbeActive) {
-            ExpectKatanaFlashProbeEyeCapture(work.pair->frameSerial, eye);
         }
     }
 }

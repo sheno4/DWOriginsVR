@@ -94,6 +94,7 @@ enum class RegistrationStage : std::uint32_t {
     HeadTrackedUiDepth,
     RightHiddenMaskCleared,
     RightEffectsRegistration,
+    RightPreExposureSynced,
 };
 
 struct Site {
@@ -127,6 +128,7 @@ HMODULE GetNativeViewImage() noexcept;
 void MarkInFlightStereoPackage(std::uintptr_t scene, std::uintptr_t package) noexcept;
 void ClearInFlightStereoPackage(std::uintptr_t package) noexcept;
 bool HasPreparedStereoViews(std::uintptr_t scene) noexcept;
+bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept;
 bool HasPreparedRightEffects(std::uintptr_t scene) noexcept;
 bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene = nullptr) noexcept;

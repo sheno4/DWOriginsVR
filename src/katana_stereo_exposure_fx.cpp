@@ -2,7 +2,6 @@
 
 #include "katana_eye_adaptation_parity.hpp"
 #include "katana_eye_bindings.hpp"
-#include "katana_flash_probe.hpp"
 #include "log.hpp"
 
 #include <windows.h>
@@ -223,62 +222,7 @@ void GuardRightApplyEa2Swap(SafetyHookContext& ctx) noexcept {
         (work.applyEyes & 2u) != 0u;
     work.rightEyeUsingPrimaryEa2 = false;
     work.rightEyeSkipEa2Compute = false;
-    const auto ea2Plan = PlanRightEyeEa2Swap(isRightStereoApply, work.primaryEa2Texture);
-
-    if (work.flashProbeActive && work.pair &&
-        (slot == 0u || slot == kKatanaStereoRightSlot) && slot == work.slot &&
-        ctx.rbp && ReadAt<std::uint32_t>(ctx.rbp - 0x78) == slot &&
-        reinterpret_cast<const void*>(ctx.r15) == work.writer) {
-        const std::uint32_t eye = slot == kKatanaStereoRightSlot ? 1u : 0u;
-        const auto planeTable = ReadAt<std::uintptr_t>(ctx.rbp - 0x68);
-        const auto* preDlssTex = ReadAt<const void*>(ctx.rbp - 0x70);
-        if (!preDlssTex && planeTable) {
-            preDlssTex = ReadPlaneTableTexture(planeTable, ReadAt<std::uint32_t>(ctx.rbp + 0x28));
-        }
-        const auto* dlssOutTex = ReadAt<const void*>(ctx.rbp - 0x50);
-        if (!dlssOutTex && planeTable) {
-            dlssOutTex = ReadPlaneTableTexture(planeTable, ReadAt<std::uint32_t>(ctx.rbp - 0x20));
-        }
-        constexpr std::size_t kLensSimulatePlaneIndexTable = 0xd20;
-        const auto readLensPlane = [&](std::size_t planeSlot) noexcept -> const void* {
-            if (!ctx.rsi || !planeTable) return nullptr;
-            const auto idx = ReadAt<std::uint32_t>(
-                ctx.rsi + kLensSimulatePlaneIndexTable + planeSlot * sizeof(std::uint32_t));
-            return ReadPlaneTableTexture(planeTable, idx);
-        };
-        const auto* ownEa2Tex = readLensPlane(0x16);
-        auto& cpu = work.flashProbeCpu[eye];
-        cpu.lensEntered = 1u;
-        cpu.apply4D50 = ReadAt<std::uint8_t>(ctx.rbp + 0x20);
-        cpu.applyFirstExecParam = ReadAt<std::uint32_t>(ctx.rbp + 0x24);
-        cpu.applyFlag80 = ReadAt<std::uint8_t>(ctx.rbp - 0x80);
-        cpu.applyArg0C = ReadAt<std::uint32_t>(ctx.rbp + 0x0c);
-        cpu.applyExpDiv88 = ReadAt<float>(ctx.rbp + 0x88);
-        cpu.userExpScale = ReadAt<float>(ctx.rbp + 0x3f0);
-        cpu.lensMode = ctx.rsi ? ReadAt<std::uint32_t>(ctx.rsi + 0x104) : 0u;
-        cpu.ea2Action = static_cast<std::uint8_t>(ea2Plan);
-        cpu.preDlssTex = preDlssTex;
-        cpu.dlssOutTex = dlssOutTex;
-        cpu.hdrLutTex = readLensPlane(0x03);
-        cpu.ldrLutTex = readLensPlane(0x04);
-        if (preDlssTex) {
-            MarkKatanaFlashProbeTexture(work.pair->frameSerial, eye, FlashProbeStage::P0_PreDlss,
-                                        work.writer, preDlssTex, false);
-        }
-        if (dlssOutTex && dlssOutTex != preDlssTex) {
-            MarkKatanaFlashProbeTexture(work.pair->frameSerial, eye, FlashProbeStage::P1_DlssOut,
-                                        work.writer, dlssOutTex, false);
-        }
-        if (eye == 0u || ea2Plan != KatanaRightEa2Action::UsePrimaryReadOnly) {
-            cpu.ea2TexPre = ownEa2Tex;
-            if (ownEa2Tex) {
-                MarkKatanaFlashProbeTexture(work.pair->frameSerial, eye, FlashProbeStage::P2_Ea2Pre,
-                                            work.writer, ownEa2Tex, true);
-            }
-        }
-    }
-
-    switch (ea2Plan) {
+    switch (PlanRightEyeEa2Swap(isRightStereoApply, work.primaryEa2Texture)) {
         case KatanaRightEa2Action::LeaveNative:
             return;
         case KatanaRightEa2Action::UsePrimaryReadOnly:
@@ -312,11 +256,6 @@ void SubstituteRightApplyEa2Texture(SafetyHookContext& ctx) noexcept {
     constexpr std::uint8_t kSkipResetClear = 0;
     std::memcpy(reinterpret_cast<void*>(ctx.rbp + 0x20), &kSkipResetClear, sizeof(kSkipResetClear));
     work.rightEyeSkipEa2Compute = true;
-    if (work.flashProbeActive) {
-        work.flashProbeCpu[1].ea2TexPre = work.primaryEa2Texture;
-        MarkKatanaFlashProbeTexture(work.pair->frameSerial, 1u, FlashProbeStage::P2_Ea2Pre,
-                                    work.writer, work.primaryEa2Texture, true);
-    }
     if (FirstReport(Stage::RightEa2SharedReadOnly)) {
         char message[192]{};
         std::snprintf(message, sizeof(message),
@@ -328,41 +267,6 @@ void SubstituteRightApplyEa2Texture(SafetyHookContext& ctx) noexcept {
 
 void FinalizeApplyEa2Texture(SafetyHookContext& ctx) noexcept {
     auto& work = recording;
-    if (work.flashProbeActive && work.pair &&
-        (work.slot == 0u || work.slot == kKatanaStereoRightSlot) && ctx.rbp &&
-        ReadAt<std::uint32_t>(ctx.rbp - 0x78) == work.slot &&
-        reinterpret_cast<const void*>(ctx.r15) == work.writer) {
-        const std::uint32_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
-        auto& cpu = work.flashProbeCpu[eye];
-        cpu.lensRet = ReadAt<std::uint8_t>(ctx.rbp - 0x7e);
-        const void* ea2PostTex = nullptr;
-        if (ctx.rsi && ctx.rdi) {
-            constexpr std::size_t kLensSimulatePlaneIndexTable = 0xd20;
-            constexpr std::size_t kEa2PlaneSlot = 0x16;
-            const auto planeIndex = ReadAt<std::uint32_t>(
-                ctx.rsi + kLensSimulatePlaneIndexTable + kEa2PlaneSlot * sizeof(std::uint32_t));
-            ea2PostTex = ReadPlaneTableTexture(ctx.rdi, planeIndex);
-        }
-        if (!ea2PostTex) {
-            ea2PostTex = ReadAt<const void*>(ctx.rbp + 0x50);
-        }
-        cpu.ea2TexPost = ea2PostTex;
-        if (ea2PostTex) {
-            MarkKatanaFlashProbeTexture(work.pair->frameSerial, eye, FlashProbeStage::P3_Ea2Post,
-                                        work.writer, ea2PostTex, true);
-        }
-        const auto* scenePostTex = ReadAt<const void*>(ctx.rbp - 0x50);
-        if (!scenePostTex) {
-            scenePostTex = ReadAt<const void*>(ctx.rbp - 0x70);
-        }
-        if (scenePostTex) {
-            MarkKatanaFlashProbeTexture(work.pair->frameSerial, eye, FlashProbeStage::P4_PostLensScene,
-                                        work.writer, scenePostTex, false);
-        }
-        const auto curColor = GetColorBinding(work.writer);
-        MarkKatanaFlashProbeBoundColor(work.pair->frameSerial, eye, FlashProbeStage::P5_PostLensRt,
-                                       work.writer, curColor ? curColor->surface : nullptr);
-    }
     if (work.rightEyeSkipEa2Compute || work.rightEyeUsingPrimaryEa2) {
         work.rightEyeSkipEa2Compute = false;
         work.rightEyeUsingPrimaryEa2 = false;
@@ -374,6 +278,8 @@ void FinalizeApplyEa2Texture(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto* ea2Tex = ReadAt<const void*>(ctx.rbp + 0x50);
+    // Apply::ClearResetPlanes reads the same plane table through [[rbp+70h]+28h].
+    work.primaryLensPlaneTable = reinterpret_cast<const void*>(ctx.rdi);
     if (!ea2Tex && ctx.rsi && ctx.rdi) {
         constexpr std::size_t kLensSimulatePlaneIndexTable = 0xd20;
         constexpr std::size_t kEa2PlaneSlot = 0x16;
@@ -400,6 +306,36 @@ void FinalizeApplyEa2Texture(SafetyHookContext& ctx) noexcept {
         work.primaryEa2Texture = nullptr;
         work.primaryEa2Width = 0;
         work.primaryEa2Height = 0;
+    }
+}
+
+void ProtectPrimaryEa2ResetClear(SafetyHookContext& ctx) noexcept {
+    // Apply::ClearResetPlanes (0x1FD4D50): rbx = writer, r15 = plane table,
+    // rax = candidate persistent plane texture about to be cleared to zero.
+    const auto& work = recording;
+    const bool isRightStereoApply =
+        work.pair && work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        work.writer != nullptr && reinterpret_cast<const void*>(ctx.rbx) == work.writer;
+    const auto* candidate = reinterpret_cast<const void*>(ctx.rax);
+    const auto* planeTable = reinterpret_cast<const void*>(ctx.r15);
+    if (!ShouldSkipRightApplyResetPlaneClear(isRightStereoApply, candidate, planeTable,
+                                             work.primaryEa2Texture, work.primaryLensPlaneTable)) {
+        return;
+    }
+    // Native `test rax, rax; je` skips this plane and continues the loop; the
+    // caller still clears the armed 0x400000 reset bit after the call returns.
+    ctx.rax = 0;
+    static std::atomic<unsigned> blocked{};
+    const auto count = blocked.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 8u || count % 256u == 0u) {
+        char message[224]{};
+        std::snprintf(message, sizeof(message),
+                      "Katana blocked right-eye Apply reset clear of a primary plane (count=%u frame=%llu "
+                      "primaryEa2=%u sharedTable=%u).",
+                      count, static_cast<unsigned long long>(work.pair->frameSerial),
+                      static_cast<unsigned>(candidate == work.primaryEa2Texture),
+                      static_cast<unsigned>(planeTable == work.primaryLensPlaneTable));
+        Log(message);
     }
 }
 
@@ -478,9 +414,6 @@ void SyncRightLensFirstExec(SafetyHookContext& ctx) noexcept {
         return;
     }
     const bool nativeFirstExec = static_cast<std::uint32_t>(ctx.rbp) != 0u;
-    if (work.flashProbeActive) {
-        work.flashProbeCpu[eye].nativeFirstExec = nativeFirstExec ? 1u : 0u;
-    }
     if (eye == 0u) {
         work.primaryLensFirstExec = nativeFirstExec;
         return;
@@ -489,9 +422,6 @@ void SyncRightLensFirstExec(SafetyHookContext& ctx) noexcept {
             work.pair->frameSerial, work.pair->scene, reinterpret_cast<const void*>(ctx.rbx),
             work.primaryLensFirstExec, nativeFirstExec)) {
         ctx.rbp = 1u;
-        if (work.flashProbeActive) {
-            work.flashProbeCpu[1].forcedFirstExec = 1u;
-        }
         static std::atomic<bool> loggedRightLensFirstExec{};
         if (!loggedRightLensFirstExec.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana synchronized LensSimulate IsFirstExec reset to the right eye after scene/loading transition.");
@@ -529,6 +459,10 @@ constexpr std::uint8_t kLensSimulateModeGlobalBytes[]{
 constexpr std::uint8_t kLensSimulateFirstExecBytes[]{
     0x4c, 0x8b, 0x8b, 0x28, 0x0a, 0x00, 0x00, 0x4c, 0x8b, 0x9b, 0x20, 0x08, 0x00, 0x00,
 };
+// Apply::ClearResetPlanes: test rax,rax; je 0x1FD4FCF; mov rax,[rax+68h]; lea rsi,[rbx+2990h].
+constexpr std::uint8_t kApplyResetPlaneClearBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0xc2, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x40, 0x68, 0x48, 0x8d, 0xb3,
+};
 
 constexpr std::array kExposureFxSites{
     Site{0x1ca3187, kSceneLuminance, &MatchSceneLuminance},
@@ -545,6 +479,7 @@ constexpr std::array kExposureFxSites{
     Site{0x28a468a, kEa2LastWant4kBytes, &SyncEyeAdaptation4KCB},
     Site{0x1de01ef, kLensSimulateModeGlobalBytes, &IsolateLensSimulateModeGlobal},
     Site{0x1de0208, kLensSimulateFirstExecBytes, &SyncRightLensFirstExec},
+    Site{0x1fd4e04, kApplyResetPlaneClearBytes, &ProtectPrimaryEa2ResetClear},
 };
 
 }  // namespace

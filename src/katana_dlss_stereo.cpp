@@ -1,6 +1,5 @@
 #include "katana_dlss_stereo.hpp"
 
-#include "katana_flash_probe.hpp"
 #include "katana_native_views.hpp"
 #include "log.hpp"
 
@@ -268,7 +267,6 @@ void PropagateDlssReset(SafetyHookContext& ctx) noexcept {
             ctx.rbx = 1;
             resetCounts[eye].fetch_add(1, std::memory_order_relaxed);
         }
-        RecordKatanaFlashProbeDlssReset(eye ? 1u : 0u, nativeReset, (ctx.rbx & 1u) != 0);
     }
     ReleaseSRWLockExclusive(&stateLock);
 }
@@ -370,8 +368,6 @@ void AllocateDlssEvalPayload(SafetyHookContext& ctx) noexcept {
     const auto drsW = ReadAt<float>(adapter + 0x1c0);
     const auto drsH = ReadAt<float>(adapter + 0x1c4);
     payload.snapshot = SnapshotKatanaDlss(ReadAt<std::uintptr_t>(adapter + 0x80), w, h, drsW, drsH);
-    RecordKatanaFlashProbeDlssEval(payload.viewportId, payload.viewportId,
-                                   payload.snapshot.extent[2], payload.snapshot.extent[3]);
     static thread_local std::array<std::uint32_t, 5> lastParams{};
     const std::array params{w, h, ReadAt<std::uint32_t>(adapter + 0x18),
                             ReadAt<std::uint32_t>(adapter + 0x1c), ReadAt<std::uint32_t>(adapter + 0xb0)};

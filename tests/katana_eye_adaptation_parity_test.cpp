@@ -1,5 +1,6 @@
 #include "katana_eye_adaptation_parity.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -218,9 +219,67 @@ void TestRightLensFirstExecResetTracker() {
     EXPECT(!tracker.ShouldForceRightFirstExec(901u, &sceneA, &lensA, false, false));
 }
 
+void TestRightApplyResetPlaneClearGuard() {
+    int leftEa2 = 0, leftHistory = 0, rightPrivate = 0;
+    int sharedTable = 0, rightTable = 0;
+
+    // Shared LensSimulate plane table: Right must not wipe Left's persistent planes.
+    EXPECT(dwvr::ShouldSkipRightApplyResetPlaneClear(true, &leftEa2, &sharedTable, &leftEa2, &sharedTable));
+    EXPECT(dwvr::ShouldSkipRightApplyResetPlaneClear(true, &leftHistory, &sharedTable, &leftEa2, &sharedTable));
+    // Primary EA2 texture bound into a private right table is still protected.
+    EXPECT(dwvr::ShouldSkipRightApplyResetPlaneClear(true, &leftEa2, &rightTable, &leftEa2, &sharedTable));
+    // Right's own planes in its own table still get the native reset clear.
+    EXPECT(!dwvr::ShouldSkipRightApplyResetPlaneClear(true, &rightPrivate, &rightTable, &leftEa2, &sharedTable));
+    // Left eye, flatscreen, and null candidates are never touched.
+    EXPECT(!dwvr::ShouldSkipRightApplyResetPlaneClear(false, &leftEa2, &sharedTable, &leftEa2, &sharedTable));
+    EXPECT(!dwvr::ShouldSkipRightApplyResetPlaneClear(true, nullptr, &sharedTable, &leftEa2, &sharedTable));
+    EXPECT(!dwvr::ShouldSkipRightApplyResetPlaneClear(true, &rightPrivate, &rightTable, nullptr, nullptr));
+    EXPECT(!dwvr::ShouldSkipRightApplyResetPlaneClear(true, &rightPrivate, nullptr, nullptr, nullptr));
+}
+
+void TestPreExposureSync() {
+    int packageA = 0, packageB = 0;
+    dwvr::KatanaPreExposureSyncState sync{};
+    const float leftInv = 1.0f / 0.35f;
+
+    // Poisoned right ring (0.0f -> 1 / 1e-7) is replaced by the primary value.
+    sync.RecordPrimary(&packageA, leftInv);
+    const auto first = sync.ConsumeRight(&packageA);
+    EXPECT(first.has_value() && *first == leftInv);
+    // Consumed once per primary record (no stale reuse on the next frame).
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+
+    // Boot ring value (1e6 exposure) and flag_44E slot-0-only 10000 also sync.
+    sync.RecordPrimary(&packageA, 1.0f / 10000.0f);
+    const auto boot = sync.ConsumeRight(&packageA);
+    EXPECT(boot.has_value() && *boot == 1.0f / 10000.0f);
+
+    // Different package (stale frame) never consumes the primary value.
+    sync.RecordPrimary(&packageA, leftInv);
+    EXPECT(!sync.ConsumeRight(&packageB).has_value());
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+
+    // Non-finite / non-positive primary values or null packages are rejected.
+    sync.RecordPrimary(&packageA, std::nanf(""));
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+    sync.RecordPrimary(&packageA, 0.0f);
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+    sync.RecordPrimary(&packageA, -1.0f);
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+    sync.RecordPrimary(nullptr, leftInv);
+    EXPECT(!sync.ConsumeRight(nullptr).has_value());
+
+    // Reset (primary package not stereo) drops the pending value.
+    sync.RecordPrimary(&packageA, leftInv);
+    sync.Reset();
+    EXPECT(!sync.ConsumeRight(&packageA).has_value());
+}
+
 }  // namespace
 
 int main() {
+    TestRightApplyResetPlaneClearGuard();
+    TestPreExposureSync();
     TestNativeEa2TextureValidation();
     TestRightEyeEa2SwapPlan();
     TestEa2ComputePassClassification();
