@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <utility>
 
 namespace dwvr {
 namespace {
@@ -153,19 +154,21 @@ public:
 
     std::optional<KatanaNativeViewPair> ClaimNativeViews(const KatanaScenePackage& frame) {
         std::lock_guard lock(mutex_);
-        return native_.ClaimViews(frame, xr_, anchor_, anchorOrigin_);
+        constexpr auto maxExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+        if (!queue_ || width_ > maxExtent || height_ > maxExtent) return std::nullopt;
+        KatanaEyeTargets targets{queue_, {},
+                                 {static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)}, format_};
+        return native_.ClaimViews(frame, xr_, anchor_, anchorOrigin_, std::move(targets));
     }
 
     bool PublishNativeEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs,
                            const std::array<KatanaEyeOutput, 2>& hud,
                            const std::array<KatanaEyeDepthOutput, 2>& depth) {
-        std::lock_guard lock(mutex_);
-        return native_.PublishEyes(pair, outputs, hud, depth, queue_);
+        return native_.PublishEyes(pair, outputs, hud, depth);
     }
 
     std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair) {
-        std::lock_guard lock(mutex_);
-        return native_.EyeTargets(pair, queue_, width_, height_, format_);
+        return native_.EyeTargets(pair);
     }
 
 private:

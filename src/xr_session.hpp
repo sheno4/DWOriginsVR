@@ -27,6 +27,8 @@ struct EyeRenderSource {
     std::uint64_t sceneEpoch{};
     std::uint64_t frameSerial{};
     std::uint32_t eye{};
+    // Optional pool pin. Raw callers still use the ordinary COM lifetime.
+    std::shared_ptr<ID3D12Resource> lease{};
 };
 
 struct HudOverlaySource {
@@ -35,6 +37,7 @@ struct HudOverlaySource {
     D3D12_RESOURCE_STATES blackState{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES grayState{D3D12_RESOURCE_STATE_COMMON};
     ID3D12CommandQueue* producerQueue{};
+    std::array<std::shared_ptr<ID3D12Resource>, 2> leases{};
 };
 
 struct EyeDepthSource {
@@ -44,6 +47,7 @@ struct EyeDepthSource {
     float nearZ{};
     float farZ{};
     std::array<float, 4> activeUvRect{0.0f, 0.0f, 1.0f, 1.0f};
+    std::shared_ptr<ID3D12Resource> lease{};
 };
 
 // Serialize calls on the render path. A new source size or format can use the

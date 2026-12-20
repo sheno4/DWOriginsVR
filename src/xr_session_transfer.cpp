@@ -1,4 +1,5 @@
 #include "xr_session_internal.hpp"
+#include "stereo_perf.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,10 +22,7 @@ std::array<XrSession::Impl::CopyCommands*, 2> XrSession::Impl::GetReadyCopies() 
     std::size_t count{};
     for (auto& copy : copies) {
         if (copy.fenceValue <= completed) {
-            copy.source.Reset();
-            copy.depthSource.Reset();
-            copy.hudBlackSource.Reset();
-            copy.hudGraySource.Reset();
+            copy.ReleaseSources();
             if (count < ready.size()) {
                 ready[count++] = &copy;
             }
@@ -68,7 +66,9 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     const auto commandSlot = static_cast<UINT>(&commands - copies.data());
     const auto sourceDesc = source->GetDesc();
     const bool needsCrop = !IsIdentityUvRect(uvRect);
-    if (directCopyCompatible && !needsCrop &&
+    // Validation also accepts BGRA eyes for an RGBA session (and vice
+    // versa). Only a typed blit can convert between those channel orders.
+    if (directCopyCompatible && !needsCrop && TypelessFormat(sourceDesc.Format) == TypelessFormat(submissionFormat) &&
         HasCopyDimensions(destination->GetDesc(), static_cast<std::uint32_t>(sourceDesc.Width), sourceDesc.Height)) {
         RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
@@ -122,10 +122,10 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
         return false;
     }
 
-    commands.source = source;
-    commands.depthSource = retainedDepth;
-    commands.hudBlackSource = retainedHudBlack;
-    commands.hudGraySource = retainedHudGray;
+    commands.Retain(0, source);
+    commands.Retain(1, retainedDepth);
+    commands.Retain(2, retainedHudBlack);
+    commands.Retain(3, retainedHudGray);
     ID3D12CommandList* list = commands.list.Get();
     queue->ExecuteCommandLists(1, &list);
     const auto value = lastFence + 1;
@@ -144,10 +144,7 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
             reopen = true;
             return false;
         }
-        commands.source.Reset();
-        commands.depthSource.Reset();
-        commands.hudBlackSource.Reset();
-        commands.hudGraySource.Reset();
+        commands.ReleaseSources();
     }
     if (outDepthCopied) {
         *outDepthCopied = depthCopied;
@@ -189,8 +186,11 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
     }
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wait.timeout = std::clamp(frameState.predictedDisplayPeriod / 2, XrDuration{0}, kMaxImageWait);
-    const auto waitResult = xrWaitSwapchainImage(swapchain.handle, &wait);
+    const auto waitResult = stereo_perf::Timed(stereo_perf::waitImageNs, [&] {
+        return xrWaitSwapchainImage(swapchain.handle, &wait);
+    });
     if (waitResult == XR_TIMEOUT_EXPIRED) {
+        stereo_perf::colorTimeouts.Add();
         return false;
     }
     if (!CheckSession(waitResult, "xrWaitSwapchainImage")) {
@@ -212,14 +212,18 @@ bool XrSession::Impl::CopySwapchainImage(CopyCommands& commands, Swapchain& swap
             }
         }
         if (acquiredOk) {
-            const auto dWait = xrWaitSwapchainImage(depthSwapchain->handle, &wait);
+            const auto dWait = stereo_perf::Timed(stereo_perf::waitImageNs, [&] {
+                return xrWaitSwapchainImage(depthSwapchain->handle, &wait);
+            });
             if (dWait == XR_SUCCESS) {
                 depthWaited = true;
                 const auto dIndex = *depthSwapchain->acquired;
                 if (dIndex < depthSwapchain->images.size()) {
                     depthTarget = depthSwapchain->images[dIndex].texture;
                 }
-            } else if (dWait != XR_TIMEOUT_EXPIRED) {
+            } else if (dWait == XR_TIMEOUT_EXPIRED) {
+                stereo_perf::depthTimeouts.Add();
+            } else {
                 CheckSession(dWait, "xrWaitSwapchainImage(depth)");
             }
         }
@@ -419,6 +423,7 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
                                    rendered.trackingOrigin == pendingStereo->trackingOrigin;
         if (unchanged && validRendered && ValidateStereoSources(rendered, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
+            if (!commands[1]) stereo_perf::slotsBusy.Add();
             const auto uv0 = ComputeSymmetricFovUvRect(rendered.views[0].fov);
             const auto uv1 = ComputeSymmetricFovUvRect(rendered.views[1].fov);
             const bool useHud = ValidateHudOverlay(hudOverlay);
@@ -444,13 +449,23 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
                           ComposeDepthUvRect((*depthSources)[1].activeUvRect, uv1),
                           (*depthSources)[1].nearZ, (*depthSources)[1].farZ};
             }
-            copied = commands[1] &&
-                     CopyEye(*commands[0], pair.eyes[0], useDepth ? &pair.depthEyes[0] : nullptr,
-                             sources[0].resource, sources[0].sourceState, uv0,
-                             useHud ? &hud0 : nullptr, useDepth ? &depth0 : nullptr, &depthCopied0) &&
-                     CopyEye(*commands[1], pair.eyes[1], useDepth ? &pair.depthEyes[1] : nullptr,
-                             sources[1].resource, sources[1].sourceState, uv1,
-                             useHud ? &hud1 : nullptr, useDepth ? &depth1 : nullptr, &depthCopied1);
+            const auto copyEye = [&](std::size_t i, const XrBlitUvRect& uv,
+                                     const HudDrawArgs& hud, const DepthDrawArgs& depth, bool& hasDepth) {
+                auto& slot = *commands[i];
+                // Pin before executing the list, even if a later signal or
+                // the second eye fails. GetReadyCopies retires each slot.
+                slot.leases[0] = sources[i].lease;
+                if (useDepth) slot.leases[1] = (*depthSources)[i].lease;
+                if (useHud) {
+                    slot.leases[2] = hudOverlay->leases[0];
+                    slot.leases[3] = hudOverlay->leases[1];
+                }
+                return CopyEye(slot, pair.eyes[i], useDepth ? &pair.depthEyes[i] : nullptr,
+                               sources[i].resource, sources[i].sourceState, uv,
+                               useHud ? &hud : nullptr, useDepth ? &depth : nullptr, &hasDepth);
+            };
+            copied = commands[1] && copyEye(0, uv0, hud0, depth0, depthCopied0) &&
+                     copyEye(1, uv1, hud1, depth1, depthCopied1);
             if (copied && !loggedSymmetricCrop) {
                 loggedSymmetricCrop = true;
                 char message[192]{};

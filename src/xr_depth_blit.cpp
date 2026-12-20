@@ -266,49 +266,6 @@ float ConvertKatanaReverseDepthToStandard(float reverseDepth) noexcept {
     return std::clamp(1.0f - reverseDepth, 0.0f, 1.0f);
 }
 
-bool XrDepthBlit::EnsureStaging(std::size_t slotIndex, UINT width, UINT height, DXGI_FORMAT storageFormat) {
-    if (slotIndex >= staging_.size() || !device_ || width == 0 || height == 0 ||
-        storageFormat == DXGI_FORMAT_UNKNOWN) {
-        return false;
-    }
-    auto& slot = staging_[slotIndex];
-    if (slot.resource && slot.width == width && slot.height == height && slot.format == storageFormat) {
-        return true;
-    }
-
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = nodeMask_ == 0 ? 1 : nodeMask_;
-    heap.VisibleNodeMask = heap.CreationNodeMask;
-
-    D3D12_RESOURCE_DESC texture{};
-    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texture.Width = width;
-    texture.Height = height;
-    texture.DepthOrArraySize = 1;
-    texture.MipLevels = 1;
-    texture.Format = storageFormat;
-    texture.SampleDesc.Count = 1;
-    texture.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-
-    ComPtr<ID3D12Resource> next;
-    if (!CheckDepth(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
-                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                     IID_PPV_ARGS(next.GetAddressOf())),
-                    "CreateCommittedResource")) {
-        return false;
-    }
-    if (slot.resource) {
-        retiredStaging_.push_back(std::move(slot.resource));
-    }
-    slot.resource = std::move(next);
-    slot.width = width;
-    slot.height = height;
-    slot.format = storageFormat;
-    return true;
-}
-
 bool XrDepthBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT targetDepthFormat,
                              UINT commandSlots) {
     if (!device || commandSlots == 0 || targetDepthFormat == DXGI_FORMAT_UNKNOWN ||
@@ -318,9 +275,7 @@ bool XrDepthBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT ta
     device_ = device;
     nodeMask_ = nodeMask;
     targetFormat_ = targetDepthFormat;
-    commandSlots_ = commandSlots;
-    staging_ = {};
-    retiredStaging_.clear();
+    staging_.assign(commandSlots, {});
 
     if (!CreateDepthPipeline(device, nodeMask, targetDepthFormat, rootSignature_, pipeline_)) {
         return false;
@@ -355,7 +310,7 @@ bool XrDepthBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                          D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect) {
     static_assert(sizeof(XrBlitUvRect) == 4 * sizeof(UINT));
     if (!commands || !destination || !source || !device_ || !pipeline_ || !rootSignature_ ||
-        !srvHeap_ || !dsvHeap_ || commandSlot >= commandSlots_) {
+        !srvHeap_ || !dsvHeap_ || commandSlot >= staging_.size()) {
         return false;
     }
 
@@ -371,12 +326,10 @@ bool XrDepthBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     const bool directSrv = SupportsDirectDepthSrv(srcDesc.Format) &&
                            (srcDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
     ID3D12Resource* sampledResource = source;
-    const std::size_t stagingIndex = commandSlot % staging_.size();
     if (!directSrv) {
-        if (!EnsureStaging(stagingIndex, static_cast<UINT>(srcDesc.Width), srcDesc.Height, storageFormat)) {
-            return false;
-        }
-        sampledResource = staging_[stagingIndex].resource.Get();
+        sampledResource = staging_[commandSlot].Prepare(device_.Get(), nodeMask_, srcDesc, storageFormat,
+                                                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        if (!sampledResource) return false;
         if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             const auto toCopy = TransitionDepth(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             commands->ResourceBarrier(1, &toCopy);

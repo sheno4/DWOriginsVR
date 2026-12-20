@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <memory>
 #include <optional>
 #include <wrl/client.h>
 
@@ -17,14 +18,14 @@ void OnKatanaGameFrame(IDXGISwapChain3* swapchain, ID3D12CommandQueue* queue,
                        ID3D12Resource* renderedBuffer) noexcept;
 
 struct KatanaEyeOutput {
-    ID3D12Resource* texture{};
+    std::shared_ptr<ID3D12Resource> texture;
     D3D12_RESOURCE_STATES state{};
     std::uint32_t subresource{};
     ID3D12CommandQueue* queue{};
 };
 
 struct KatanaEyeDepthOutput {
-    ID3D12Resource* texture{};
+    std::shared_ptr<ID3D12Resource> texture;
     D3D12_RESOURCE_STATES state{};
     ID3D12CommandQueue* queue{};
     float nearZ{};

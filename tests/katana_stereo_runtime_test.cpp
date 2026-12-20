@@ -1,3 +1,5 @@
+#include "color_formats.hpp"
+#include "katana_capture_pool.hpp"
 #include "katana_eye_capture.hpp"
 #include "katana_menu_state.hpp"
 #include "katana_test_helpers.hpp"
@@ -107,6 +109,57 @@ bool TestHeadTrackedCullingAndFixedUiAndResolution() {
     return true;
 }
 
+
+bool TestCaptureReuse() {
+    using namespace capture_detail;
+    CaptureTimeline queue;
+    const auto first = queue.Submit([](auto value) { return value == 1; });
+    const auto failed = queue.Submit([](auto) { return false; });
+    const auto second = queue.Submit([](auto value) { return value == 2; });
+    if (first != 1 || failed != 0 || second != 2 ||
+        CaptureTimeline::Complete(0, 42) || !CaptureTimeline::Complete(first, 1) ||
+        CaptureTimeline::Complete(second, 1) || !CaptureTimeline::Complete(0, UINT64_MAX)) return false;
+
+    CapturePool<int, 2> pool;
+    TextureKey key{3072, 3264, DXGI_FORMAT_B8G8R8A8_TYPELESS};
+    unsigned allocations{};
+    const auto create = [&] { return std::make_shared<int>(++allocations); };
+    auto producer = pool.Acquire(key, create);
+    auto pending = producer;
+    producer.reset();
+    auto xr = pool.Acquire(key, create);
+    if (*xr != 2 || *pending != 1) return false;
+    auto held = pending;
+    pending.reset();
+    auto spill = pool.Acquire(key, create);
+    if (*spill != 3 || *held != 1 || *xr != 2) return false;
+    held.reset();
+    auto reused = pool.Acquire(key, create);
+    if (*reused != 1 || allocations != 3) return false;
+    key.width = 2112;
+    if (pool.Acquire(key, [] { return std::shared_ptr<int>{}; })) return false;
+    auto resized = pool.Acquire(key, create);
+    if (*resized != 4 || *xr != 2 || *reused != 1) return false;
+    resized.reset();
+    if (*pool.Acquire(key, create) != 4) return false;
+    key.format = DXGI_FORMAT_R32_TYPELESS;
+    key.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (*pool.Acquire(key, create) != 5) return false;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.MipLevels = desc.DepthOrArraySize = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = EyeColorStorage(DXGI_FORMAT_B8G8R8A8_UNORM);
+    const auto view = ColorSampleFormat(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    if (view != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || !CanSampleColorDirectly(desc, view) ||
+        CanSampleColorDirectly(desc, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) return false;
+    desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    if (CanSampleColorDirectly(desc, view)) return false;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    return !CanSampleColorDirectly(desc, view);
+}
 
 bool TestSplitCaptureLifetime() {
     // Distinct command lists for left, right, black and gray. Completion
@@ -777,6 +830,7 @@ bool TestWaterParityTrackers() {
 }  // namespace
 
 int main() {
+    if (!TestCaptureReuse()) { std::fprintf(stderr, "FAIL: TestCaptureReuse\n"); return 1; }
     if (!TestHeadTrackedCullingAndFixedUiAndResolution()) { std::fprintf(stderr, "FAIL: TestHeadTrackedCullingAndFixedUiAndResolution\n"); return 1; }
     if (!TestSplitCaptureLifetime()) { std::fprintf(stderr, "FAIL: TestSplitCaptureLifetime\n"); return 1; }
     if (!TestUnitCullCtxHeadTurnAndRestore()) { std::fprintf(stderr, "FAIL: TestUnitCullCtxHeadTurnAndRestore\n"); return 1; }

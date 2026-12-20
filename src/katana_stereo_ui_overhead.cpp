@@ -94,31 +94,47 @@ void RecordOverheadMarker(const OverheadMarker& next) noexcept {
     constexpr float kDedupRadiusUnitsSq = 2500.0f;  // 50 cm at 100 units/m
     AcquireSRWLockExclusive(&markerLock);
     const auto now = GetTickCount64();
+    const auto alive = [now](const OverheadMarker& entry) {
+        return entry.tickMs != 0 && now - entry.tickMs <= MarkerTtlMs(entry);
+    };
+    const auto update = [&](OverheadMarker& entry) {
+        // A worker that finished late must not roll an owner back.
+        if (next.tickMs < entry.tickMs) return;
+        const bool prevHasRoot = entry.hasRootCanvas;
+        const auto prevRoot = entry.rootCanvas;
+        entry = next;
+        if (!entry.hasRootCanvas && prevHasRoot) {
+            entry.hasRootCanvas = true;
+            entry.rootCanvas = prevRoot;
+        }
+    };
+    if (next.owner) {
+        const auto index = uiOwnership.FirstMarker(sharedMarkers, next.owner, [&](const auto& entry) {
+            return entry.scene == next.scene && entry.source == next.source && alive(entry);
+        });
+        if (index != kMaxOverheadMarkers) {
+            update(sharedMarkers[index]);
+            ReleaseSRWLockExclusive(&markerLock);
+            return;
+        }
+    }
+    // Anonymous markers still need spatial deduplication. Only a new owner
+    // or an anonymous marker can reach the eviction scan.
     std::size_t fallbackSlot = 0;
     ULONGLONG oldestTick = UINT64_MAX;
     bool foundFree = false;
     for (std::size_t i = 0; i < sharedMarkers.size(); ++i) {
         auto& entry = sharedMarkers[i];
-        const bool alive = entry.tickMs != 0 && now - entry.tickMs <= MarkerTtlMs(entry);
-        if (alive) {
-            const float dx = entry.worldPos[0] - worldPos[0];
-            const float dy = entry.worldPos[1] - worldPos[1];
-            const float dz = entry.worldPos[2] - worldPos[2];
-            // Compare opaque layout owner identity only; never dereference it.
-            if (entry.scene == next.scene && entry.source == next.source && entry.owner == next.owner &&
-                (next.owner || dx * dx + dy * dy + dz * dz <= kDedupRadiusUnitsSq)) {
-                // A worker that finished late must not roll an owner back.
-                if (next.tickMs >= entry.tickMs) {
-                    const bool prevHasRoot = entry.hasRootCanvas;
-                    const auto prevRoot = entry.rootCanvas;
-                    entry = next;
-                    if (!entry.hasRootCanvas && prevHasRoot) {
-                        entry.hasRootCanvas = true;
-                        entry.rootCanvas = prevRoot;
-                    }
+        if (alive(entry)) {
+            if (!next.owner && !entry.owner && entry.scene == next.scene && entry.source == next.source) {
+                const float dx = entry.worldPos[0] - worldPos[0];
+                const float dy = entry.worldPos[1] - worldPos[1];
+                const float dz = entry.worldPos[2] - worldPos[2];
+                if (dx * dx + dy * dy + dz * dz <= kDedupRadiusUnitsSq) {
+                    update(entry);
+                    ReleaseSRWLockExclusive(&markerLock);
+                    return;
                 }
-                ReleaseSRWLockExclusive(&markerLock);
-                return;
             }
             if (!foundFree && entry.tickMs < oldestTick) {
                 oldestTick = entry.tickMs;
@@ -127,9 +143,10 @@ void RecordOverheadMarker(const OverheadMarker& next) noexcept {
         } else if (!foundFree) {
             foundFree = true;
             fallbackSlot = i;
+            if (next.owner || i >= markerLimit) break;
         }
     }
-    unitLayouts[fallbackSlot].Clear();
+    uiOwnership.ReplaceMarker(fallbackSlot, sharedMarkers[fallbackSlot].owner, next.owner);
     sharedMarkers[fallbackSlot] = next;
     markerLimit = std::max(markerLimit, fallbackSlot + 1);
     ReleaseSRWLockExclusive(&markerLock);
@@ -449,7 +466,7 @@ std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> outMarkers,
         if (entry.scene != reinterpret_cast<std::uintptr_t>(scene) || !entry.tickMs ||
             now - entry.tickMs > MarkerTtlMs(entry)) continue;
         outMarkers[count] = entry;
-        outLayouts[count] = unitLayouts[i];
+        outLayouts[count] = uiOwnership.Row(i);
         ++count;
     }
     ReleaseSRWLockShared(&markerLock);

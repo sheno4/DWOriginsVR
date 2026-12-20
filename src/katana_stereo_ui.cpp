@@ -22,7 +22,7 @@ namespace ui_detail {
 SRWLOCK markerLock = SRWLOCK_INIT;
 std::array<OverheadMarker, kMaxOverheadMarkers> sharedMarkers{};
 std::size_t markerLimit{};
-std::array<UnitLayouts, kMaxOverheadMarkers> unitLayouts{};
+UiOwnership<kMaxOverheadMarkers> uiOwnership{};
 
 SRWLOCK packetLock = SRWLOCK_INIT;
 KatanaUiPacketMap sharedPackets{};

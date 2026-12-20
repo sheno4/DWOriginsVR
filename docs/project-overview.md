@@ -133,11 +133,13 @@ DWOriginsVR/
 │   ├── katana-sky-overhead.md           # 双眼天空、体积云、3D 头顶 UI 与日志字段手册
 │   ├── native-render-entry.md           # 原生双视图封装图 0x4C54A89C 入口分析
 │   └── stereo-dlss-21711288.md          # 双目 DLSS 隔离、时间历史与关升频 UI 视口对齐逆向记录
-├── src/                                 # VR 核心插件 C++20 源码（76 个文件）
+├── src/                                 # VR 核心插件 C++20 源码（80 个文件）
 │   ├── mod.{hpp,cpp}                    # InitializeASI 入口、会话编排与回调分发
 │   ├── game_build.{hpp,cpp}             # DWORIGINS.exe 文件大小与 SHA-256 精确校验
 │   ├── vr_launch_mode.{hpp,cpp}         # 启动模式（默认 auto，CLI/Env 覆盖）与防 SteamVR 冷启动
 │   ├── log.{hpp,cpp}                    # 线程安全日志输出（启动轮转 DWOriginsVR.prev.log + 单次 8 MiB 上限）
+│   ├── stereo_perf.hpp                  # 轻量原子计数与 OpenXR 关键路径微秒耗时统计
+│   ├── color_formats.hpp                # DXGI 格式族、TYPELESS 存储映射与直接采样能力判定
 │   ├── dxgi_hooks.{hpp,cpp}             # DXGI 交换链与 D3D12 呈现拦截
 │   ├── xr_session.{hpp,cpp}             # OpenXR 实例/扩展协商（含深度层）/会话/同帧双目生命周期
 │   ├── xr_session_internal.hpp          # OpenXR 内部结构定义
@@ -169,7 +171,8 @@ DWOriginsVR/
 │   ├── katana_eye_graph.{hpp,cpp}       # 右眼渲染图克隆与图结构补丁
 │   ├── katana_eye_resources.{hpp,cpp}   # 右眼私有纹理/离屏资源分配与生命周期管理
 │   ├── katana_eye_bindings.{hpp,cpp}    # 右眼几何/离屏/反射平面绑定与校验
-│   ├── katana_eye_capture.{hpp,cpp}     # 左右眼场景图与 HUD 图的 D3D12 拷贝采集
+│   ├── katana_capture_pool.hpp          # 按队列与用途分桶的 D3D12 采集纹理池与时间线栅栏封装
+│   ├── katana_eye_capture.{hpp,cpp}     # 左右眼场景图、深度图与 HUD 图的池化 D3D12 拷贝采集
 │   ├── katana_eye_output.{hpp,cpp}      # 眼输出缓冲管理与队列同步
 │   ├── katana_menu_state.{hpp,cpp}      # 菜单/过场/战斗状态识别（Quad 与 Projection 切换）
 │   ├── katana_dlss_stereo.{hpp,cpp}     # DLSS 双视口隔离、64 槽快照、平面切换与 FG 禁用
@@ -181,6 +184,7 @@ DWOriginsVR/
 │   ├── katana_water_parity.hpp          # 水面 UV/dt 与 OceanSim 双生体时钟/参数/涟漪同步纯逻辑头
 │   ├── katana_stereo_ui.{hpp,cpp}       # SSL_Dispatch 双底 HUD 抠图、纯眼采集与视口/裁剪守卫
 │   ├── katana_stereo_ui_internal.hpp    # UI 挂钩子模块共享状态与安全内存读取接口
+│   ├── katana_ui_ownership.hpp          # 无堆分配侵入式单位/布局反向索引表
 │   ├── katana_stereo_ui_overhead.cpp    # #328 头顶世界坐标投影、深度标定与锁定/LT 强制 3D 路由
 │   ├── katana_stereo_ui_packets.cpp     # 单位布局树绑定与多线程 DrawPacket 归属追踪
 │   └── katana_stereo_ui_ssl.cpp         # SSL 渲染通道进入、深度测试关闭、Case 5/6/9 与元素矩阵变换

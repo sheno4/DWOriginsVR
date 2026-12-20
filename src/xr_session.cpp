@@ -1,4 +1,5 @@
 #include "xr_session_internal.hpp"
+#include "stereo_perf.hpp"
 #ifndef DWORIGINSVR_XR_SESSION_TEST_ONLY
 #include "katana_xr_resolution.hpp"
 #endif
@@ -300,7 +301,9 @@ std::optional<StereoFrame> XrSession::Impl::BeginTrackedFrame() {
     }
 
     XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
-    const auto waitResult = xrWaitFrame(session, &wait, &frameState);
+    const auto waitResult = stereo_perf::Timed(stereo_perf::waitFrameNs, [&] {
+        return xrWaitFrame(session, &wait, &frameState);
+    });
     if (!CheckSession(waitResult, "xrWaitFrame") && waitResult != XR_SESSION_LOSS_PENDING) {
         return std::nullopt;
     }
@@ -446,7 +449,8 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
 
     frameBegun = false;
     pendingStereo.reset();
-    const bool accepted = CheckSession(xrEndFrame(session, &info), "xrEndFrame");
+    const auto result = stereo_perf::Timed(stereo_perf::endFrameNs, [&] { return xrEndFrame(session, &info); });
+    const bool accepted = CheckSession(result, "xrEndFrame");
     if (accepted && layerCount > 0) {
         if (!pair && quad && !loggedMenu) {
             loggedMenu = true;

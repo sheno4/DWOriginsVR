@@ -14,6 +14,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 namespace dwvr {
@@ -29,14 +31,11 @@ public:
                         std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin);
     std::optional<KatanaNativeViewPair> ClaimViews(const KatanaScenePackage& frame, XrSession& xr,
                                                    std::optional<XrPosef>& anchor,
-                                                   std::uint64_t& anchorOrigin);
+                                                   std::uint64_t& anchorOrigin, KatanaEyeTargets targets);
     bool PublishEyes(const KatanaNativeViewPair& pair, const std::array<KatanaEyeOutput, 2>& outputs,
                      const std::array<KatanaEyeOutput, 2>& hud,
-                     const std::array<KatanaEyeDepthOutput, 2>& depth, ID3D12CommandQueue* queue);
-    std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair,
-                                               ID3D12CommandQueue* queue,
-                                               std::uint32_t width, std::uint32_t height,
-                                               DXGI_FORMAT format) const;
+                     const std::array<KatanaEyeDepthOutput, 2>& depth);
+    std::optional<KatanaEyeTargets> EyeTargets(const KatanaNativeViewPair& pair) const;
     void Present(ID3D12Resource* backbuffer, ID3D12CommandQueue* queue, XrSession& xr,
                  std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin);
     void CancelCapture() noexcept;
@@ -44,13 +43,13 @@ public:
 
 private:
     struct NativeEye {
-        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        std::shared_ptr<ID3D12Resource> texture;
         D3D12_RESOURCE_STATES state{};
         std::uint32_t subresource{};
     };
 
     struct NativeDepthEye {
-        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        std::shared_ptr<ID3D12Resource> texture;
         D3D12_RESOURCE_STATES state{};
         float nearZ{};
         float farZ{};
@@ -60,6 +59,7 @@ private:
     struct ClaimedNativePair {
         StereoFrame frame;
         KatanaNativeViewPair pair;
+        KatanaEyeTargets targets;
     };
 
     struct ReadyNativeOutput {
@@ -79,11 +79,11 @@ private:
 
     bool IssueRequestLocked(const StereoFrame& frame, const std::optional<XrPosef>& anchor) noexcept;
     std::optional<StereoFrame> FindIssuedRequestLocked(std::uint64_t serial) const noexcept;
-    ClaimedNativePair* FindClaimedPairLocked(const KatanaNativeViewPair& pair) noexcept;
     const ClaimedNativePair* FindClaimedPairLocked(const KatanaNativeViewPair& pair) const noexcept;
     bool HasAnyClaimedPairLocked() const noexcept;
+    bool HasPendingOutputs() const;
     void PushReadyOutputLocked(ReadyNativeOutput&& ready) noexcept;
-    std::optional<ReadyNativeOutput> PopNewestReadyOutputLocked() noexcept;
+    std::optional<ReadyNativeOutput> PopNewestReadyOutput(bool* hadClaimed = nullptr);
     bool SubmitReadyStereoFrame(const StereoFrame& presentFrame, const ReadyNativeOutput& ready,
                                 ID3D12CommandQueue* queue, XrSession& xr,
                                 const std::optional<XrPosef>& anchor);
@@ -109,12 +109,15 @@ private:
     Clock::time_point lastStereoReadyAt_{};
     std::array<std::optional<StereoFrame>, 8> issuedRequests_{};
     std::size_t nextIssuedRequest_{};
+    // Delivery is always the innermost lock, after either session or
+    // capture. Never acquire either or call XR under deliveryMutex_.
+    mutable std::mutex deliveryMutex_;
     std::array<std::optional<ClaimedNativePair>, 8> claimedPairs_{};
     std::size_t nextClaimedPair_{};
     std::array<std::optional<ReadyNativeOutput>, 2> readyOutputs_{};
+    bool loggedNativeOutput_{};
     HeldHud lastValidHud_{};
     bool loggedNativeClaim_{};
-    bool loggedNativeOutput_{};
     bool loggedNativeDeadline_{};
     bool loggedStereoFallback_{};
     std::uint64_t nativeSubmitted_{};

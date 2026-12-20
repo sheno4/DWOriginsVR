@@ -150,21 +150,10 @@ void BindUnitLayout(SafetyHookContext& ctx) noexcept {
     const auto now = GetTickCount64();
     bool boundOwner = false;
     AcquireSRWLockExclusive(&markerLock);
-    std::size_t ownerSlot = kMaxOverheadMarkers;
-    ULONGLONG bestTick = 0;
-    for (std::size_t i = 0; i < markerLimit; ++i) {
-        const auto& marker = sharedMarkers[i];
-        if (marker.owner == ctx.rdi && marker.tickMs != 0 &&
-            now - marker.tickMs <= kOverheadOwnedMarkerTtlMs && marker.tickMs >= bestTick) {
-            bestTick = marker.tickMs;
-            ownerSlot = i;
-        }
-    }
+    const std::uintptr_t owner = ctx.rdi;
+    const auto ownerSlot = uiOwnership.Newest(sharedMarkers, {&owner, 1}, {}, now, kOverheadOwnedMarkerTtlMs);
     if (ownerSlot != kMaxOverheadMarkers) {
-        for (std::size_t i = 0; i < markerLimit; ++i) {
-            if (i != ownerSlot) unitLayouts[i].Remove(layout);
-        }
-        unitLayouts[ownerSlot].Add(layout);
+        uiOwnership.Bind(ownerSlot, layout);
         // LT Eyes of the Sacred Bird battle-zone UI (in_all_senkyo Pool B, 0x10b35b0)
         // calls SetRootPosWrap (0x17e37e0), keeping Z=0 instead of applying the projected
         // sortZ from ProjectWorldPoint (0x17b23f0). Write the clamped sortZ into the
@@ -251,79 +240,38 @@ void BindAttachedUnitLayout(SafetyHookContext& ctx) noexcept {
     if (!ancCount) return;
 
     const auto now = GetTickCount64();
-    const auto findOwnerSlot = [&]() noexcept -> std::size_t {
-        std::size_t slot = kMaxOverheadMarkers;
-        ULONGLONG bestTick = 0;
-        for (std::size_t i = 0; i < markerLimit; ++i) {
-            const auto& marker = sharedMarkers[i];
-            if (!marker.tickMs || now - marker.tickMs > kOverheadOwnedMarkerTtlMs ||
-                marker.tickMs < bestTick) {
-                continue;
-            }
-            bool matched = false;
-            if (marker.owner) {
-                for (std::size_t k = 0; k < ancCount; ++k) {
-                    if (marker.owner == ancestors[k]) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (!matched) {
-                for (std::size_t k = 0; k < ancLayoutCount; ++k) {
-                    if (unitLayouts[i].Contains(ancestorLayouts[k])) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (matched) {
-                bestTick = marker.tickMs;
-                slot = i;
-            }
-        }
-        return slot;
+    const auto findOwnerSlot = [&]() noexcept {
+        return uiOwnership.Newest(sharedMarkers, {ancestors.data(), ancCount},
+                                  {ancestorLayouts.data(), ancLayoutCount}, now, kOverheadOwnedMarkerTtlMs);
     };
-
-    // Fast shared check so unrelated 2D HUD attached widgets take zero exclusive locks.
-    AcquireSRWLockShared(&markerLock);
-    bool needsUpdate = false;
-    if (markerLimit != 0) {
-        if (findOwnerSlot() != kMaxOverheadMarkers) {
-            needsUpdate = true;
-        } else {
-            for (std::size_t i = 0; i < markerLimit; ++i) {
-                if (unitLayouts[i].Contains(childLayout)) {
-                    needsUpdate = true;
-                    break;
-                }
-            }
-        }
-    }
-    ReleaseSRWLockShared(&markerLock);
-    if (!needsUpdate) return;
 
     bool boundOwner = false;
     bool parentHasRootCanvas = false;
     std::array<float, 3> parentRootCanvas{};
-    AcquireSRWLockExclusive(&markerLock);
-    const std::size_t ownerSlot = findOwnerSlot();
-    if (ownerSlot != kMaxOverheadMarkers) {
-        for (std::size_t i = 0; i < markerLimit; ++i) {
-            if (i != ownerSlot) unitLayouts[i].Remove(childLayout);
-        }
-        unitLayouts[ownerSlot].Add(childLayout);
-        parentHasRootCanvas = sharedMarkers[ownerSlot].hasRootCanvas;
-        parentRootCanvas = sharedMarkers[ownerSlot].rootCanvas;
+    const auto snapshot = [&](std::size_t slot) {
+        if (slot == kMaxOverheadMarkers) return;
+        parentHasRootCanvas = sharedMarkers[slot].hasRootCanvas;
+        parentRootCanvas = sharedMarkers[slot].rootCanvas;
         boundOwner = true;
+    };
+    // Stable attachments only need a coherent snapshot, not a write lock.
+    // Recheck after upgrading as markers can be recycled by other workers.
+    AcquireSRWLockShared(&markerLock);
+    const auto observed = markerLimit ? findOwnerSlot() : kMaxOverheadMarkers;
+    if (!markerLimit || uiOwnership.OwnerOf(childLayout) == observed) {
+        snapshot(observed);
+        ReleaseSRWLockShared(&markerLock);
     } else {
-        for (std::size_t i = 0; i < markerLimit; ++i) {
-            unitLayouts[i].Remove(childLayout);
-        }
+        ReleaseSRWLockShared(&markerLock);
+        AcquireSRWLockExclusive(&markerLock);
+        const auto slot = findOwnerSlot();
+        uiOwnership.Bind(slot, childLayout);
+        snapshot(slot);
+        ReleaseSRWLockExclusive(&markerLock);
     }
-    ReleaseSRWLockExclusive(&markerLock);
+    if (!boundOwner) return;
 
-    if (ready.load(std::memory_order_acquire) && boundOwner) {
+    if (ready.load(std::memory_order_acquire)) {
         for (std::size_t k = 0; k < ancCount; ++k) {
             if (IsWidgetDepthTestedPass(ancestors[k])) {
                 EnableWidgetDepthTestedPass(ctx.rdi);
@@ -332,7 +280,7 @@ void BindAttachedUnitLayout(SafetyHookContext& ctx) noexcept {
         }
     }
 
-    if (boundOwner && hasValidParentAnchor && parentHasRootCanvas) {
+    if (hasValidParentAnchor && parentHasRootCanvas) {
         std::array<float, 3> childWorld{localX, localY, localZ};
         std::uintptr_t childParent{};
         std::uintptr_t parentWorld{};

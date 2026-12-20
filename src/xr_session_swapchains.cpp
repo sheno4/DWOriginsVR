@@ -237,8 +237,7 @@ bool XrSession::Impl::CreateCopyCommands() {
             depthSubmissionFormat = DXGI_FORMAT_UNKNOWN;
         }
     }
-    if (!blit.Initialize(device.Get(), nodeMask, TypelessFormat(format), blitSourceView, submissionFormat,
-                         width, height, static_cast<UINT>(copies.size())) ||
+    if (!blit.Initialize(device.Get(), nodeMask, blitSourceView, submissionFormat, static_cast<UINT>(copies.size())) ||
         !curvedHud.Initialize(device.Get(), nodeMask, submissionFormat, static_cast<UINT>(copies.size()),
                               activeDepthFormat)) {
         return false;
@@ -282,10 +281,7 @@ void XrSession::Impl::InvalidateSource() {
     loggedSymmetricCrop = false;
     DrainCopies();
     for (auto& copy : copies) {
-        copy.source.Reset();
-        copy.depthSource.Reset();
-        copy.hudBlackSource.Reset();
-        copy.hudGraySource.Reset();
+        copy.ReleaseSources();
     }
     stereoAllocationFailed = false;
     menuRetryAfter = {};

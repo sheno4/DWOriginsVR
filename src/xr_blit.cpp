@@ -1,6 +1,8 @@
 #include "xr_blit.hpp"
 
+#include "color_formats.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <d3dcompiler.h>
 
@@ -153,21 +155,6 @@ bool CreatePipeline(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT target,
                  "CreateGraphicsPipelineState");
 }
 
-DXGI_FORMAT ResolveSrvFormat(DXGI_FORMAT storageFormat, DXGI_FORMAT fallbackView) noexcept {
-    switch (storageFormat) {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-            return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-            return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        default:
-            return fallbackView != DXGI_FORMAT_UNKNOWN ? fallbackView : storageFormat;
-    }
-}
-
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                                   D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER barrier{};
@@ -314,64 +301,45 @@ XrExtent2Di ComputeXrRenderExtent(const XrExtent2Di& recommended, std::uint32_t 
     };
 }
 
-bool XrBlit::EnsureStaging(std::size_t slotIndex, UINT width, UINT height, DXGI_FORMAT storageFormat) {
-    if (slotIndex >= staging_.size() || !device_ || width == 0 || height == 0) {
-        return false;
-    }
-    auto& slot = staging_[slotIndex];
-    if (slot.resource && slot.width == width && slot.height == height && slot.format == storageFormat) {
-        return true;
-    }
+ID3D12Resource* XrBlitStaging::Prepare(ID3D12Device* device, UINT nodeMask,
+                                        const D3D12_RESOURCE_DESC& source, DXGI_FORMAT storage,
+                                        D3D12_RESOURCE_FLAGS flags) {
+    if (!device || !source.Width || !source.Height || storage == DXGI_FORMAT_UNKNOWN ||
+        source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || source.DepthOrArraySize != 1 ||
+        source.MipLevels != 1 || source.SampleDesc.Count != 1) return nullptr;
+    if (texture_ && width_ == source.Width && height_ == source.Height &&
+        format_ == storage && flags_ == flags) return texture_.Get();
+
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = nodeMask_ == 0 ? 1 : nodeMask_;
+    heap.CreationNodeMask = nodeMask == 0 ? 1 : nodeMask;
     heap.VisibleNodeMask = heap.CreationNodeMask;
-
-    D3D12_RESOURCE_DESC texture{};
-    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texture.Width = width;
-    texture.Height = height;
-    texture.DepthOrArraySize = 1;
-    texture.MipLevels = 1;
-    texture.Format = storageFormat;
-    texture.SampleDesc.Count = 1;
-    texture.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
+    auto desc = source;
+    desc.Alignment = 0;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Format = storage;
+    desc.Flags = flags;
     ComPtr<ID3D12Resource> next;
-    if (!Check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
-                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(next.GetAddressOf())),
-               "CreateCommittedResource")) {
-        return false;
-    }
-    if (slot.resource) {
-        retiredStaging_.push_back(std::move(slot.resource));
-    }
-    slot.resource = std::move(next);
-    slot.width = width;
-    slot.height = height;
-    slot.format = storageFormat;
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format = ResolveSrvFormat(storageFormat, sourceView_);
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    auto cpuHandle = srvHeap_->GetCPUDescriptorHandleForHeapStart();
-    cpuHandle.ptr += static_cast<SIZE_T>(srvStride_) * slotIndex;
-    device_->CreateShaderResourceView(slot.resource.Get(), &srv, cpuHandle);
-    return true;
+    if (!Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(next.GetAddressOf())),
+               "CreateCommittedResource(blit staging)")) return nullptr;
+    texture_ = std::move(next);
+    width_ = source.Width;
+    height_ = source.Height;
+    format_ = storage;
+    flags_ = flags;
+    return texture_.Get();
 }
 
-bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceStorage,
-                        DXGI_FORMAT sourceView, DXGI_FORMAT target, UINT width, UINT height,
-                        UINT commandSlots) {
+bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceView,
+                        DXGI_FORMAT target, UINT commandSlots) {
+    if (!device || !commandSlots) return false;
     device_ = device;
     nodeMask_ = nodeMask;
     sourceView_ = sourceView;
     target_ = target;
-    staging_ = {};
-    retiredStaging_.clear();
+    staging_.assign(commandSlots, {});
     if (!CreatePipeline(device, nodeMask, target, rootSignature_, pipeline_)) {
         return false;
     }
@@ -390,7 +358,7 @@ bool XrBlit::Initialize(ID3D12Device* device, UINT nodeMask, DXGI_FORMAT sourceS
 
     srvStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     rtvStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    return EnsureStaging(0, width, height, sourceStorage);
+    return true;
 }
 
 bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
@@ -398,44 +366,47 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                     D3D12_RESOURCE_STATES sourceState,
                     const XrBlitUvRect& uvRect) {
     static_assert(sizeof(XrBlitUvRect) == 4 * sizeof(UINT));
-    if (!commands || !destination || !source) {
-        return false;
-    }
-    const auto srcDesc = source->GetDesc();
-    const auto srcWidth = static_cast<UINT>(srcDesc.Width);
-    const auto srcHeight = srcDesc.Height;
-    const auto srcFormat = srcDesc.Format;
-    std::size_t slotIndex = staging_.size();
-    std::size_t firstEmpty = staging_.size();
-    for (std::size_t i = 0; i < staging_.size(); ++i) {
-        if (staging_[i].resource && staging_[i].width == srcWidth && staging_[i].height == srcHeight &&
-            staging_[i].format == srcFormat) {
-            slotIndex = i;
-            break;
+    if (!commands || !destination || !source || commandSlot >= staging_.size()) return false;
+    const auto descIn = source->GetDesc();
+    const auto view = ColorSampleFormat(descIn.Format, sourceView_);
+    auto* sampled = source;
+    auto prior = sourceState;
+    if (!CanSampleColorDirectly(descIn, view)) {
+        // Borrowed flip buffers can forbid SRVs, or be strictly typed
+        // UNORM. Preserve the exact sRGB view through typeless storage.
+        const auto storage = TypelessFormat(descIn.Format);
+        if (storage != TypelessFormat(view)) return false;
+        sampled = staging_[commandSlot].Prepare(device_.Get(), nodeMask_, descIn, storage, D3D12_RESOURCE_FLAG_NONE);
+        if (!sampled) return false;
+        prior = D3D12_RESOURCE_STATE_COPY_DEST;
+        const auto copy = Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const bool change = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+        if (change) commands->ResourceBarrier(1, &copy);
+        commands->CopyResource(sampled, source);
+        stereo_perf::stagedSamples.Add();
+        if (change) {
+            const auto restore = Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+            commands->ResourceBarrier(1, &restore);
         }
-        if (!staging_[i].resource && firstEmpty == staging_.size()) {
-            firstEmpty = i;
-        }
+    } else {
+        stereo_perf::directSamples.Add();
     }
-    if (slotIndex == staging_.size()) {
-        slotIndex = firstEmpty < staging_.size() ? firstEmpty : 0u;
+
+    // GetReadyCopies has retired this slot's last reader. Never rewrite
+    // another in-flight list's descriptor, even when the eye extents match.
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = view;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    auto cpu = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(srvStride_) * commandSlot;
+    device_->CreateShaderResourceView(sampled, &srv, cpu);
+    const bool transition = (prior & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
+    if (transition) {
+        const auto barrier = Transition(sampled, prior, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        commands->ResourceBarrier(1, &barrier);
     }
-    if (!EnsureStaging(slotIndex, srcWidth, srcHeight, srcFormat)) {
-        return false;
-    }
-    auto* staging = staging_[slotIndex].resource.Get();
-    if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-        const auto beforeCopy = Transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commands->ResourceBarrier(1, &beforeCopy);
-    }
-    commands->CopyResource(staging, source);
-    if (sourceState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-        const auto restoreSource = Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
-        commands->ResourceBarrier(1, &restoreSource);
-    }
-    const auto beforeDraw = Transition(staging, D3D12_RESOURCE_STATE_COPY_DEST,
-                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    commands->ResourceBarrier(1, &beforeDraw);
 
     auto rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += static_cast<SIZE_T>(rtvStride_) * commandSlot;
@@ -449,7 +420,7 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     ID3D12DescriptorHeap* srvHeap = srvHeap_.Get();
     commands->SetDescriptorHeaps(1, &srvHeap);
     auto srvGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<UINT64>(srvStride_) * slotIndex;
+    srvGpu.ptr += static_cast<UINT64>(srvStride_) * commandSlot;
     commands->SetGraphicsRootDescriptorTable(0, srvGpu);
     commands->SetGraphicsRoot32BitConstants(1, 4, &uvRect, 0);
     const auto desc = destination->GetDesc();
@@ -463,10 +434,10 @@ bool XrBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
     // the appropriate sRGB transfer at the sample and render target.
     commands->DrawInstanced(3, 1, 0, 0);
 
-    // Queue ordering serializes the staging texture across command slots.
-    const auto afterDraw = Transition(staging, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                      D3D12_RESOURCE_STATE_COPY_DEST);
-    commands->ResourceBarrier(1, &afterDraw);
+    if (transition) {
+        const auto restore = Transition(sampled, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, prior);
+        commands->ResourceBarrier(1, &restore);
+    }
     return true;
 }
 

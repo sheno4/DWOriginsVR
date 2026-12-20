@@ -1,5 +1,6 @@
 #include "katana_eye_output.hpp"
 
+#include "color_formats.hpp"
 #include "log.hpp"
 
 #include <safetyhook.hpp>
@@ -610,7 +611,8 @@ bool RecordKatanaEyeColorCopy(ID3D12GraphicsCommandList* list, const KatanaEyeCo
     const auto from = resource->GetDesc();
     const auto to = destination->GetDesc();
     if (from.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || to.Dimension != from.Dimension ||
-        to.Width != from.Width || to.Height != from.Height || to.Format != from.Format ||
+        to.Width != from.Width || to.Height != from.Height ||
+        (to.Format != from.Format && to.Format != EyeColorStorage(from.Format)) ||
         from.DepthOrArraySize != 1 || to.DepthOrArraySize != 1 || from.MipLevels != 1 || to.MipLevels != 1 ||
         from.SampleDesc.Count != 1 || to.SampleDesc.Count != 1 || from.SampleDesc.Quality != to.SampleDesc.Quality) {
         return false;
