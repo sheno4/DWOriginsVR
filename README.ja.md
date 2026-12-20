@@ -46,9 +46,8 @@
 
 ## インストールと使い方
 
-1. [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) から `dinput8.dll` をゲームルートフォルダ（`DWORIGINS.exe` と同じ場所）へ展開します。
-2. リリース版の `DWOriginsVR.asi` を同じフォルダにコピーします。
-3. OpenXR ランタイムを起動し HMD を接続した状態でゲームを起動してください。
+1. リリース ZIP をダウンロードし、`DWOriginsVR.asi` と `dinput8.dll` をゲームルートフォルダ（`DWORIGINS.exe` と同じ場所）へ展開します（ソースからビルドする場合は [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) から `dinput8.dll` を入手してください）。
+2. OpenXR ランタイムを起動し HMD を接続した状態でゲームを起動してください。
 
 > [!TIP]
 > **アンインストール**：ゲームフォルダ内の `DWOriginsVR.asi`、`DWOriginsVR.log`、`DWOriginsVR.prev.log` を削除します（他の ASI Mod で使用していなければ `dinput8.dll` も削除可能です）。
@@ -88,7 +87,7 @@ ctest --test-dir build/tests --output-on-failure
 python tools/audit_stereo_hooks.py "<ゲームフォルダ>\DWORIGINS.exe" "<MSVCパス>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 配布用 ZIP を作成
-python tools/package_release.py --version 0.1.0 --asi build/native-stereo/DWOriginsVR.asi
+python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<パス>\dinput8.dll"
 ```
 
 </details>

@@ -46,9 +46,8 @@ True same-frame stereoscopic VR built on Katana Engine's native dual-view pipeli
 
 ## Installation
 
-1. Download [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) and extract `dinput8.dll` into the game root folder (next to `DWORIGINS.exe`).
-2. Copy `DWOriginsVR.asi` from the release archive into the same folder.
-3. Start your OpenXR runtime with the headset connected, then launch the game normally.
+1. Download the release ZIP and extract `DWOriginsVR.asi` and `dinput8.dll` into the game root folder (next to `DWORIGINS.exe`). If building from source, obtain `dinput8.dll` from [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip).
+2. Start your OpenXR runtime with the headset connected, then launch the game normally.
 
 > [!TIP]
 > **Uninstall**: delete `DWOriginsVR.asi`, `DWOriginsVR.log`, and `DWOriginsVR.prev.log` from the game folder (and `dinput8.dll` if unused by other ASI mods).
@@ -88,7 +87,7 @@ ctest --test-dir build/tests --output-on-failure
 python tools/audit_stereo_hooks.py "<game_dir>\DWORIGINS.exe" "<msvc_dir>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. Package release ZIP
-python tools/package_release.py --version 0.1.0 --asi build/native-stereo/DWOriginsVR.asi
+python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<path>\dinput8.dll"
 ```
 
 </details>

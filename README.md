@@ -46,9 +46,8 @@
 
 ## 安装与使用
 
-1. 下载 [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip)，将其中的 `dinput8.dll` 解压到游戏根目录（`DWORIGINS.exe` 同级）。
-2. 将 Release 中的 `DWOriginsVR.asi` 复制到同一目录。
-3. 先启动 OpenXR 运行时并连接头显，然后正常启动游戏即可自动进入 VR。
+1. 下载 Release 压缩包，将其中的 `DWOriginsVR.asi` 与 `dinput8.dll` 解压到游戏根目录（`DWORIGINS.exe` 同级）；若自行编译，可从 [Ultimate ASI Loader (x64)](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.3/Ultimate-ASI-Loader_x64.zip) 获取 `dinput8.dll`。
+2. 先启动 OpenXR 运行时并连接头显，然后正常启动游戏即可自动进入 VR。
 
 > [!TIP]
 > **卸载方式**：删除游戏目录下的 `DWOriginsVR.asi`、`DWOriginsVR.log`、`DWOriginsVR.prev.log`（无其他 ASI Mod 共用时可一并删除 `dinput8.dll`）。
@@ -88,7 +87,7 @@ ctest --test-dir build/tests --output-on-failure
 python tools/audit_stereo_hooks.py "<游戏目录>\DWORIGINS.exe" "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 打包直接分发的 ZIP
-python tools/package_release.py --version 0.1.0 --asi build/native-stereo/DWOriginsVR.asi
+python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<路径>\dinput8.dll"
 ```
 
 </details>

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(DWOriginsVR VERSION 0.1.0 LANGUAGES C CXX)
+project(DWOriginsVR VERSION 1.0.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "DWOriginsVR requires the x64 Windows MSVC toolchain.")
@@ -70,6 +70,7 @@ add_library(DWOriginsVR MODULE
     src/log.cpp
     src/mod.cpp
     src/native_stereo_session.cpp
+    src/version.rc
     src/vr_launch_mode.cpp
     src/xr_blit.cpp
     src/xr_curved_hud.cpp
@@ -84,6 +85,10 @@ target_compile_definitions(DWOriginsVR PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     DWORIGINSVR_KATANA_UNITS_PER_METRE=${DWORIGINSVR_KATANA_UNITS_PER_METRE}
+    DWORIGINSVR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    DWORIGINSVR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    DWORIGINSVR_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    DWORIGINSVR_VERSION_STR="${PROJECT_VERSION}"
 )
 target_compile_options(DWOriginsVR PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(DWOriginsVR PRIVATE advapi32 bcrypt d3d12 d3dcompiler dxgi minhook openxr_loader safetyhook::safetyhook)
