@@ -1,5 +1,6 @@
 #pragma once
 
+#include "color_formats.hpp"
 #include "log.hpp"
 #include "xr_blit.hpp"
 #include "xr_curved_hud.hpp"
@@ -60,27 +61,6 @@ inline bool CheckD3D(HRESULT result, const char* operation) {
                   static_cast<unsigned long>(result));
     Log(message);
     return false;
-}
-
-inline DXGI_FORMAT TypelessFormat(DXGI_FORMAT format) {
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        return DXGI_FORMAT_R16G16B16A16_TYPELESS;
-    default:
-        return DXGI_FORMAT_UNKNOWN;
-    }
 }
 
 inline bool HasCopyDimensions(const D3D12_RESOURCE_DESC& desc, std::uint32_t width, std::uint32_t height) {
@@ -222,11 +202,22 @@ struct XrSession::Impl {
     struct CopyCommands {
         xr_detail::ComPtr<ID3D12CommandAllocator> allocator;
         xr_detail::ComPtr<ID3D12GraphicsCommandList> list;
-        xr_detail::ComPtr<ID3D12Resource> source;
-        xr_detail::ComPtr<ID3D12Resource> depthSource;
-        xr_detail::ComPtr<ID3D12Resource> hudBlackSource;
-        xr_detail::ComPtr<ID3D12Resource> hudGraySource;
+        // Color, depth, black HUD and gray HUD in this order. Resource
+        // reference counts alone cannot protect a texture against reuse.
+        std::array<std::shared_ptr<ID3D12Resource>, 4> leases{};
+        std::array<xr_detail::ComPtr<ID3D12Resource>, 4> external{};
         std::uint64_t fenceValue{};
+
+        void Retain(std::size_t slot, ID3D12Resource* resource) noexcept {
+            if (leases[slot].get() != resource) {
+                leases[slot].reset();
+                external[slot] = resource;
+            }
+        }
+        void ReleaseSources() noexcept {
+            leases = {};
+            external = {};
+        }
     };
 
     struct DepthDrawArgs {

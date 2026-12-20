@@ -6,7 +6,7 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 find_path(OPENXR_INCLUDE_DIR openxr/openxr.h REQUIRED)
-option(DWORIGINSVR_TEST_HUD_PIXELS "Check WARP HUD output pixels" ON)
+option(DWORIGINSVR_TEST_HUD_PIXELS "Read back WARP HUD and depth output pixels" ON)
 
 set(DWVR_XR_SESSION_SOURCES
     xr_mock_runtime.cpp
@@ -46,6 +46,7 @@ add_executable(xr_curved_hud_test
 dwvr_configure_test(xr_curved_hud_test)
 target_compile_definitions(xr_curved_hud_test PRIVATE DWORIGINSVR_XR_SESSION_TEST_ONLY)
 if(NOT DWORIGINSVR_TEST_HUD_PIXELS)
+    target_compile_definitions(xr_stereo_pair_test PRIVATE DWORIGINSVR_SKIP_HUD_PIXELS)
     target_compile_definitions(xr_curved_hud_test PRIVATE DWORIGINSVR_SKIP_HUD_PIXELS)
 endif()
 target_link_libraries(xr_curved_hud_test PRIVATE d3d12 d3dcompiler dxgi)

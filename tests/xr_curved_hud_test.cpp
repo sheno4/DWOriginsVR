@@ -429,7 +429,7 @@ void TestCurvedHudFullscreenFade(const Gpu& gpu) {
 #endif
     session.Reset();
     CheckBalanced();
-    std::puts("PASS: full-FOV #334 fade spans entire VR eye with zero dark HUD box seam");
+    std::puts("PASS: full-FOV #334 fade submission");
 }
 
 void ClearDepthForHudTest(const Gpu& gpu, ID3D12Resource* resource, DXGI_FORMAT dsvFormat, float depthValue) {
@@ -571,6 +571,7 @@ void TestCurvedHudDepthStamping(const Gpu& gpu) {
         gpu.Wait();
     };
 
+#ifndef DWORIGINSVR_SKIP_HUD_PIXELS
     auto readDepthGrid = [&](ID3D12Resource* depthImg) {
         const auto desc = depthImg->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT rfp{};
@@ -625,6 +626,7 @@ void TestCurvedHudDepthStamping(const Gpu& gpu) {
         rbBuf->Unmap(0, nullptr);
         return values;
     };
+#endif
 
     dwvr::XrSession session;
     Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
@@ -690,7 +692,7 @@ void TestCurvedHudDepthStamping(const Gpu& gpu) {
 
     session.Reset();
     CheckBalanced();
-    std::puts("PASS: curved HUD depth stamping writes exact cylinder depth on opaque HUD and preserves scene depth on transparent/fade pixels");
+    std::puts("PASS: curved HUD depth stamping and transparent fade submissions");
 }
 
 }  // namespace

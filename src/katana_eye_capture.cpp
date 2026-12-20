@@ -1,9 +1,12 @@
 #include "katana_eye_capture.hpp"
 
+#include "color_formats.hpp"
+#include "katana_capture_pool.hpp"
 #include "katana_eye_output.hpp"
 #include "katana_present_source.hpp"
 #include "log.hpp"
 #include "mod.hpp"
+#include "stereo_perf.hpp"
 
 #include <array>
 #include <atomic>
@@ -11,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 
 namespace dwvr {
@@ -18,24 +22,35 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr std::uint64_t kCaptureFenceValue = 1;
 constexpr std::size_t kCaptureSlots = 6;
 constexpr std::size_t kMarkerTickets = std::numeric_limits<std::uint8_t>::max();
+
+using Texture = std::shared_ptr<ID3D12Resource>;
+
+struct QueueResources {
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Device> device;
+    ComPtr<IUnknown> deviceIdentity;
+    UINT nodeMask{};
+    ComPtr<ID3D12Fence> fence;
+    capture_detail::CaptureTimeline timeline;
+    std::array<capture_detail::CapturePool<ID3D12Resource, kCaptureSlots>, 6> pools;
+};
 
 struct EyeCopy {
     ComPtr<IUnknown> listIdentity;
     ComPtr<ID3D12Resource> source;
-    ComPtr<ID3D12Resource> destination;
-    ComPtr<ID3D12Fence> fence;
+    Texture destination;
+    ComPtr<ID3D12Fence> unexpectedQueueFence;
     ComPtr<ID3D12CommandQueue> submittedQueue;
-    bool fenced{};
+    std::uint64_t fenceValue{};
+
+    bool Fenced() const noexcept { return fenceValue != 0; }
 };
 
 struct Capture : capture_detail::CaptureLifetime {
     KatanaNativeViewPair pair;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12Device> device;
-    ComPtr<IUnknown> deviceIdentity;
+    std::shared_ptr<QueueResources> resources;
     DXGI_FORMAT format{};
     XrExtent2Di gameExtent{};
     std::array<XrExtent2Di, 2> renderExtents{};
@@ -68,6 +83,7 @@ struct PendingMarker {
 struct CaptureState {
     HMODULE game{};
     SRWLOCK lock = SRWLOCK_INIT;
+    std::shared_ptr<QueueResources> resources;
     std::array<Capture, kCaptureSlots> captures;
     std::array<PendingMarker, kMarkerTickets + 1> markers;
     Capture* active{};
@@ -88,9 +104,9 @@ private:
 
 struct ReadyEyes {
     KatanaNativeViewPair pair;
-    std::array<ComPtr<ID3D12Resource>, 2> textures;
-    std::array<ComPtr<ID3D12Resource>, 2> hudTextures;
-    std::array<ComPtr<ID3D12Resource>, 2> depthTextures;
+    std::array<Texture, 2> textures;
+    std::array<Texture, 2> hudTextures;
+    std::array<Texture, 2> depthTextures;
     std::array<KatanaDepthCaptureInfo, 2> depthInfo{};
     ComPtr<ID3D12CommandQueue> queue;
 };
@@ -120,16 +136,43 @@ void ReportOnce(CaptureState& state, Report report, const char* message) noexcep
 bool SameDevice(ID3D12DeviceChild* child, const Capture& capture) noexcept {
     ComPtr<IUnknown> identity;
     return SUCCEEDED(child->GetDevice(IID_PPV_ARGS(identity.GetAddressOf()))) &&
-           identity.Get() == capture.deviceIdentity.Get();
+           identity.Get() == capture.resources->deviceIdentity.Get();
 }
 
-bool SignalCopy(CaptureState& state, EyeCopy& eye) noexcept {
-    eye.fenced = SUCCEEDED(eye.submittedQueue->Signal(eye.fence.Get(), kCaptureFenceValue));
-    if (!eye.fenced) {
-        ReportOnce(state, Report::SignalFailure, "Katana eye capture could not signal its lifetime fence.");
+// Confirm runs once per submitted command list, under CaptureState::lock.
+// Markers on that list share one signal. A different queue must never
+// advance this queue's timeline, even when a rejected frame needs retiring.
+struct Submission {
+    std::uint64_t value{};
+    bool attempted{};
+
+    bool Signal(CaptureState& state, Capture& capture, EyeCopy& copy) noexcept {
+        auto& resources = *capture.resources;
+        if (copy.submittedQueue.Get() == resources.queue.Get()) {
+            if (!attempted) {
+                attempted = true;
+                value = resources.timeline.Submit([&](std::uint64_t next) {
+                    return SUCCEEDED(resources.queue->Signal(resources.fence.Get(), next));
+                });
+                if (value) stereo_perf::signals.Add();
+            }
+            copy.fenceValue = value;
+        } else {
+            // Only used to retire a submission on an unexpected queue.
+            auto& fence = copy.unexpectedQueueFence;
+            if (!fence) {
+                resources.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
+            }
+            if (fence && SUCCEEDED(copy.submittedQueue->Signal(fence.Get(), 1))) {
+                copy.fenceValue = 1;
+            }
+        }
+        if (!copy.Fenced()) {
+            ReportOnce(state, Report::SignalFailure, "Katana eye capture could not signal its lifetime fence.");
+        }
+        return copy.Fenced();
     }
-    return eye.fenced;
-}
+};
 
 Capture* FindCaptureBySerial(CaptureState& state, std::uint64_t frameSerial) noexcept {
     if (frameSerial == 0) {
@@ -144,6 +187,10 @@ Capture* FindCaptureBySerial(CaptureState& state, std::uint64_t frameSerial) noe
 }
 
 void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
+    // A single snapshot covers every retiring list on this queue. A retry
+    // signalled during this sweep is deliberately checked on the next one.
+    ID3D12Fence* lastFence{};
+    std::uint64_t completed{};
     for (auto& capture : state.captures) {
         if (capture.pair.frameSerial == 0) {
             continue;
@@ -151,15 +198,18 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         // A fence only proves the GPU finished this one list. Its destination,
         // queue identity and ordering flag still belong to the pending pair.
         if (!capture.CanRetire(&capture == state.active, capture.pair.frameSerial, state.newestSerial)) continue;
+        if (lastFence != capture.resources->fence.Get()) {
+            lastFence = capture.resources->fence.Get();
+            completed = lastFence->GetCompletedValue();
+        }
+        Submission retry;
         auto reclaimCopy = [&](EyeCopy& copy) {
-            if (!copy.fence) {
-                return;
-            }
-            // UINT64_MAX from a removed device also permits release.
-            if (copy.fence->GetCompletedValue() >= kCaptureFenceValue) {
+            if (!copy.destination) return;
+            const auto done = copy.unexpectedQueueFence ? copy.unexpectedQueueFence->GetCompletedValue() : completed;
+            if (capture_detail::CaptureTimeline::Complete(copy.fenceValue, done)) {
                 copy = {};
-            } else if (retrySignal && copy.submittedQueue && !copy.fenced) {
-                SignalCopy(state, copy);
+            } else if (retrySignal && copy.submittedQueue && !copy.Fenced()) {
+                retry.Signal(state, capture, copy);
             }
         };
         for (auto& eye : capture.eyes) {
@@ -171,9 +221,9 @@ void ReclaimCaptures(CaptureState& state, bool retrySignal) noexcept {
         for (auto& hudPass : capture.hud) {
             reclaimCopy(hudPass);
         }
-        if (!capture.eyes[0].fence && !capture.eyes[1].fence &&
-            !capture.depth[0].fence && !capture.depth[1].fence &&
-            !capture.hud[0].fence && !capture.hud[1].fence) {
+        if (!capture.eyes[0].destination && !capture.eyes[1].destination &&
+            !capture.depth[0].destination && !capture.depth[1].destination &&
+            !capture.hud[0].destination && !capture.hud[1].destination) {
             if (&capture == state.active) {
                 state.active = nullptr;
             }
@@ -219,52 +269,36 @@ bool HasPendingCopyOnList(const CaptureState& state, const Capture& current, IUn
     return false;
 }
 
-ComPtr<ID3D12Resource> CreateCaptureTexture(const Capture& capture, ID3D12Resource* source) noexcept {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    const auto node = capture.queue->GetDesc().NodeMask;
-    heap.CreationNodeMask = node == 0 ? 1 : node;
-    heap.VisibleNodeMask = heap.CreationNodeMask;
-
-    auto desc = source->GetDesc();
+Texture AcquireTexture(const Capture& capture, MarkerKind kind, D3D12_RESOURCE_DESC desc,
+                       DXGI_FORMAT format) noexcept {
+    if (format == DXGI_FORMAT_UNKNOWN) return {};
+    const bool depth = kind == MarkerKind::Depth0 || kind == MarkerKind::Depth1;
     desc.Alignment = 0;
+    desc.Format = format;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    ComPtr<ID3D12Resource> result;
-    if (FAILED(capture.device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr, IID_PPV_ARGS(result.GetAddressOf())))) {
-        return {};
-    }
-    return result;
-}
-
-ComPtr<ID3D12Resource> CreateDepthCaptureTexture(const Capture& capture, ID3D12Resource* source,
-                                                 DXGI_FORMAT storageFormat) noexcept {
-    if (storageFormat == DXGI_FORMAT_UNKNOWN) {
-        return {};
-    }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    const auto node = capture.queue->GetDesc().NodeMask;
-    heap.CreationNodeMask = node == 0 ? 1 : node;
-    heap.VisibleNodeMask = heap.CreationNodeMask;
-
-    auto desc = source->GetDesc();
-    desc.Alignment = 0;
-    desc.Format = storageFormat;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    // Planar depth-stencil formats (R32G8X24_TYPELESS, R24G8_TYPELESS) require
-    // ALLOW_DEPTH_STENCIL on D3D12, while omitting DENY_SHADER_RESOURCE allows
-    // sampling plane 0 via SRV in XrDepthBlit.
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    ComPtr<ID3D12Resource> result;
-    if (FAILED(capture.device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr, IID_PPV_ARGS(result.GetAddressOf())))) {
-        return {};
-    }
-    return result;
+    // Depth/stencil planes require ALLOW_DEPTH_STENCIL, but remain SRV-readable.
+    desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
+    const capture_detail::TextureKey key{desc.Width, desc.Height, desc.Format, desc.SampleDesc.Quality, desc.Flags};
+    auto& pool = capture.resources->pools[static_cast<std::size_t>(kind)];
+    auto lease = pool.Acquire(key, [&]() noexcept -> Texture {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = capture.resources->nodeMask;
+        heap.VisibleNodeMask = heap.CreationNodeMask;
+        ComPtr<ID3D12Resource> texture;
+        if (FAILED(capture.resources->device->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(texture.GetAddressOf())))) return {};
+        stereo_perf::allocations.Add();
+        try {
+            return Texture(texture.Detach(), [](ID3D12Resource* res) noexcept { res->Release(); });
+        } catch (const std::bad_alloc&) {
+            // shared_ptr invokes the deleter if its control block cannot be allocated.
+            return {};
+        }
+    });
+    if (lease) stereo_perf::acquisitions.Add();
+    return lease;
 }
 
 bool CompatibleColorFormat(DXGI_FORMAT candidate, DXGI_FORMAT expected) noexcept {
@@ -303,7 +337,7 @@ bool RecordEye(CaptureState& state, Capture& capture, std::uint32_t eye, const P
         return false;
     }
 
-    auto source = ReadKatanaEyeBoundColorTarget(state.game, decoder, capture.device.Get(), marker.surface);
+    auto source = ReadKatanaEyeBoundColorTarget(state.game, decoder, capture.resources->device.Get(), marker.surface);
     if (!source) {
         return false;
     }
@@ -311,10 +345,8 @@ bool RecordEye(CaptureState& state, Capture& capture, std::uint32_t eye, const P
     if (!CompatibleColorFormat(desc.Format, capture.format) || !ValidCaptureExtent(desc)) {
         return false;
     }
-    copy.destination = CreateCaptureTexture(capture, source->resource.Get());
-    if (!copy.destination || FAILED(capture.device->CreateFence(
-            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy.fence.GetAddressOf()))) ||
-        !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
+    copy.destination = AcquireTexture(capture, marker.kind, desc, EyeColorStorage(desc.Format));
+    if (!copy.destination || !RecordKatanaEyeColorCopy(list, *source, copy.destination.get())) {
         return false;
     }
     copy.source = std::move(source->resource);
@@ -334,7 +366,7 @@ bool RecordEyeDepth(CaptureState& state, Capture& capture, std::uint32_t eye, co
         return false;
     }
 
-    auto source = ReadKatanaEyeBoundDepthTarget(state.game, decoder, capture.device.Get(), marker.surface);
+    auto source = ReadKatanaEyeBoundDepthTarget(state.game, decoder, capture.resources->device.Get(), marker.surface);
     if (!source) {
         return false;
     }
@@ -342,10 +374,8 @@ bool RecordEyeDepth(CaptureState& state, Capture& capture, std::uint32_t eye, co
     if (!ValidCaptureExtent(desc)) {
         return false;
     }
-    copy.destination = CreateDepthCaptureTexture(capture, source->resource.Get(), source->captureFormat);
-    if (!copy.destination || FAILED(capture.device->CreateFence(
-            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy.fence.GetAddressOf()))) ||
-        !RecordKatanaEyeDepthCopy(list, *source, copy.destination.Get())) {
+    copy.destination = AcquireTexture(capture, marker.kind, desc, source->captureFormat);
+    if (!copy.destination || !RecordKatanaEyeDepthCopy(list, *source, copy.destination.get())) {
         return false;
     }
     copy.source = std::move(source->resource);
@@ -368,7 +398,7 @@ bool RecordHudPass(CaptureState& state, Capture& capture, std::uint32_t passInde
         return false;
     }
 
-    auto source = ReadKatanaEyeBoundColorTarget(state.game, decoder, capture.device.Get(), marker.surface);
+    auto source = ReadKatanaEyeBoundColorTarget(state.game, decoder, capture.resources->device.Get(), marker.surface);
     if (!source) {
         return false;
     }
@@ -376,10 +406,8 @@ bool RecordHudPass(CaptureState& state, Capture& capture, std::uint32_t passInde
     if (!CompatibleColorFormat(desc.Format, capture.format) || !ValidCaptureExtent(desc)) {
         return false;
     }
-    copy.destination = CreateCaptureTexture(capture, source->resource.Get());
-    if (!copy.destination || FAILED(capture.device->CreateFence(
-            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy.fence.GetAddressOf()))) ||
-        !RecordKatanaEyeColorCopy(list, *source, copy.destination.Get())) {
+    copy.destination = AcquireTexture(capture, marker.kind, desc, desc.Format);
+    if (!copy.destination || !RecordKatanaEyeColorCopy(list, *source, copy.destination.get())) {
         return false;
     }
     copy.source = std::move(source->resource);
@@ -470,25 +498,30 @@ bool BeginKatanaEyeCapture(const KatanaNativeViewPair& pair) noexcept {
     if (installed == nullptr) {
         return false;
     }
-    const auto targets = GetKatanaEyeTargets(pair);
-    if (!targets || !targets->queue || targets->queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        return false;
-    }
-
-    Capture candidate{};
-    candidate.pair = pair;
-    candidate.queue = targets->queue;
-    candidate.format = targets->sourceFormat;
-    candidate.gameExtent = targets->gameExtent;
-    candidate.renderExtents = targets->renderExtents;
-    if (FAILED(candidate.queue->GetDevice(IID_PPV_ARGS(candidate.device.GetAddressOf()))) || !candidate.device ||
-        FAILED(candidate.device.As(&candidate.deviceIdentity)) || !candidate.deviceIdentity) {
-        return false;
-    }
-
+    // Look up the claim under the capture lock. Cancellation invalidates
+    // claims before resetting captures, without holding both locks. A Begin
+    // racing teardown is either rejected here or included in that reset.
     ScopeLock lock(installed->lock);
-    if (pair.frameSerial <= installed->newestSerial) {
-        return false;
+    if (pair.frameSerial <= installed->newestSerial) return false;
+    auto targets = GetKatanaEyeTargets(pair);
+    if (!targets || !targets->queue) return false;
+    if (!installed->resources || installed->resources->queue.Get() != targets->queue.Get()) {
+        const auto desc = targets->queue->GetDesc();
+        if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        std::shared_ptr<QueueResources> next;
+        try {
+            next = std::make_shared<QueueResources>();
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        next->queue = std::move(targets->queue);
+        next->nodeMask = desc.NodeMask == 0 ? 1 : desc.NodeMask;
+        if (FAILED(next->queue->GetDevice(IID_PPV_ARGS(next->device.GetAddressOf()))) || !next->device ||
+            FAILED(next->device.As(&next->deviceIdentity)) || !next->deviceIdentity ||
+            FAILED(next->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(next->fence.GetAddressOf())))) {
+            return false;
+        }
+        installed->resources = std::move(next);
     }
     if (installed->active != nullptr) {
         if (installed->active->markedEyes < 2) {
@@ -499,7 +532,11 @@ bool BeginKatanaEyeCapture(const KatanaNativeViewPair& pair) noexcept {
     ReclaimCaptures(*installed, true);
     for (auto& capture : installed->captures) {
         if (capture.pair.frameSerial == 0) {
-            capture = std::move(candidate);
+            capture.pair = pair;
+            capture.resources = installed->resources;
+            capture.format = targets->sourceFormat;
+            capture.gameExtent = targets->gameExtent;
+            capture.renderExtents = targets->renderExtents;
             installed->active = &capture;
             installed->newestSerial = pair.frameSerial;
             return true;
@@ -611,7 +648,9 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
         return;
     }
 
-    std::array<ReadyEyes, kCaptureSlots> readyList{};
+    // Most submissions have no pair to publish. Construct the payload
+    // (including its six strong texture references) only on a match.
+    std::array<std::optional<ReadyEyes>, kCaptureSlots> readyList;
     std::size_t readyCount{};
     {
         ScopeLock lock(installed->lock);
@@ -620,18 +659,20 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
             if (capture.pair.frameSerial == 0) {
                 continue;
             }
+            Submission submission;
+            auto* expected = capture.resources->queue.Get();
             for (auto& eyeDepth : capture.depth) {
                 if (eyeDepth.listIdentity && !eyeDepth.submittedQueue) {
                     if (!identity && FAILED(list->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())))) {
                         return;
                     }
                     if (eyeDepth.listIdentity.Get() == identity.Get()) {
-                        if (!SameDevice(queue, capture)) {
+                        if (queue != expected && !SameDevice(queue, capture)) {
                             capture.depthFailed = true;
                             continue;
                         }
                         eyeDepth.submittedQueue = queue;
-                        if (!SignalCopy(*installed, eyeDepth) || capture.queue.Get() != queue) {
+                        if (!submission.Signal(*installed, capture, eyeDepth) || expected != queue) {
                             capture.depthFailed = true;
                         }
                     }
@@ -643,12 +684,12 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                         return;
                     }
                     if (hudPass.listIdentity.Get() == identity.Get()) {
-                        if (!SameDevice(queue, capture)) {
+                        if (queue != expected && !SameDevice(queue, capture)) {
                             capture.hudFailed = true;
                             continue;
                         }
                         hudPass.submittedQueue = queue;
-                        if (!SignalCopy(*installed, hudPass) || capture.queue.Get() != queue) {
+                        if (!submission.Signal(*installed, capture, hudPass) || expected != queue) {
                             capture.hudFailed = true;
                         }
                     }
@@ -665,13 +706,13 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                 if (eye.listIdentity.Get() != identity.Get()) {
                     continue;
                 }
-                const bool sameDevice = SameDevice(queue, capture);
+                const bool sameDevice = queue == expected || SameDevice(queue, capture);
                 bool fenced = false;
                 if (sameDevice) {
                     eye.submittedQueue = queue;
-                    fenced = SignalCopy(*installed, eye);
+                    fenced = submission.Signal(*installed, capture, eye);
                 }
-                const bool ordered = capture.queue.Get() == queue && (index == 0 || capture.eyes[0].fenced);
+                const bool ordered = expected == queue && (index == 0 || capture.eyes[0].Fenced());
                 if (!capture.abandoned && !capture.published && (!fenced || !ordered)) {
                     capture.abandoned = true;
                     if (&capture == installed->active) {
@@ -683,31 +724,31 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
                     }
                 }
             }
-            if (capture.CanPublish(capture.eyes[0].fenced, capture.eyes[1].fenced,
-                                   capture.hud[0].fenced, capture.hud[1].fenced)) {
+            if (capture.CanPublish(capture.eyes[0].Fenced(), capture.eyes[1].Fenced(),
+                                   capture.hud[0].Fenced(), capture.hud[1].Fenced())) {
                 capture.published = true;
                 if (&capture == installed->active) {
                     installed->active = nullptr;
                 }
-                std::array<ComPtr<ID3D12Resource>, 2> hudTextures{};
-                if (capture.hud[0].fenced && capture.hud[1].fenced &&
-                    capture.hud[0].submittedQueue.Get() == capture.queue.Get() &&
-                    capture.hud[1].submittedQueue.Get() == capture.queue.Get()) {
+                std::array<Texture, 2> hudTextures{};
+                if (capture.hud[0].Fenced() && capture.hud[1].Fenced() &&
+                    capture.hud[0].submittedQueue.Get() == expected &&
+                    capture.hud[1].submittedQueue.Get() == expected) {
                     hudTextures = {capture.hud[0].destination, capture.hud[1].destination};
                 }
-                std::array<ComPtr<ID3D12Resource>, 2> depthTextures{};
-                if (!capture.depthFailed && capture.depth[0].fenced && capture.depth[1].fenced &&
-                    capture.depth[0].submittedQueue.Get() == capture.queue.Get() &&
-                    capture.depth[1].submittedQueue.Get() == capture.queue.Get()) {
+                std::array<Texture, 2> depthTextures{};
+                if (!capture.depthFailed && capture.depth[0].Fenced() && capture.depth[1].Fenced() &&
+                    capture.depth[0].submittedQueue.Get() == expected &&
+                    capture.depth[1].submittedQueue.Get() == expected) {
                     depthTextures = {capture.depth[0].destination, capture.depth[1].destination};
                 }
-                readyList[readyCount++] = {
+                readyList[readyCount++] = ReadyEyes{
                     capture.pair,
                     {capture.eyes[0].destination, capture.eyes[1].destination},
                     std::move(hudTextures),
                     std::move(depthTextures),
                     capture.depthInfo,
-                    capture.queue,
+                    capture.resources->queue,
                 };
             }
         }
@@ -715,24 +756,24 @@ void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list)
     }
 
     for (std::size_t index = 0; index < readyCount; ++index) {
-        const auto& ready = readyList[index];
+        const auto& ready = *readyList[index];
         const std::array<KatanaEyeOutput, 2> outputs{{
-            {ready.textures[0].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
-            {ready.textures[1].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
+            {ready.textures[0], D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
+            {ready.textures[1], D3D12_RESOURCE_STATE_COPY_DEST, 0, ready.queue.Get()},
         }};
         const bool hasDualHud = ready.hudTextures[0] && ready.hudTextures[1];
         const std::array<KatanaEyeOutput, 2> hudOutputs{{
-            {hasDualHud ? ready.hudTextures[0].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0,
+            {hasDualHud ? ready.hudTextures[0] : nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0,
              hasDualHud ? ready.queue.Get() : nullptr},
-            {hasDualHud ? ready.hudTextures[1].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0,
+            {hasDualHud ? ready.hudTextures[1] : nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0,
              hasDualHud ? ready.queue.Get() : nullptr},
         }};
         const bool hasDepth = ready.depthTextures[0] && ready.depthTextures[1];
         const std::array<KatanaEyeDepthOutput, 2> depthOutputs{{
-            {hasDepth ? ready.depthTextures[0].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
+            {hasDepth ? ready.depthTextures[0] : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
              hasDepth ? ready.queue.Get() : nullptr, ready.depthInfo[0].nearZ, ready.depthInfo[0].farZ,
              ready.depthInfo[0].activeUvRect},
-            {hasDepth ? ready.depthTextures[1].Get() : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
+            {hasDepth ? ready.depthTextures[1] : nullptr, D3D12_RESOURCE_STATE_COPY_DEST,
              hasDepth ? ready.queue.Get() : nullptr, ready.depthInfo[1].nearZ, ready.depthInfo[1].farZ,
              ready.depthInfo[1].activeUvRect},
         }};
@@ -749,6 +790,9 @@ void ResetKatanaEyeCapture(std::uint64_t frameSerial) noexcept {
     }
     ScopeLock lock(installed->lock);
     if (frameSerial == 0) {
+        // Drop idle storage on session teardown or a scene change. In-flight
+        // captures and XR command slots still own their individual leases.
+        installed->resources.reset();
         for (auto& capture : installed->captures) {
             if (capture.pair.frameSerial != 0 && !capture.published) {
                 capture.abandoned = true;

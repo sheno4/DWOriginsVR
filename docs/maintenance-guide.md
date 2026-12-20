@@ -30,6 +30,20 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 2. **渲染录制线程**：执行原生双视图封装图 `0x4C54A89C`（`katana_stock_stereo.cpp`），依次录制左眼（`slot 0`）与右眼（`slot 6`）命令列表、DLSS 评估快照、天空/阴影/曝光/水面/UI 绘制。帧内录制状态保存在 `thread_local` 的 `Recording` 结构（`katana_stereo_state.hpp`）中。
 3. **Present / OpenXR 提交路径**：`katana_present_source.cpp` + `dxgi_hooks.cpp` 捕获提交队列与后缓冲，`native_stereo_session.cpp` + `xr_session_transfer.cpp` 完成左右眼投影层与 4:3 弧面 HUD（或菜单 Quad 层）的 OpenXR 提交。
 
+### 双眼传输的资源复用与耗时
+
+采集池按 DIRECT 队列和左右眼颜色、深度、黑灰 HUD 六种用途分别管理。相同尺寸和格式的纹理按需分配，每种用途最多缓存六张。采集命令完成、待提交帧与暂存 HUD 释放引用、OpenXR 传输命令完成后，纹理才能复用。池满时可临时分配。切换场景会清空空闲缓存，已提交的命令继续持有资源。
+
+查看 `DWOriginsVR.log` 中同一场景相邻两条 `Katana stereo health (total)` 的差值。计数从进程启动起累积，跨线程采样可能相差一帧。
+
+| 字段 | 读法 |
+| --- | --- |
+| `published`、`superseded`、`submitted`、`accepted` | 分别统计发布的完整眼图对、被更新帧替换的眼图对、提交尝试和成功结束的新双眼帧。头显实际显示帧率需另测。 |
+| `alloc/acquire`、`signals` | 前两项统计新建采集纹理和成功取得纹理的次数。稳定场景预热后应以复用为主。正常队列上同一命令列表的多个采集标记共用一次栅栏信号。 |
+| `sampleDirect/staged` | 颜色着色器直接采样和先经过暂存纹理的次数。等尺寸、同格式族、无需裁剪时的整图直接复制单独走复制路径，未计入这两项。 |
+| `slotsBusy`、`timeoutColor/depth` | 分别检查可用传输槽不足两个，以及颜色、深度交换链图像等待超时。 |
+| `xrUs(waitFrame/waitImage/endFrame)` | 三个 OpenXR 调用的累计 CPU 耗时，单位为微秒，包含菜单。`waitFrame` 含运行时的帧节奏等待，不能直接当作 GPU 渲染耗时。 |
+
 ---
 
 ## 2. 玩家现象 → 代码定位 → 日志与测试速查表

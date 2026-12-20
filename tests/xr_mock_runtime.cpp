@@ -14,6 +14,7 @@ XrPosef PoseFor(XrTime time, float offset) {
 }
 
 XrFovf FovFor(XrTime time, std::size_t eye) {
+    if (runtime.symmetricFov) return {-0.7f, 0.7f, 0.5f, -0.5f};
     const auto offset = static_cast<float>(time) / 1'000'000'000.0f + static_cast<float>(eye) / 10.0f;
     return {-0.7f - offset, 0.5f + offset, 0.6f, -0.4f};
 }

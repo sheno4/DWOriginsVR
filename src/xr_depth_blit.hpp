@@ -49,25 +49,14 @@ public:
     DXGI_FORMAT TargetFormat() const noexcept { return targetFormat_; }
 
 private:
-    struct StagingSlot {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        UINT width{};
-        UINT height{};
-        DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
-    };
-
-    bool EnsureStaging(std::size_t slotIndex, UINT width, UINT height, DXGI_FORMAT storageFormat);
-
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
-    std::array<StagingSlot, 2> staging_{};
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredStaging_;
+    std::vector<XrBlitStaging> staging_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_;
     UINT nodeMask_{};
     DXGI_FORMAT targetFormat_{DXGI_FORMAT_UNKNOWN};
-    UINT commandSlots_{};
     UINT srvStride_{};
     UINT dsvStride_{};
 };

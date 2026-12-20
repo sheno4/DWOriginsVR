@@ -1,6 +1,7 @@
 #pragma once
 
 #include "katana_stereo_ui.hpp"
+#include "katana_ui_ownership.hpp"
 
 #include "katana_stereo.hpp"
 
@@ -84,37 +85,6 @@ struct HudDiagPass {
     std::array<std::byte, 64> vpOrig{};
 };
 
-struct UnitLayouts {
-    static constexpr std::size_t kMaxPerOwner = 24;
-    std::array<std::uintptr_t, kMaxPerOwner> layouts{};
-    void Clear() noexcept { layouts.fill(0); }
-    bool Contains(std::uintptr_t layout) const noexcept {
-        if (!layout) return false;
-        for (const auto existing : layouts) {
-            if (existing == layout) return true;
-        }
-        return false;
-    }
-    void Add(std::uintptr_t layout) noexcept {
-        if (!layout) return;
-        for (const auto existing : layouts) {
-            if (existing == layout) return;
-        }
-        for (auto& slot : layouts) {
-            if (!slot) {
-                slot = layout;
-                return;
-            }
-        }
-        layouts[0] = layout;
-    }
-    void Remove(std::uintptr_t layout) noexcept {
-        for (auto& slot : layouts) {
-            if (slot == layout) slot = 0;
-        }
-    }
-};
-
 struct LayoutAnchorTable {
     static constexpr std::size_t kCapacity = 2048;
     struct Slot {
@@ -178,7 +148,7 @@ struct DepthCalibration {
 extern SRWLOCK markerLock;
 extern std::array<OverheadMarker, kMaxOverheadMarkers> sharedMarkers;
 extern std::size_t markerLimit;
-extern std::array<UnitLayouts, kMaxOverheadMarkers> unitLayouts;
+extern UiOwnership<kMaxOverheadMarkers> uiOwnership;
 
 extern SRWLOCK packetLock;
 extern KatanaUiPacketMap sharedPackets;

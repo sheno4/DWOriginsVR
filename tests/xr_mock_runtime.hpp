@@ -148,8 +148,9 @@ struct Gpu {
         for (const auto& source : sources) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition = {source.resource, source.subresource, source.sourceState,
-                                  D3D12_RESOURCE_STATE_COPY_DEST};
+            const auto probe = source.sourceState == D3D12_RESOURCE_STATE_COPY_DEST
+                ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition = {source.resource, source.subresource, source.sourceState, probe};
             commands->ResourceBarrier(1, &barrier);
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             commands->ResourceBarrier(1, &barrier);
@@ -223,6 +224,7 @@ struct Runtime {
     bool orderingError{};
     bool shouldRender{true};
     bool validViews{true};
+    bool symmetricFov{};
     XrTime displayTime{100'000'000};
     XrDuration step{10'000'000};
     XrDuration period{20'000'000};

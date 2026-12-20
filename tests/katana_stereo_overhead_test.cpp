@@ -1,7 +1,9 @@
 #include "katana_test_helpers.hpp"
+#include "katana_ui_ownership.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +17,86 @@ void Log(const char*) noexcept {}
 namespace {
 
 using namespace dwvr_test;
+
+bool TestOwnershipIndex() {
+    using namespace dwvr::stock_stereo_detail::ui_detail;
+    constexpr std::size_t count = 512;
+    struct Marker { std::uintptr_t owner; std::uint64_t tickMs; };
+    std::array<Marker, count> markers{};
+    auto index = std::make_unique<UiOwnership<count>>();
+    for (std::size_t i = 0; i < count; ++i) {
+        markers[i] = {0x1000 + i * 16, 500};
+        index->ReplaceMarker(i, 0, markers[i].owner);
+    }
+    // One pointer may be present in two scenes. Dedup uses the first
+    // matching marker, but root and attached binding break ties upwards.
+    index->ReplaceMarker(300, markers[300].owner, markers[1].owner);
+    markers[300].owner = markers[1].owner;
+    const std::array parents{markers[1].owner};
+    if (index->FirstMarker(markers, parents[0], [](const auto&) { return true; }) != 1 ||
+        index->Newest(markers, parents, {}, 1500, 1000) != 300 ||
+        index->Newest(markers, parents, {}, 1501, 1000) != count) return false;
+    const std::array<std::uintptr_t, 1> layouts{0xabcd};
+    index->Bind(17, layouts[0]);
+    markers[17].tickMs = 600;
+    if (index->Newest(markers, parents, layouts, 1500, 1000) != 17) return false;
+    index->ReplaceMarker(17, markers[17].owner, 0);
+    markers[17] = {};
+    if (index->OwnerOf(layouts[0]) != count) return false;
+
+    // Check overflow at the point it occurs, before later transfers can
+    // mask an invalid eviction. The next addition must fill the first hole.
+    for (std::uintptr_t layout = 1; layout <= 25; ++layout) index->Bind(0, layout);
+    if (index->OwnerOf(1) != count || index->Row(0).layouts[0] != 25) return false;
+    index->Bind(count, 13);
+    index->Bind(0, 25);
+    index->Bind(0, 26);
+    if (index->OwnerOf(13) != count || index->Row(0).layouts[12] != 26 ||
+        index->OwnerOf(25) != 0) return false;
+    index->ReplaceMarker(0, markers[0].owner, markers[0].owner);
+    for (std::uintptr_t layout = 1; layout <= 26; ++layout)
+        if (index->OwnerOf(layout) != count) return false;
+
+    // Compare the old remove-everywhere/first-free algorithm with indexed
+    // ownership through dense binds, transfers, detach and row overflow.
+    struct Op { std::size_t slot; std::uintptr_t layout; };
+    std::array<Op, 4096> ops{};
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const auto owner = i < 2048 ? i % count : (i * 17 + 43) % (count + 1);
+        ops[i] = {i < 32 ? 0 : owner, 0x10000 + (i % 2048) * 32};
+    }
+    auto reference = std::make_unique<std::array<UnitLayouts, count>>();
+    using Clock = std::chrono::steady_clock;
+    const auto begin = Clock::now();
+    for (const auto& [slot, layout] : ops) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (i == slot) continue;
+            for (auto& key : (*reference)[i].layouts) {
+                if (key == layout) key = 0;
+            }
+        }
+        if (slot == count) continue;
+        auto& row = (*reference)[slot].layouts;
+        if (std::find(row.begin(), row.end(), layout) != row.end()) continue;
+        const auto free = std::find(row.begin(), row.end(), 0);
+        if (free == row.end()) row[0] = layout;
+        else *free = layout;
+    }
+    const auto middle = Clock::now();
+    for (const auto& [slot, layout] : ops) index->Bind(slot, layout);
+    const auto end = Clock::now();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (index->Row(i).layouts != (*reference)[i].layouts) return false;
+        for (auto key : (*reference)[i].layouts)
+            if (key && index->OwnerOf(key) != i) return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) index->ReplaceMarker(i, markers[i].owner, 0);
+    for (const auto& op : ops) if (index->OwnerOf(op.layout) != count) return false;
+    using Us = std::chrono::duration<double, std::micro>;
+    std::printf("Ownership trace (%zu updates, %zu slots): linear %.1f us, indexed %.1f us\n",
+                ops.size(), count, Us(middle - begin).count(), Us(end - middle).count());
+    return true;
+}
 
 bool TestOverheadRayContinuity() {
     std::array<XrView, 2> eyes{};
@@ -1007,6 +1089,7 @@ bool TestLargeWorldRigidInverseAndAttachedShieldPivot() {
 }  // namespace
 
 int main() {
+    if (!TestOwnershipIndex()) { std::fprintf(stderr, "FAIL: TestOwnershipIndex\n"); return 1; }
     if (!TestOverheadRayContinuity()) { std::fprintf(stderr, "FAIL: TestOverheadRayContinuity\n"); return 1; }
     if (!TestUnitBillboard()) { std::fprintf(stderr, "FAIL: TestUnitBillboard\n"); return 1; }
     if (!TestUiPacketMap()) { std::fprintf(stderr, "FAIL: TestUiPacketMap\n"); return 1; }

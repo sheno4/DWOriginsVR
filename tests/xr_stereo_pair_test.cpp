@@ -1,4 +1,6 @@
 #include "xr_mock_runtime.hpp"
+#include "stereo_perf.hpp"
+#include "xr_blit.hpp"
 
 namespace {
 
@@ -121,13 +123,21 @@ void TestCopyCapacity(const Gpu& gpu) {
     dwvr::XrSession session;
     Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
             "copy capacity configuration failed");
+    std::array<std::weak_ptr<ID3D12Resource>, 6> outstanding{};
     {
         const QueueGate blocked(gpu);
         // Three complete same-frame stereo pairs occupy all six copy slots,
         // leaving zero slots so the next stereo pair is rejected without acquiring.
         for (int pair = 0; pair < 3; ++pair) {
             const auto frame = BeginStereo(session);
-            Require(session.EndStereoFrame(frame, sources.For(frame)), "available slots did not accept a full pair");
+            auto incoming = sources.For(frame);
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                auto& src = incoming[eye];
+                src.resource->AddRef();
+                src.lease = {src.resource, [](ID3D12Resource* resource) { resource->Release(); }};
+                outstanding[2 * pair + eye] = src.lease;
+            }
+            Require(session.EndStereoFrame(frame, incoming), "available slots did not accept a full pair");
             CheckLayer(frame.views, frame.predictedDisplayTime);
         }
         const auto frame = BeginStereo(session);
@@ -136,14 +146,44 @@ void TestCopyCapacity(const Gpu& gpu) {
         Require(!session.EndStereoFrame(frame, sources.For(frame)), "exhausted copy slots accepted a stereo pair");
         CheckEmptyEnded(previousEnds);
         Require(runtime.acquisitions == previousAcquisitions, "exhausted copy slots acquired an image");
+        for (const auto& pin : outstanding)
+            Require(!pin.expired(), "a GPU-pending copy lost its pool lease");
     }
     gpu.Wait();
     const auto recovery = BeginStereo(session);
     Require(session.EndStereoFrame(recovery, sources.For(recovery)), "drained copy slots did not accept a new pair");
+    for (const auto& pin : outstanding)
+        Require(pin.expired(), "a retired copy kept a pool lease");
     CheckLayer(recovery.views, recovery.predictedDisplayTime);
     session.Reset();
     CheckBalanced();
     std::puts("PASS: pair copy capacity and recovery after GPU work drains");
+}
+
+void TestStagingReuse(const Gpu& gpu) {
+    dwvr::XrBlitStaging slot;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 64;
+    desc.Height = 32;
+    desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    const auto prepare = [&] {
+        return slot.Prepare(gpu.device.Get(), 0, desc, DXGI_FORMAT_R32_TYPELESS,
+                            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    };
+    ComPtr<ID3D12Resource> first = prepare();
+    Require(first && prepare() == first.Get(), "an identical depth slot was reallocated");
+    desc.Width = 128;
+    auto* larger = prepare();
+    Require(larger && larger != first.Get() && larger->GetDesc().Width == 128 &&
+            prepare() == larger, "resized depth slot did not stabilize");
+    desc.SampleDesc.Count = 2;
+    Require(!prepare(), "invalid MSAA scratch request reused a single-sample slot");
+    desc.SampleDesc.Count = 1;
+    Require(prepare() == larger, "an invalid request evicted a valid texture");
+    std::puts("PASS: lazy staging reuse and resize");
 }
 
 void TestScaledBlit(const Gpu& gpu) {
@@ -154,7 +194,9 @@ void TestScaledBlit(const Gpu& gpu) {
             "scaled stereo configuration failed");
     const auto frame = BeginStereo(session);
     const auto pair = sources.For(frame);
+    const auto staged = dwvr::stereo_perf::stagedSamples.Read();
     Require(session.EndStereoFrame(frame, pair) && runtime.releases == 2, "scaled stereo blit failed");
+    Require(dwvr::stereo_perf::stagedSamples.Read() == staged + 2, "typed UNORM must stage for an sRGB view");
     CheckLayer(frame.views, frame.predictedDisplayTime);
     gpu.VerifyRestoredStates(pair);
     session.Reset();
@@ -300,10 +342,30 @@ void TestNativeEyeExtents(const Gpu& gpu) {
         typelessPair[eye] = {typelessTextures[eye].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 0, gpu.queue.Get(),
                              1, typelessFrame.serial, eye};
     }
+    const auto direct = dwvr::stereo_perf::directSamples.Read();
+    const auto staged = dwvr::stereo_perf::stagedSamples.Read();
     Require(session.EndStereoFrame(typelessFrame, typelessPair) && runtime.releases == 4,
             "typeless offscreen eye source was rejected or failed to blit");
+    Require(dwvr::stereo_perf::directSamples.Read() == direct + 2 &&
+            dwvr::stereo_perf::stagedSamples.Read() == staged, "pooled eyes took a redundant full-size copy");
+    gpu.VerifyRestoredStates(typelessPair);
     CheckLayer(typelessFrame.views, typelessFrame.predictedDisplayTime);
     gpu.Wait();
+
+    // Equal dimensions and an identity crop are not enough for CopyResource.
+    // An RGBA swapchain can copy RGBA bytes, but needs a typed draw for BGRA.
+    runtime.symmetricFov = true;
+    const auto symmetric = BeginStereo(session);
+    auto mixed = typelessPair;
+    mixed[0] = pair[0];
+    for (auto& source : mixed) source.frameSerial = symmetric.serial;
+    const auto sampled = dwvr::stereo_perf::directSamples.Read();
+    Require(session.EndStereoFrame(symmetric, mixed), "identity crop transfer failed");
+    Require(dwvr::stereo_perf::directSamples.Read() == sampled + 1 &&
+            dwvr::stereo_perf::stagedSamples.Read() == staged,
+            "identity crop did not distinguish raw RGBA copy from typed BGRA sampling");
+    CheckLayer(symmetric.views, symmetric.predictedDisplayTime);
+    gpu.VerifyRestoredStates(mixed);
 
     session.Reset();
     CheckBalanced();
@@ -411,6 +473,7 @@ void ClearDepthTexture(const Gpu& gpu, ID3D12Resource* resource, DXGI_FORMAT dsv
     gpu.Wait();
 }
 
+#ifndef DWORIGINSVR_SKIP_HUD_PIXELS
 float ReadBackCenterDepthFloat(const Gpu& gpu, ID3D12Resource* depthSwapchainImage) {
     const auto desc = depthSwapchainImage->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -468,6 +531,7 @@ float ReadBackCenterDepthFloat(const Gpu& gpu, ID3D12Resource* depthSwapchainIma
     rbBuf->Unmap(0, nullptr);
     return value;
 }
+#endif
 
 void TestDepthLayerSubmission(const Gpu& gpu) {
     StartRuntime(gpu);
@@ -514,6 +578,7 @@ void TestDepthLayerSubmission(const Gpu& gpu) {
                 "XrCompositionLayerDepthInfoKHR parameters mismatch");
     }
 
+#ifndef DWORIGINSVR_SKIP_HUD_PIXELS
     auto* leftDepthSwapchain = reinterpret_cast<Swapchain*>(runtime.lastDepthReleases[0]);
     auto* rightDepthSwapchain = reinterpret_cast<Swapchain*>(runtime.lastDepthReleases[1]);
     Require(leftDepthSwapchain && leftDepthSwapchain->image && rightDepthSwapchain && rightDepthSwapchain->image,
@@ -524,6 +589,7 @@ void TestDepthLayerSubmission(const Gpu& gpu) {
             "left eye reverse-Z (R32G8X24_TYPELESS 0.25) did not convert to standard-Z 0.75");
     Require(std::fabs(rightSample - 0.25f) < 1.0e-3f,
             "right eye reverse-Z (D32_FLOAT staging 0.75) did not convert to standard-Z 0.25");
+#endif
 
     // Verify source depth states were cleanly restored (left=COPY_DEST, right=DEPTH_WRITE).
     {
@@ -580,7 +646,7 @@ void TestDepthLayerSubmission(const Gpu& gpu) {
     gpu.Wait();
     fallbackSession.Reset();
     CheckBalanced();
-    std::puts("PASS: OpenXR depth layer submission (R32G8X24 + D32), reverse-Z conversion, and color-only fallback");
+    std::puts("PASS: OpenXR depth layer submission (R32G8X24 + D32) and color-only fallback");
 }
 
 
@@ -595,6 +661,7 @@ int main(int argc, char** argv) {
         }
         TestStereo(gpu);
         TestCopyCapacity(gpu);
+        TestStagingReuse(gpu);
         TestScaledBlit(gpu);
         TestMenuSubmission(gpu);
         TestSourceReplacement(gpu);
