@@ -251,8 +251,8 @@ void SyncOceanSimUpdate(SafetyHookContext& ctx) noexcept {
 
 void CopyOceanSimUpdateTail(SafetyHookContext& ctx) noexcept {
     // 0x26664CC (OceanSim::Update tail, rdi=OceanSim). FFT time already ran
-    // from the synced clock; copy the RNG-driven foam ring, UV scroll, timer
-    // and CPU ripple pool so the right twin uploads identical data.
+    // from the synced clock; copy the RNG-driven foam ring, UV scroll, timer,
+    // wave bounds and CPU ripple pool so the right twin stays bit-identical.
     const auto eye = ActiveStereoWaterEye();
     if (!eye || !ctx.rdi) {
         return;
@@ -267,6 +267,67 @@ void CopyOceanSimUpdateTail(SafetyHookContext& ctx) noexcept {
                             ReadAt<const std::byte*>(left + kOceanSimRipple))) {
         sync.NoteRippleCopy();
     }
+}
+
+void SkipRightOceanSimFftUpload(SafetyHookContext& ctx) noexcept {
+    // 0x2665EF2 (inside 0x2665ED0, rcx=rdi=OceanSim):
+    // When [OceanSim+0x9D] == 0 (CPU FFT mode, active on PC DX12), 0x2665ED0
+    // locks [OceanSim+0x160][ringIndex], spin-waits (Sleep(0)) on CPU FFT
+    // worker threads, memcpys the displacement grid, flips ping-pong and unlocks.
+    // Left eye performs this upload once; right twin skips it cleanly via
+    // 0x2665FE0 and binds left's finished FFT texture read-only in OceanSim::Draw.
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || !ctx.rdi || ReadAt<std::uint8_t>(ctx.rdi + kOceanSimEnableFft) != 0u) {
+        return;
+    }
+    const auto ringCapacity = ReadAt<std::uint32_t>(ctx.rdi + kOceanSimRingCapacity);
+    const auto ringIndex = ReadAt<std::uint32_t>(ctx.rdi + kOceanSimRingIndex);
+    const auto fftTexArray = ReadAt<std::uintptr_t>(ctx.rdi + kOceanSimFftTexArray);
+    const bool validFftSlot =
+        fftTexArray != 0u && ringCapacity != 0u && ringIndex < ringCapacity &&
+        ReadAt<std::uintptr_t>(fftTexArray + static_cast<std::size_t>(ringIndex) * sizeof(void*)) != 0u;
+    const KatanaOceanSimStereoSync::FftUploadSnapshot snap{
+        ctx.rdi,
+        ringIndex,
+        fftTexArray,
+        validFftSlot,
+    };
+    auto& sync = recording.waterParity.oceanSims;
+    const auto* left = sync.OnFftUpload(*eye, snap);
+    if (*eye == 0u || !left || !left->validFftSlot || left->fftTexArray == 0u) {
+        return;
+    }
+    if (left->oceanSim != ctx.rdi) {
+        if (!AreOceanSimStereoTwins(AsBytes(left->oceanSim), AsBytes(ctx.rdi))) {
+            return;
+        }
+        sync.ActivateFftShare(ctx.rdi, *left);
+    } else {
+        sync.NoteFftUploadShare();
+    }
+    ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + kOceanSimFftUploadExitRva);
+    stereo_perf::oceanFftShared.Add();
+    static std::atomic<bool> loggedOceanCpuFftShare{};
+    if (!loggedOceanCpuFftShare.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana shared left-eye OceanSim CPU FFT displacement texture read-only with the native right eye.");
+    }
+}
+
+void SkipRightOceanSimCpuFftDispatch(SafetyHookContext& ctx) noexcept {
+    // 0x2666456 (inside OceanSim::Update, rdi=OceanSim, rbx=FFT*):
+    // Skip resetting right-twin's FFT AABB and waking right-twin's CPU FFT
+    // worker threads (0x26BB000) when left twin's CPU FFT texture is already
+    // shared for this frame; wave bounds (+0x3F0..+0x40F) are mirrored at tail.
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || *eye != 1u || !ctx.rdi || ReadAt<std::uint8_t>(ctx.rdi + kOceanSimEnableFft) != 0u) {
+        return;
+    }
+    auto& sync = recording.waterParity.oceanSims;
+    if (!sync.ShouldSkipCpuFftDispatch(*eye, ctx.rdi)) {
+        return;
+    }
+    sync.NoteCpuFftSkip();
+    ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + kOceanSimCpuFftDispatchSkipRva);
 }
 
 void SkipRightOceanSimGpuBuild(SafetyHookContext& ctx) noexcept {
@@ -392,8 +453,14 @@ constexpr std::uint8_t kStaticNatureExecDtBytes[]{
 constexpr std::uint8_t kStaticNatureOceanRippleBytes[]{
     0x48, 0x8b, 0x45, 0x98, 0x4c, 0x8b, 0x45, 0xe0, 0x4a, 0x8b, 0x84, 0xc0, 0x58, 0x01, 0x00, 0x00,
 };
+constexpr std::uint8_t kOceanSimFftUploadGateBytes[]{
+    0x80, 0xb9, 0x9d, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x85, 0xd5, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x87,
+};
 constexpr std::uint8_t kOceanSimVirtualUpdateBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x30,
+};
+constexpr std::uint8_t kOceanSimCpuFftDispatchBytes[]{
+    0xc7, 0x40, 0x10, 0xff, 0xff, 0x7f, 0x7f, 0xc7, 0x40, 0x14, 0xff, 0xff, 0x7f, 0x7f, 0x48, 0xc7,
 };
 constexpr std::uint8_t kOceanSimUpdateTailBytes[]{
     0x48, 0x8b, 0x5c, 0x24, 0x40, 0xb0, 0x01, 0x48, 0x8b, 0x74, 0x24, 0x48,
@@ -424,7 +491,9 @@ constexpr std::array kWaterFxSites{
     Site{0x25e7d10, kStaticNatureSecondaryUvBytes, &SyncStaticNatureSecondaryUv},
     Site{0x1fc6dac, kStaticNatureExecDtBytes, &SyncStaticNatureDeltaTime},
     Site{0x1edafa6, kStaticNatureOceanRippleBytes, &SyncOceanSimRipples},
+    Site{0x2665ef2, kOceanSimFftUploadGateBytes, &SkipRightOceanSimFftUpload},
     Site{0x26662b0, kOceanSimVirtualUpdateBytes, &SyncOceanSimUpdate},
+    Site{0x2666456, kOceanSimCpuFftDispatchBytes, &SkipRightOceanSimCpuFftDispatch},
     Site{0x26664cc, kOceanSimUpdateTailBytes, &CopyOceanSimUpdateTail},
     Site{0x26b9119, kOceanFftCreateSeedBytes, &SeedStereoOceanFft},
     Site{0x266746f, kOceanSimGpuBuildGateBytes, &SkipRightOceanSimGpuBuild},

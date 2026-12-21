@@ -146,7 +146,7 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
         "uiGates(empty=%u/%u badVp=%u/%u offRt=%u/%u rawFail=%u/%u) "
         "corners=%#x rayErr=%.6g/%.6g overhead=%u/%u fallback=%u/%u sortZ=%u/%u decodedZ=%u/%u "
         "hud(fix=%#x glyph=%#x c5=%u/%u c6=%u/%u sub=%u/%u blur=%u/%u bNest=%u/%u bRoot=%u/%u bMat=%u/%u c8=%u/%u bRect=%dx%d copy=%#x wide=%u/%u) "
-        "ocean(sync=%u shared=%u unmatched=%u rejected=%u tail=%u rippleSkip=%u rippleCopy=%u gpuShare=%u) "
+        "ocean(sync=%u shared=%u unmatched=%u rejected=%u tail=%u rippleSkip=%u rippleCopy=%u fftSkip=%u/%u gpuShare=%u) "
         "totals(frames=%u incomplete=%u unequalSky=%u aligned=%u windMatches=%u uvMatches=%u uvMisses=%u).",
         static_cast<unsigned long long>(work.pair->sceneEpoch), static_cast<unsigned long long>(work.pair->frameSerial),
         work.colorEyes, work.depthEyes, static_cast<unsigned>(restored), work.skyCallEyes, work.skyResults[0], work.skyResults[1],
@@ -182,7 +182,8 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
         work.waterParity.oceanSims.Syncs(), work.waterParity.oceanSims.SharedSkips(),
         work.waterParity.oceanSims.Unmatched(), work.waterParity.oceanSims.Rejected(),
         work.waterParity.oceanSims.TailCopies(), work.waterParity.oceanSims.RippleSkips(),
-        work.waterParity.oceanSims.RippleCopies(), work.waterParity.oceanSims.GpuShares(),
+        work.waterParity.oceanSims.RippleCopies(), work.waterParity.oceanSims.FftUploadShares(),
+        work.waterParity.oceanSims.CpuFftSkips(), work.waterParity.oceanSims.GpuShares(),
         counts.frames, counts.incomplete, counts.unequal, counts.aligned, counts.windMatches, counts.uvMatches, counts.uvMisses);
     Log(message);
 }

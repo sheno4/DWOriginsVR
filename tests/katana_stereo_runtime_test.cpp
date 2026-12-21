@@ -775,6 +775,8 @@ bool TestWaterParityTrackers() {
         std::fprintf(stderr, "FAIL: OceanSim FFT wave parameter sync mismatch\n");
         return false;
     }
+    put(simL, kOceanSimWaveBounds, 1.5f);
+    put(simL, kOceanSimWaveBounds + 0x1c, -2.25f);
     const auto rightBefore = simR;
     CopyOceanSimUpdateResults(simR.data(), simL.data());
     const auto same = [&](std::size_t offset, std::size_t size) noexcept {
@@ -783,7 +785,8 @@ bool TestWaterParityTrackers() {
     const auto kept = [&](std::size_t offset, std::size_t size) noexcept {
         return std::memcmp(rightBefore.data() + offset, simR.data() + offset, size) == 0;
     };
-    if (!same(kOceanSimTime, 8) || !same(kOceanSimUvScroll, 8) || !same(kOceanSimFoamTimer, 8) ||
+    if (!same(kOceanSimTime, 8) || !same(kOceanSimUvScroll, 8) ||
+        !same(kOceanSimWaveBounds, kOceanSimWaveBoundsSize) || !same(kOceanSimFoamTimer, 8) ||
         !same(kOceanSimFoamRing, kOceanSimFoamRingSize) || !same(kOceanSimEventTimer, 4)) {
         std::fprintf(stderr, "FAIL: OceanSim CPU results were not mirrored\n");
         return false;
@@ -853,12 +856,57 @@ bool TestWaterParityTrackers() {
         return false;
     }
 
+    // 8. OceanSim CPU FFT upload & worker dispatch sharing + non-clobbering merge with WaveRT.
+    state.Reset();
+    const KatanaOceanSimStereoSync::FftUploadSnapshot leftUpload{kOceanLeft, 1u, 0x30001000u, true};
+    const KatanaOceanSimStereoSync::FftUploadSnapshot rightUpload{kOceanRight, 0u, 0x40001000u, true};
+    (void)ocean.OnUpdate(0u, kOceanLeft, 10.0, 0.016f);
+    if (ocean.OnFftUpload(0u, leftUpload) != nullptr) {
+        std::fprintf(stderr, "FAIL: left OceanSim FFT upload unexpectedly returned a share target\n");
+        return false;
+    }
+    const auto rightUpd = ocean.OnUpdate(1u, kOceanRight, 11.0, 0.016f);
+    if (rightUpd.action != KatanaOceanSimUpdateAction::SyncFromLeft) {
+        std::fprintf(stderr, "FAIL: OceanSim right update did not match left twin\n");
+        return false;
+    }
+    ocean.BeginRightSync(kOceanRight, kOceanLeft);
+    const auto* matchedUpload = ocean.OnFftUpload(1u, rightUpload);
+    if (!matchedUpload || matchedUpload->oceanSim != kOceanLeft || !matchedUpload->validFftSlot) {
+        std::fprintf(stderr, "FAIL: OceanSim CPU FFT upload pairing mismatch\n");
+        return false;
+    }
+    ocean.ActivateFftShare(kOceanRight, *matchedUpload);
+    if (!ocean.ShouldSkipCpuFftDispatch(1u, kOceanRight) || ocean.ShouldSkipCpuFftDispatch(0u, kOceanLeft) ||
+        ocean.ShouldSkipCpuFftDispatch(1u, kOceanRightB)) {
+        std::fprintf(stderr, "FAIL: OceanSim CPU FFT dispatch skip decision mismatch\n");
+        return false;
+    }
+    ocean.NoteCpuFftSkip();
+    // Subsequent WaveRT-only GPU share must preserve the existing shareFft binding.
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot leftWaveOnly{kOceanLeft, 1u, 0x30001000u, 0x30002000u, false, true};
+    (void)ocean.OnGpuBuild(0u, leftWaveOnly);
+    const auto* matchedWaveOnly = ocean.OnGpuBuild(1u, {kOceanRight, 0u, 0x40001000u, 0x40002000u, false, true});
+    if (!matchedWaveOnly) {
+        std::fprintf(stderr, "FAIL: OceanSim WaveRT-only GPU build pairing failed\n");
+        return false;
+    }
+    ocean.ActivateGpuShare(kOceanRight, *matchedWaveOnly);
+    const auto* mergedBind = ocean.FindGpuShare(kOceanRight);
+    if (!mergedBind || !mergedBind->shareFft || !mergedBind->shareWaveRt ||
+        mergedBind->leftRingIndex != 1u || mergedBind->leftFftTexArray != 0x30001000u ||
+        mergedBind->leftWaveRt != 0x30002000u || ocean.FftUploadShares() != 1u || ocean.CpuFftSkips() != 1u) {
+        std::fprintf(stderr, "FAIL: OceanSim WaveRT merge clobbered CPU FFT share binding\n");
+        return false;
+    }
+
     // Frame reset allows next frame's left eye to step cleanly.
     state.Reset();
     if (state.waterObjs.ShouldSkipUpdate(1u, kWaterA) ||
         state.oceanSims.OnUpdate(1u, kOceanRight, 1.0, 1.0f).action != KatanaOceanSimUpdateAction::PassThrough ||
         state.oceanSims.MatchRipples(1u, kOceanRight) != 0u ||
         state.oceanSims.FindGpuShare(kOceanRight) != nullptr ||
+        state.oceanSims.FftUploadShares() != 0u || state.oceanSims.CpuFftSkips() != 0u ||
         state.oceanSims.GpuShares() != 0u ||
         state.reflectionUv.OnCall(1u, kReflObj, leftAfterPass1, 0.016f).action !=
             KatanaWaterUvReplayAction::PassThrough) {

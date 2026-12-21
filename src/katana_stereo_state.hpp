@@ -88,6 +88,7 @@ struct Recording {
     bool rightShadowShared{};
     const void* leftSkyAmbientTexture{};
     bool leftLocalLightShadowRendered{};
+    std::uint32_t leftLocalLightShadowFlags{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;

@@ -87,7 +87,7 @@ cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 静态审计全部 264 处 Hook（签名、间距、内部分支）
+# 3. 静态审计全部 268 处 Hook（签名、间距、内部分支）
 python tools/audit_stereo_hooks.py "<游戏目录>\DWORIGINS.exe" "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 打包直接分发的 ZIP
@@ -104,7 +104,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [项目架构与开发文档](docs/project-overview.md) | 架构图、模块地图、构建与环境变量说明 |
 | [维护与故障排查指南](docs/maintenance-guide.md) | 现象定位矩阵、日志指标解读与发版流程 |
-| [Katana 逆向手册与 264 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 264 处 RVA 表与版本迁移手册 |
+| [Katana 逆向手册与 268 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 268 处 RVA 表与版本迁移手册 |
 | 专项记录 | [双目 DLSS 与视口对齐](docs/stereo-dlss-21711288.md) · [天空与头顶 UI](docs/katana-sky-overhead.md) · [相机分析](docs/katana-camera.md) · [渲染管线](docs/katana-render-pipeline.md) · [原生渲染入口](docs/native-render-entry.md) |
 
 ---

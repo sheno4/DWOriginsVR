@@ -1,13 +1,13 @@
-# Katana Engine 二进制逆向手册与 264 处 Hook 全景清单
+# Katana Engine 二进制逆向手册与 268 处 Hook 全景清单
 
-本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、264 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
+本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、268 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
 
 > **目标二进制基线**
 > - 可执行文件：`DWORIGINS.exe`（Steam App `2384580` / Steam Build `21711288` / 文件版本 `1.0.1.2`）
 > - 镜像基址：`0x140000000`（下文地址如无特殊说明均为相对镜像基址的十六进制 RVA）
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
-> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 264 处挂接点 / 0 项异常**
+> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 268 处挂接点 / 0 项异常**
 
 ---
 
@@ -20,7 +20,7 @@
 | `Scene` | `+0xB0` 相机管理器接口；`+0x18610` 活跃 `Package*`；`+0x19870` 已构建视图槽位掩码；`+0x198A0` 当前相机历史表（步长 `0x150`）；`+0x1C2A0` 旧帧相机历史表；`+0xAA0` 副裁剪视锥平面 | 战场与大地图的顶层场景对象，驱动全部视图槽位（`0..15`）构建与提交 |
 | `Package` | `+0x158` 视图指针数组 `View*[16]`（左眼 `slot 0`、右眼 `slot 6`、左/右特效辅槽 `slot 1/7`）；`+0x25E` 丢模拟帧补偿字节；`+0x950` 当前历史相机库；`+0x3350` 旧历史相机库 | 逻辑线程到渲染线程的帧数据包 |
 | `View` | `+0x10` 相机载荷（`0x150` 字节）；`+0x3D0` 方向阴影启用位（bit 31）；`+0x1E9C` 归一化视图矩形；`+0x3A6C/+0x3A70` 光照缓存索引/计数；`+0x3C68/+0x3C70` 方向光/天空光条目指针；`+0x3CF0` `StaticNature` 环境指针 | 单个渲染视口的运行时状态、光照表与环境对象 |
-| `StaticNature` Env / `OceanSim` | `Env+0x1300` 实时 `OceanSim*`、`Env+0x1B38` 体积云风速状态；`OceanSim+0x20` 模拟时间、`+0x9D` GPU FFT 启用标志、`+0x140/+0x144` 2 槽环形容量/索引、`+0x160` FFT 位移贴图数组、`+0x1F0/+0x1F4` UV 滚动、`+0x2C0` `WaveRT*`、`+0x3E8` `FFT*`（`+0xDC` 随机种子、`+0x20/+0x30..+0x50` 风浪参数、`+0x150` 脏标志、`+0x154` FFT 时间）、`+0x428/+0x440/+0x448/+0x458` 私有 VB/围栏环、`+0x490/+0x520..+0x71F` 泡沫环、`+0x7C1` `WaveRT` 启用标志、`+0x7C8` `OceanRipple*` | 左右眼各自持有独立 `OceanSim` 双生体及其 VB/围栏环形缓冲，同步种子、时钟、`dt`、风浪参数与 CPU 泡沫/涟漪结果，并在 `0x266746F -> 0x26676AE` 跳过右眼重复 `WaveRT` 与 GPU FFT 计算、于 `OceanSim::Draw` 只读绑定左眼贴图 |
+| `StaticNature` Env / `OceanSim` | `Env+0x1300` 实时 `OceanSim*`、`Env+0x1B38` 体积云风速状态；`OceanSim+0x20` 模拟时间、`+0x9D` GPU FFT 启用标志、`+0x140/+0x144` 2 槽环形容量/索引、`+0x160` FFT 位移贴图数组、`+0x1F0/+0x1F4` UV 滚动、`+0x2C0` `WaveRT*`、`+0x3E8` `FFT*`（`+0xDC` 随机种子、`+0x20/+0x30..+0x50` 风浪参数、`+0x150` 脏标志、`+0x154` FFT 时间、`+0x180/+0x19C` CPU FFT 后台任务数/完成数）、`+0x3F0..+0x40F` 波浪包围盒、`+0x428/+0x440/+0x448/+0x458` 私有 VB/围栏环、`+0x490/+0x520..+0x71F` 泡沫环、`+0x7C1` `WaveRT` 启用标志、`+0x7C8` `OceanRipple*` | 左右眼各自持有独立 `OceanSim` 双生体及其 VB/围栏环形缓冲，同步种子、时钟、`dt`、风浪参数与 CPU 包围盒/泡沫/涟漪结果；在 CPU FFT 模式下于 `0x2665EF2 -> 0x2665FE0` 与 `0x2666456 -> 0x2666488` 跳过右眼贴图锁/等待/上传与后台 CPU FFT 线程唤醒，在 GPU FFT/`WaveRT` 模式下于 `0x266746F -> 0x26676AE` 跳过右眼重复计算，并于 `OceanSim::Draw` 只读绑定左眼贴图 |
 | `SceneCamera` | 总长 `0x1C0`：`+0x10` eye、`+0x20` at、`+0x30` up、`+0x40` baseView、`+0x80` view、`+0xC0` proj（反向深度 RH，`_34 = -1`）、`+0x100` viewProj、`+0x140` near/far/vfov/aspect、`+0x150` roll | 引擎标准带 16 字节头的完整相机结构 |
 | `CameraFields`（无头） | 总长 `0x140`：`+0x00` eye、`+0x10` at、`+0x20` up、`+0x30` baseView、`+0x70` view、`+0xB0` proj、`+0xF0` viewProj、`+0x130` near/far/vfov/aspect | 栈上临时相机块（见 `0xD90DBF` 与 `0x1810A94`），偏移比 `SceneCamera` 少 `0x10` |
 | `cullCtx` | 槽位步长 `0xC0`：`+0x00..+0x3F` viewProj、`+0x40` flags、`+0x50` eye、`+0x60` 玩家世界坐标、`+0x70` 玩家 NDC、`+0x80` 锁定目标 NDC、`+0xB0` 锁定标记 | 逐单位模型视锥与遮挡淡出剔除上下文，位于 `[worldViewObj + 0x10]` |
@@ -47,16 +47,16 @@
 
 ---
 
-## 2. 264 处二进制挂接点按子系统分布总览
+## 2. 268 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与旧特效合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 30 | 双眼共享主方向太阳/子光/三级阴影图（`0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`）与 `#28 LightPass` 局部点/聚光灯阴影图（`0x1FA629D`）并恢复跨帧静态阴影缓存、静态阴影与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
+| `src/katana_stereo_shadows_fx.cpp` | 32 | 双眼共享主方向太阳/子光/三级阴影图（`0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`）与 `#28 LightPass` 局部点/聚光灯阴影图（DX12 分支 `0x1FAA3BA`/`0x1FAD9A2` 与旧分支 `0x1FA629D`）并恢复跨帧静态阴影缓存、静态阴影与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
 | `src/katana_stereo_sky.cpp` | 25 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪、天空穹顶偏移、体积云采样相位（模 16）、28 组风速累加器与 `VCLOUD` UV 坐标同步（`0x2617FBE`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动序列与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 深度测试禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
-| `src/katana_stereo_water_fx.cpp` | 15 | `WaterObjA` 与实时 `StaticNature` `OceanSim` 双生体水面同步与 GPU FFT/`WaveRT` 只读共享：`FFT::Create` 确定性种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口时钟/风浪对齐（`0x26662B0`）与尾点泡沫/UV/涟漪池镜像（`0x26664CC`）、右眼跳过重复 `WaveRT`/GPU FFT（`0x266746F`）并于 `OceanSim::Draw` 只读绑定左眼贴图（`0x2668610`/`0x26697A4`）、水面网格非对称投影保护（`0x2668B13`） |
+| `src/katana_stereo_water_fx.cpp` | 17 | `WaterObjA` 与实时 `StaticNature` `OceanSim` 双生体水面同步与 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 确定性种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口时钟/风浪对齐（`0x26662B0`）与尾点包围盒/泡沫/UV/涟漪池镜像（`0x26664CC`）、右眼跳过重复 CPU FFT 上传与后台任务唤醒（`0x2665EF2`/`0x2666456`）及重复 `WaveRT`/GPU FFT（`0x266746F`）并于 `OceanSim::Draw` 只读绑定左眼贴图（`0x2668610`/`0x26697A4`）、水面网格非对称投影保护（`0x2668B13`） |
 | `src/katana_stereo_exposure_fx.cpp` | 15 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、右眼切场重置禁清主眼平面（`0x1FD4E04`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
 | `src/katana_head_culling.cpp` | 13 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
 | `src/katana_native_views.cpp` | 13 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过重复全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`）、View 1 士气特效（`0x280`/`0x281`）提交检测与 4:3 弧面 HUD 锚定（`0x42B57C`） |
@@ -69,7 +69,7 @@
 | `src/katana_eye_bindings.cpp` | 4 | 右眼几何/离屏/反射槽位绑定记录与替换（`0x4DAB0F`/`0x4DAB99`/`0x9185F0`/`0x1922F9F`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **264** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **268** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 
 > 专项深度逆向文档：
 > - 渲染图节点与资源绑定：[docs/katana-render-pipeline.md](katana-render-pipeline.md)、[docs/native-render-entry.md](native-render-entry.md)
@@ -152,7 +152,7 @@ python tools/audit_stereo_hooks.py `
 
 ---
 
-## 6. 附录：全部 264 处静态审计挂接点完整 RVA 清单（Build 21711288）
+## 6. 附录：全部 268 处静态审计挂接点完整 RVA 清单（Build 21711288）
 
 下表由源码与 `tools/audit_stereo_hooks.py` 直接提取，按源文件和 RVA 升序排列，供后续游戏补丁迁移时逐项核对。
 
@@ -325,7 +325,7 @@ python tools/audit_stereo_hooks.py `
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（30 处）
+### `katana_stereo_shadows_fx.cpp`（32 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -349,6 +349,8 @@ python tools/audit_stereo_hooks.py `
 | `0x1F90706` | `kDeferredPointShadowGateBytes` | `EnableDeferredRightPointShadow` | 16 |
 | `0x1F9C415` | `kOldEffectSlot0Bytes` | `EnableRightOldEffectPass` | 15 |
 | `0x1FA629D` | `kLocalLightShadowGateBytes` | `ShareStereoLocalLightShadows` | 16 |
+| `0x1FAA3BA` | `kLocalLightShadowDx12GateBytes` | `ShareStereoLocalLightShadowsDx12` | 16 |
+| `0x1FAD9A2` | `kLocalLightShadowDx12TailBytes` | `RecordLeftLocalLightShadowFlagsDx12` | 16 |
 | `0x1FD2757` | `kApplyAspectBytes` | `FixApplyAspect` | 14 |
 | `0x2190F0A` | `kVfxSlotOpacityABytes` | `MirrorVfxSlotOpacityA` | 16 |
 | `0x2191463` | `kVfxSlotOpacityBBytes` | `MirrorVfxSlotOpacityB` | 16 |
@@ -451,7 +453,7 @@ python tools/audit_stereo_hooks.py `
 | `0x27FB802` | `kSslUploadMat1Bytes` | `TransformSslSingleMatrix` | 16 |
 | `0x28504F0` | `kHudCase6EntryBytes` | `ObserveHudCase6` | 12 |
 
-### `katana_stereo_water_fx.cpp`（15 处）
+### `katana_stereo_water_fx.cpp`（17 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -463,7 +465,9 @@ python tools/audit_stereo_hooks.py `
 | `0x25FA630` | `kWaterObjAVirtualUpdateBytes` | `SkipRightWaterObjAVirtualUpdate` | 16 |
 | `0x25FB37A` | `kWaterObjADrawAUploadGateBytes` | `SkipRightWaterObjADrawUpload` | 16 |
 | `0x25FB42F` | `kWaterObjADrawAGpuBuildBytes` | `SkipRightWaterObjADrawGpuBuild` | 16 |
+| `0x2665EF2` | `kOceanSimFftUploadGateBytes` | `SkipRightOceanSimFftUpload` | 16 |
 | `0x26662B0` | `kOceanSimVirtualUpdateBytes` | `SyncOceanSimUpdate` | 15 |
+| `0x2666456` | `kOceanSimCpuFftDispatchBytes` | `SkipRightOceanSimCpuFftDispatch` | 16 |
 | `0x26664CC` | `kOceanSimUpdateTailBytes` | `CopyOceanSimUpdateTail` | 12 |
 | `0x266746F` | `kOceanSimGpuBuildGateBytes` | `SkipRightOceanSimGpuBuild` | 16 |
 | `0x2668610` | `kOceanSimDrawFftBindBytes` | `BindLeftOceanFftTexture` | 16 |

@@ -121,13 +121,13 @@ void ShareStereoLocalLightShadows(SafetyHookContext& ctx) noexcept {
         ReadAt<const void*>(ctx.rbp - 0x48) != work.context) {
         return;
     }
-    // LightPass #28 (0x1FA6190) renders point/spot local-light shadow arrays
-    // (TCubicShadowmapArray, TPlanarShadowmapArray, TCubicESMArray, TPlanarESMArray)
-    // into shared world-space shadow atlases already remapped to slot 0 for the
-    // right eye. Skip the duplicate right-eye pass via native je 0x1FAA267.
+    // LightPass #28 legacy path (0x1FA6190) renders point/spot local-light shadow
+    // arrays into shared world-space shadow atlases already remapped to slot 0 for
+    // the right eye. Skip the duplicate right-eye pass via native je 0x1FAA267.
     if (work.slot == 0u && work.colorEyes == 0u &&
         reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[0]) {
         work.leftLocalLightShadowRendered = true;
+        work.leftLocalLightShadowFlags = 0u;
         return;
     }
     if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
@@ -139,6 +139,56 @@ void ShareStereoLocalLightShadows(SafetyHookContext& ctx) noexcept {
             Log("Katana shared left-eye LightPass local point/spot shadow maps with the native right eye.");
         }
     }
+}
+
+void ShareStereoLocalLightShadowsDx12(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rbp || !ctx.rdx ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.scene.package ||
+        ReadAt<const void*>(ctx.rbp + 0x8) != work.context) {
+        return;
+    }
+    // LightPass #28 DX12 path (0x1FAA2C0, entered whenever ([ctx+0x774] & 3) == 1)
+    // renders point/spot local-light shadow arrays into slot 0's shared shadow
+    // atlases (0x1A6AC70/0x1A6ACD0 already remap slot 6 -> slot 0), then ORs
+    // 0x800/0x1000 into [renderContext+0x780] at 0x1FAD960..0x1FAD99D.
+    if (work.slot == 0u && work.colorEyes == 0u &&
+        reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[0]) {
+        work.leftLocalLightShadowRendered = true;
+        work.leftLocalLightShadowFlags = 0u;
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[1] &&
+        ActiveVrRuntimeOptions().sharedShadowsEnabled && work.leftLocalLightShadowRendered) {
+        if (work.leftLocalLightShadowFlags != 0u) {
+            constexpr std::size_t kRenderContextFlagsOffset = 0x780;
+            auto flags = Read<std::uint32_t>(work.context, kRenderContextFlagsOffset);
+            flags |= work.leftLocalLightShadowFlags;
+            std::memcpy(const_cast<std::byte*>(static_cast<const std::byte*>(work.context)) +
+                            kRenderContextFlagsOffset,
+                        &flags, sizeof(flags));
+        }
+        ctx.rdx = 0u;
+        stereo_perf::localLightShadowsShared.Add();
+        if (!loggedSharedLocalLightShadows.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana shared left-eye LightPass local point/spot shadow maps with the native right eye.");
+        }
+    }
+}
+
+void RecordLeftLocalLightShadowFlagsDx12(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rbp || work.slot != 0u || work.colorEyes != 0u ||
+        !work.leftLocalLightShadowRendered ||
+        ReadAt<const void*>(ctx.rbp - 0x30) != work.scene.package ||
+        ReadAt<const void*>(ctx.rbp + 0x8) != work.context) {
+        return;
+    }
+    constexpr std::size_t kRenderContextFlagsOffset = 0x780;
+    constexpr std::uint32_t kLocalLightShadowFlagMask = 0x1800u;
+    work.leftLocalLightShadowFlags =
+        Read<std::uint32_t>(work.context, kRenderContextFlagsOffset) & kLocalLightShadowFlagMask;
 }
 
 void ShareStereoDirectionalShadow(SafetyHookContext& ctx) noexcept {
@@ -543,6 +593,12 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
 constexpr std::uint8_t kLocalLightShadowGateBytes[]{
     0x48, 0x85, 0xd2, 0x0f, 0x84, 0xc1, 0x3f, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x80, 0x06, 0x00, 0x00,
 };
+constexpr std::uint8_t kLocalLightShadowDx12GateBytes[]{
+    0x48, 0x85, 0xd2, 0x0f, 0x84, 0x12, 0x36, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x50, 0x05, 0x00, 0x00,
+};
+constexpr std::uint8_t kLocalLightShadowDx12TailBytes[]{
+    0x48, 0x8b, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x28, 0xc8, 0xe8, 0xde, 0x44, 0xf8, 0xff,
+};
 constexpr std::uint8_t kWorldShadowMainGateBytes[]{
     0x48, 0x85, 0xc0, 0x0f, 0x84, 0x02, 0x0b, 0x00, 0x00, 0x48, 0x05, 0x50, 0x02, 0x00, 0x00,
 };
@@ -633,6 +689,8 @@ constexpr std::uint8_t kHelperPointShadowGateBytes[]{
 
 constexpr std::array kShadowFxSites{
     Site{0x1fa629d, kLocalLightShadowGateBytes, &ShareStereoLocalLightShadows},
+    Site{0x1faa3ba, kLocalLightShadowDx12GateBytes, &ShareStereoLocalLightShadowsDx12},
+    Site{0x1fad9a2, kLocalLightShadowDx12TailBytes, &RecordLeftLocalLightShadowFlagsDx12},
     Site{0x1ef10b1, kWorldShadowMainGateBytes, &ShareStereoDirectionalShadow},
     Site{0x1ef1bc3, kWorldShadowSubLightGateBytes, &SkipRightSharedSubLightShadows},
     Site{0x1ef2a47, kWorldShadowTertiaryGateBytes, &ShareStereoTertiaryShadow},

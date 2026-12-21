@@ -87,7 +87,7 @@ cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. Static binary audit across all 264 hooks (signatures, spacing, interior branches)
+# 3. Static binary audit across all 268 hooks (signatures, spacing, interior branches)
 python tools/audit_stereo_hooks.py "<game_dir>\DWORIGINS.exe" "<msvc_dir>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. Package release ZIP
@@ -106,7 +106,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [Architecture & Developer Guide](docs/project-overview.md) | System architecture, module map, build & env vars |
 | [Maintenance & Troubleshooting](docs/maintenance-guide.md) | Issue lookup matrix, log telemetry & release checklist |
-| [Katana RE Catalog (264 Hooks)](docs/reverse-engineering-catalog.md) | Engine memory layout, full 264-RVA table & porting guide |
+| [Katana RE Catalog (268 Hooks)](docs/reverse-engineering-catalog.md) | Engine memory layout, full 268-RVA table & porting guide |
 | Deep Dives | [Stereo DLSS & Viewport](docs/stereo-dlss-21711288.md) · [Sky & Overhead UI](docs/katana-sky-overhead.md) · [Camera](docs/katana-camera.md) · [Render Pipeline](docs/katana-render-pipeline.md) · [Native Entry](docs/native-render-entry.md) |
 
 ---

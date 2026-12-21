@@ -52,7 +52,11 @@ inline constexpr std::size_t kStaticNatureSecondaryUvRva = 0x25e7d10;
 inline constexpr std::size_t kStaticNatureExecDtRva = 0x1fc6dac;
 inline constexpr std::size_t kStaticNatureOceanRippleRva = 0x1edafa6;
 inline constexpr std::size_t kStaticNatureOceanRippleSkipRva = 0x1edb109;
+inline constexpr std::size_t kOceanSimFftUploadGateRva = 0x2665ef2;
+inline constexpr std::size_t kOceanSimFftUploadExitRva = 0x2665fe0;
 inline constexpr std::size_t kOceanSimVirtualUpdateRva = 0x26662b0;
+inline constexpr std::size_t kOceanSimCpuFftDispatchRva = 0x2666456;
+inline constexpr std::size_t kOceanSimCpuFftDispatchSkipRva = 0x2666488;
 inline constexpr std::size_t kOceanSimVirtualUpdateRetRva = 0x26664e8;
 inline constexpr std::size_t kOceanSimUpdateTailRva = 0x26664cc;
 inline constexpr std::size_t kOceanFftCreateSeedRva = 0x26b9119;
@@ -76,6 +80,8 @@ inline constexpr std::size_t kOceanSimUvPeriod = 0x1d4;      // float[2]
 inline constexpr std::size_t kOceanSimUvScroll = 0x1f0;      // float[2]
 inline constexpr std::size_t kOceanSimWaveRt = 0x2c0;        // Texture*
 inline constexpr std::size_t kOceanSimFft = 0x3e8;           // FFT*
+inline constexpr std::size_t kOceanSimWaveBounds = 0x3f0;    // float[8] wave displacement AABB min/max
+inline constexpr std::size_t kOceanSimWaveBoundsSize = 0x20;
 inline constexpr std::size_t kOceanSimFoamTimer = 0x490;     // float + uint32 counter
 inline constexpr std::size_t kOceanSimFoamRing = 0x520;      // 2 x 16 x 16 bytes
 inline constexpr std::size_t kOceanSimFoamRingSize = 0x200;
@@ -134,6 +140,7 @@ inline bool SyncOceanFftWaveState(std::byte* rightFft, const KatanaOceanFftWaveS
 inline void CopyOceanSimUpdateResults(std::byte* right, const std::byte* left) noexcept {
     std::memcpy(right + kOceanSimTime, left + kOceanSimTime, sizeof(double));
     std::memcpy(right + kOceanSimUvScroll, left + kOceanSimUvScroll, 2 * sizeof(float));
+    std::memcpy(right + kOceanSimWaveBounds, left + kOceanSimWaveBounds, kOceanSimWaveBoundsSize);
     std::memcpy(right + kOceanSimFoamTimer, left + kOceanSimFoamTimer, 2 * sizeof(std::uint32_t));
     std::memcpy(right + kOceanSimFoamRing, left + kOceanSimFoamRing, kOceanSimFoamRingSize);
     std::memcpy(right + kOceanSimEventTimer, left + kOceanSimEventTimer, sizeof(float));
@@ -591,6 +598,13 @@ public:
         return left;
     }
 
+    struct FftUploadSnapshot {
+        std::uintptr_t oceanSim{};
+        std::uint32_t ringIndex{};
+        std::uintptr_t fftTexArray{};
+        bool validFftSlot{};
+    };
+
     struct GpuBuildSnapshot {
         std::uintptr_t oceanSim{};
         std::uint32_t ringIndex{};
@@ -608,6 +622,59 @@ public:
         bool shareFft{};
         bool shareWaveRt{};
     };
+
+    // 0x2665EF2 (CPU FFT upload helper 0x2665ED0 when [OceanSim+0x9D] == 0):
+    // pairs right-eye OceanSim texture lock + worker spin-wait + memcpy with
+    // left-eye's finished CPU FFT displacement texture so right eye skips the
+    // duplicate upload and binds left's texture read-only during OceanSim::Draw.
+    const FftUploadSnapshot* OnFftUpload(std::uint32_t eye, const FftUploadSnapshot& snapshot) noexcept {
+        if (snapshot.oceanSim == 0u) {
+            return nullptr;
+        }
+        if (eye == 0u) {
+            if (fftUploadLeftCount_ < kCapacity) {
+                fftUploadLeft_[fftUploadLeftCount_] = snapshot;
+            }
+            ++fftUploadLeftCount_;
+            return nullptr;
+        }
+        const std::size_t ordinal = fftUploadRightCount_++;
+        return (ordinal < fftUploadLeftCount_ && ordinal < kCapacity) ? &fftUploadLeft_[ordinal] : nullptr;
+    }
+
+    void ActivateFftShare(std::uintptr_t rightOceanSim, const FftUploadSnapshot& left) noexcept {
+        if (rightOceanSim == 0u || !left.validFftSlot || left.fftTexArray == 0u) {
+            return;
+        }
+        auto* entry = FindOrAddGpuBinding(rightOceanSim);
+        if (entry) {
+            entry->leftRingIndex = left.ringIndex;
+            entry->leftFftTexArray = left.fftTexArray;
+            entry->shareFft = true;
+        }
+        ++fftUploadShares_;
+    }
+
+    void NoteFftUploadShare() noexcept { ++fftUploadShares_; }
+
+    [[nodiscard]] bool ShouldSkipCpuFftDispatch(std::uint32_t eye, std::uintptr_t rightOceanSim) const noexcept {
+        if (eye != 1u || rightOceanSim == 0u || rightOceanSim != pendingRight_ || pendingLeft_ == 0u) {
+            return false;
+        }
+        if (const auto* binding = FindGpuShare(rightOceanSim); binding && binding->shareFft) {
+            return true;
+        }
+        const std::size_t limit = fftUploadLeftCount_ < kCapacity ? fftUploadLeftCount_ : kCapacity;
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (fftUploadLeft_[i].oceanSim == pendingLeft_ && fftUploadLeft_[i].validFftSlot &&
+                fftUploadLeft_[i].fftTexArray != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void NoteCpuFftSkip() noexcept { ++cpuFftSkips_; }
 
     // 0x266746F: pairs right-eye OceanSim GPU WaveRT/FFT pre-draw with left-eye's
     // matching ordinal build so right eye can skip duplicate GPU compute/WaveRT
@@ -631,23 +698,17 @@ public:
         if (rightOceanSim == 0u) {
             return;
         }
-        const GpuShareBinding binding{
-            rightOceanSim,
-            left.ringIndex,
-            left.fftTexArray,
-            left.waveRt,
-            left.buildsFft && left.fftTexArray != 0u,
-            left.buildsWaveRt && left.waveRt != 0u,
-        };
-        for (std::size_t i = 0; i < gpuBindingCount_; ++i) {
-            if (gpuBindings_[i].rightOceanSim == rightOceanSim) {
-                gpuBindings_[i] = binding;
-                ++gpuShares_;
-                return;
+        auto* entry = FindOrAddGpuBinding(rightOceanSim);
+        if (entry) {
+            if (left.buildsFft && left.fftTexArray != 0u) {
+                entry->leftRingIndex = left.ringIndex;
+                entry->leftFftTexArray = left.fftTexArray;
+                entry->shareFft = true;
             }
-        }
-        if (gpuBindingCount_ < kCapacity) {
-            gpuBindings_[gpuBindingCount_++] = binding;
+            if (left.buildsWaveRt && left.waveRt != 0u) {
+                entry->leftWaveRt = left.waveRt;
+                entry->shareWaveRt = true;
+            }
         }
         ++gpuShares_;
     }
@@ -677,9 +738,25 @@ public:
     [[nodiscard]] std::uint32_t TailCopies() const noexcept { return tailCopies_; }
     [[nodiscard]] std::uint32_t RippleSkips() const noexcept { return rippleSkips_; }
     [[nodiscard]] std::uint32_t RippleCopies() const noexcept { return rippleCopies_; }
+    [[nodiscard]] std::uint32_t FftUploadShares() const noexcept { return fftUploadShares_; }
+    [[nodiscard]] std::uint32_t CpuFftSkips() const noexcept { return cpuFftSkips_; }
     [[nodiscard]] std::uint32_t GpuShares() const noexcept { return gpuShares_; }
 
 private:
+    GpuShareBinding* FindOrAddGpuBinding(std::uintptr_t rightOceanSim) noexcept {
+        for (std::size_t i = 0; i < gpuBindingCount_; ++i) {
+            if (gpuBindings_[i].rightOceanSim == rightOceanSim) {
+                return &gpuBindings_[i];
+            }
+        }
+        if (gpuBindingCount_ < kCapacity) {
+            auto& entry = gpuBindings_[gpuBindingCount_++];
+            entry = GpuShareBinding{rightOceanSim, 0u, 0u, 0u, false, false};
+            return &entry;
+        }
+        return nullptr;
+    }
+
     struct LeftUpdate {
         std::uintptr_t oceanSim{};
         double preTime{};
@@ -694,6 +771,9 @@ private:
     std::array<LeftUpdate, kCapacity> updateLeft_{};
     std::size_t updateLeftCount_{};
     std::size_t updateRightCount_{};
+    std::array<FftUploadSnapshot, kCapacity> fftUploadLeft_{};
+    std::size_t fftUploadLeftCount_{};
+    std::size_t fftUploadRightCount_{};
     std::array<GpuBuildSnapshot, kCapacity> gpuBuildLeft_{};
     std::size_t gpuBuildLeftCount_{};
     std::size_t gpuBuildRightCount_{};
@@ -708,6 +788,8 @@ private:
     std::uint32_t tailCopies_{};
     std::uint32_t rippleSkips_{};
     std::uint32_t rippleCopies_{};
+    std::uint32_t fftUploadShares_{};
+    std::uint32_t cpuFftSkips_{};
     std::uint32_t gpuShares_{};
 };
 

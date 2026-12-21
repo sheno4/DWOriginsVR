@@ -87,7 +87,7 @@ cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 全 264 箇所のフックを静的監査（署名・間隔・内部分岐）
+# 3. 全 268 箇所のフックを静的監査（署名・間隔・内部分岐）
 python tools/audit_stereo_hooks.py "<ゲームフォルダ>\DWORIGINS.exe" "<MSVCパス>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 配布用 ZIP を作成
@@ -106,7 +106,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [アーキテクチャ・開発ガイド](docs/project-overview.md) | 全体構成・モジュール一覧・ビルドと環境変数 |
 | [保守・トラブルシューティング](docs/maintenance-guide.md) | 症状別調査表・ログ指標の読み方・リリース手順 |
-| [Katana 解析カタログ（全 264 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 264 RVA 一覧・移行ガイド |
+| [Katana 解析カタログ（全 268 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 268 RVA 一覧・移行ガイド |
 | 個別解析ノート | [両眼 DLSS とビューポート](docs/stereo-dlss-21711288.md) · [空と頭上 UI](docs/katana-sky-overhead.md) · [カメラ](docs/katana-camera.md) · [描画パイプライン](docs/katana-render-pipeline.md) · [ネイティブ入口](docs/native-render-entry.md) |
 
 ---
