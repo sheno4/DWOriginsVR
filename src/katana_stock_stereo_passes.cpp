@@ -6,6 +6,7 @@
 #include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "mod.hpp"
+#include "vr_launch_mode.hpp"
 
 #include <array>
 #include <atomic>
@@ -68,7 +69,7 @@ void BeforeEndScene(SafetyHookContext& ctx) noexcept {
     work.worldDepthColorSurface = nullptr;
     work.worldDepthSurface = nullptr;
 
-    if ((work.depthEyes & (1u << eye)) != 0u) {
+    if ((work.depthEyes & (1u << eye)) != 0u || !ActiveVrRuntimeOptions().depthEnabled) {
         return;
     }
     const auto* view = work.pair->views[eye];
@@ -277,6 +278,7 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
         return;
     }
     ClearKatanaStereoUiPass();
+    RestoreRightShadowWrapper(work);
     const auto currentEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
     if (work.colorEyes == currentEye) {
         CaptureKatanaStereoEyeColor(work, currentEye);

@@ -1,13 +1,13 @@
-# Katana Engine 二进制逆向手册与 257 处 Hook 全景清单
+# Katana Engine 二进制逆向手册与 260 处 Hook 全景清单
 
-本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、257 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
+本文档记录 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 进行纯二进制逆向分析得到的引擎内部结构、全局符号、260 处静态校验挂接点、全链路单位头显视锥剔除逆向结论，以及未来游戏版本升级时的 RVA 迁移手册。
 
 > **目标二进制基线**
 > - 可执行文件：`DWORIGINS.exe`（Steam App `2384580` / Steam Build `21711288` / 文件版本 `1.0.1.2`）
 > - 镜像基址：`0x140000000`（下文地址如无特殊说明均为相对镜像基址的十六进制 RVA）
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
-> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 257 处挂接点 / 0 项异常**
+> - 静态审计结论：`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 260 处挂接点 / 0 项异常**
 
 ---
 
@@ -46,12 +46,12 @@
 
 ---
 
-## 2. 257 处二进制挂接点按子系统分布总览
+## 2. 260 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与旧特效合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 26 | 静态阴影缓存与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
+| `src/katana_stereo_shadows_fx.cpp` | 29 | 双眼共享主方向太阳/子光/三级阴影图（`0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`）并恢复跨帧静态阴影缓存、静态阴影与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
 | `src/katana_stereo_sky.cpp` | 25 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼统一太阳光照输入与地平线裁剪、天空穹顶偏移、体积云采样相位（模 16）、28 组风速累加器与 `VCLOUD` UV 坐标同步（`0x2617FBE`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动序列与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 深度测试禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
@@ -68,7 +68,7 @@
 | `src/katana_eye_bindings.cpp` | 4 | 右眼几何/离屏/反射槽位绑定记录与替换（`0x4DAB0F`/`0x4DAB99`/`0x9185F0`/`0x1922F9F`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **257** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **260** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 
 > 专项深度逆向文档：
 > - 渲染图节点与资源绑定：[docs/katana-render-pipeline.md](katana-render-pipeline.md)、[docs/native-render-entry.md](native-render-entry.md)
@@ -151,7 +151,7 @@ python tools/audit_stereo_hooks.py `
 
 ---
 
-## 6. 附录：全部 257 处静态审计挂接点完整 RVA 清单（Build 21711288）
+## 6. 附录：全部 260 处静态审计挂接点完整 RVA 清单（Build 21711288）
 
 下表由源码与 `tools/audit_stereo_hooks.py` 直接提取，按源文件和 RVA 升序排列，供后续游戏补丁迁移时逐项核对。
 
@@ -324,7 +324,7 @@ python tools/audit_stereo_hooks.py `
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（26 处）
+### `katana_stereo_shadows_fx.cpp`（29 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -341,7 +341,10 @@ python tools/audit_stereo_hooks.py `
 | `0x1CB7103` | `kHelperPointShadowGateBytes` | `EnableHelperRightPointShadow` | 16 |
 | `0x1EC7C00` | `kDecalRoadBytes` | `FallbackRightDecalRoad` | 16 |
 | `0x1ED182D` | `kVolFogSkyLightBytes` | `SupplyVolFogRightSkyLight` | 16 |
+| `0x1EF10B1` | `kWorldShadowMainGateBytes` | `ShareStereoDirectionalShadow` | 16 |
 | `0x1EF1433` | `kShadowCascadeCacheOob` | `FixRightShadowCascadeCache` | 14 |
+| `0x1EF1BC3` | `kWorldShadowSubLightGateBytes` | `SkipRightSharedSubLightShadows` | 16 |
+| `0x1EF2A47` | `kWorldShadowTertiaryGateBytes` | `ShareStereoTertiaryShadow` | 16 |
 | `0x1F90706` | `kDeferredPointShadowGateBytes` | `EnableDeferredRightPointShadow` | 16 |
 | `0x1F9C415` | `kOldEffectSlot0Bytes` | `EnableRightOldEffectPass` | 15 |
 | `0x1FD2757` | `kApplyAspectBytes` | `FixApplyAspect` | 14 |

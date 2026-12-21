@@ -16,7 +16,9 @@ using namespace xr_detail;
 
 bool XrSession::Impl::Open() {
     depthExtensionEnabled = false;
+    cylinderExtensionEnabled = false;
     bool runtimeOffersDepth = false;
+    bool runtimeOffersCylinder = false;
     std::uint32_t extensionCount{};
     if (xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr) == XR_SUCCESS &&
         extensionCount > 0) {
@@ -25,18 +27,25 @@ bool XrSession::Impl::Open() {
         if (xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount,
                                                    available.data()) == XR_SUCCESS) {
             for (std::uint32_t i = 0; i < extensionCount; ++i) {
-                if (std::strcmp(available[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) {
+                if (options.depthEnabled &&
+                    std::strcmp(available[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) {
                     runtimeOffersDepth = true;
-                    break;
+                } else if (options.preferCylinderHud &&
+                           std::strcmp(available[i].extensionName,
+                                       XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
+                    runtimeOffersCylinder = true;
                 }
             }
         }
     }
 
-    std::array<const char*, 2> extensions{XR_KHR_D3D12_ENABLE_EXTENSION_NAME, nullptr};
+    std::array<const char*, 3> extensions{XR_KHR_D3D12_ENABLE_EXTENSION_NAME, nullptr, nullptr};
     std::uint32_t enabledCount = 1;
     if (runtimeOffersDepth) {
         extensions[enabledCount++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
+    }
+    if (runtimeOffersCylinder) {
+        extensions[enabledCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
     }
 
     XrInstanceCreateInfo instanceInfo{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -48,17 +57,39 @@ bool XrSession::Impl::Open() {
     instanceInfo.enabledExtensionNames = extensions.data();
     XrResult createResult = xrCreateInstance(&instanceInfo, &instance);
     if (createResult == XR_ERROR_EXTENSION_NOT_PRESENT && enabledCount > 1) {
-        runtimeOffersDepth = false;
-        instanceInfo.enabledExtensionCount = 1;
-        createResult = xrCreateInstance(&instanceInfo, &instance);
+        // Retry with depth-only first if cylinder was rejected, then core D3D12 only.
+        if (runtimeOffersCylinder && runtimeOffersDepth) {
+            runtimeOffersCylinder = false;
+            extensions[1] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
+            instanceInfo.enabledExtensionCount = 2;
+            createResult = xrCreateInstance(&instanceInfo, &instance);
+        }
+        if (createResult == XR_ERROR_EXTENSION_NOT_PRESENT) {
+            runtimeOffersDepth = false;
+            runtimeOffersCylinder = false;
+            instanceInfo.enabledExtensionCount = 1;
+            createResult = xrCreateInstance(&instanceInfo, &instance);
+        }
     }
     if (!CheckXr(createResult, "xrCreateInstance")) {
         return false;
     }
     depthExtensionEnabled = runtimeOffersDepth;
-    Log(depthExtensionEnabled
-            ? "OpenXR enabled XR_KHR_composition_layer_depth for hardware reprojection/SSW."
-            : "OpenXR runtime does not advertise XR_KHR_composition_layer_depth; using color-only submission.");
+    cylinderExtensionEnabled = runtimeOffersCylinder;
+    if (!options.depthEnabled) {
+        Log("OpenXR depth layer disabled by user option (--vr-no-depth / DWORIGINSVR_DEPTH=off); using color-only submission.");
+    } else {
+        Log(depthExtensionEnabled
+                ? "OpenXR enabled XR_KHR_composition_layer_depth for hardware reprojection/SSW."
+                : "OpenXR runtime does not advertise XR_KHR_composition_layer_depth; using color-only submission.");
+    }
+    if (!options.preferCylinderHud) {
+        Log("OpenXR native cylinder HUD disabled by user option (--vr-hud-shader / DWORIGINSVR_HUD_LAYER=shader); using shader HUD composite.");
+    } else {
+        Log(cylinderExtensionEnabled
+                ? "OpenXR enabled XR_KHR_composition_layer_cylinder for single-pass native 4:3 curved HUD."
+                : "OpenXR runtime does not advertise XR_KHR_composition_layer_cylinder; using shader curved HUD composite.");
+    }
     XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
     if (CheckXr(xrGetInstanceProperties(instance, &runtime), "xrGetInstanceProperties")) {
         char message[XR_MAX_RUNTIME_NAME_SIZE + 80]{};
@@ -198,6 +229,8 @@ void XrSession::Impl::Close() {
     }
     systemId = XR_NULL_SYSTEM_ID;
     depthExtensionEnabled = false;
+    cylinderExtensionEnabled = false;
+    hudSwapchainFailed = false;
     running = false;
     reopen = false;
     spaceChange.reset();
@@ -405,7 +438,7 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
     std::array<XrCompositionLayerDepthInfoKHR, 2> depthInfos;
     depthInfos.fill(XrCompositionLayerDepthInfoKHR{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
+    std::array<const XrCompositionLayerBaseHeader*, 3> layers{};
     std::uint32_t layerCount = 0;
     bool submittedDepth = false;
 
@@ -438,6 +471,9 @@ bool XrSession::Impl::FinishFrame(const StereoPair* pair, const XrCompositionLay
         projection.viewCount = static_cast<std::uint32_t>(views.size());
         projection.views = views.data();
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+        if (pair->hasHudCylinder && cylinderExtensionEnabled && hudSwapchain.handle != XR_NULL_HANDLE) {
+            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&pair->hudCylinder);
+        }
     }
     if (quad && !reopen) {
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(quad);
@@ -481,12 +517,14 @@ XrSession::~XrSession() {
 }
 
 bool XrSession::Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format,
-                          std::uint32_t width, std::uint32_t height) {
+                          std::uint32_t width, std::uint32_t height, const XrSessionOptions& options) {
     constexpr auto maxExtent = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
     if (!device || !queue || width == 0 || width > maxExtent || height == 0 || height > maxExtent) {
         return false;
     }
-    if (!impl_ || impl_->device.Get() != device || impl_->queue.Get() != queue) {
+    if (!impl_ || impl_->device.Get() != device || impl_->queue.Get() != queue ||
+        impl_->options.depthEnabled != options.depthEnabled ||
+        impl_->options.preferCylinderHud != options.preferCylinderHud) {
         Reset();
         ComPtr<ID3D12Device> queueDevice;
         if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -500,6 +538,7 @@ bool XrSession::Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_
         impl_->format = format;
         impl_->width = width;
         impl_->height = height;
+        impl_->options = options;
     } else if (impl_->format != format || impl_->width != width || impl_->height != height) {
         impl_->UpdateSourceFormat(format, width, height);
     }

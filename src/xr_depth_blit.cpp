@@ -1,6 +1,7 @@
 #include "xr_depth_blit.hpp"
 
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <d3dcompiler.h>
 
@@ -327,6 +328,7 @@ bool XrDepthBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
                            (srcDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
     ID3D12Resource* sampledResource = source;
     if (!directSrv) {
+        stereo_perf::depthStagedSamples.Add();
         sampledResource = staging_[commandSlot].Prepare(device_.Get(), nodeMask_, srcDesc, storageFormat,
                                                        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
         if (!sampledResource) return false;
@@ -343,9 +345,12 @@ bool XrDepthBlit::Record(ID3D12GraphicsCommandList* commands, UINT commandSlot,
         afterCopy[barrierCount++] = TransitionDepth(sampledResource, D3D12_RESOURCE_STATE_COPY_DEST,
                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         commands->ResourceBarrier(barrierCount, afterCopy.data());
-    } else if ((sourceState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0) {
-        const auto toSrv = TransitionDepth(source, sourceState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        commands->ResourceBarrier(1, &toSrv);
+    } else {
+        stereo_perf::depthDirectSamples.Add();
+        if ((sourceState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0) {
+            const auto toSrv = TransitionDepth(source, sourceState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            commands->ResourceBarrier(1, &toSrv);
+        }
     }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};

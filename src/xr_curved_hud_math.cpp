@@ -289,4 +289,72 @@ bool EvaluateCurvedHudPoint(const CurvedHudConstants& constants, float u, float 
     return std::isfinite(outNdc[0]) && std::isfinite(outNdc[1]) && std::isfinite(outNdc[2]);
 }
 
+bool BuildNativeCylinderHudGeometry(const XrPosef& anchor, const std::array<XrView, 2>& views,
+                                    const CurvedHudParams& params,
+                                    NativeCylinderHudGeometry& out) noexcept {
+    if (!std::isfinite(params.distanceMeters) || params.distanceMeters <= 0.1f ||
+        !std::isfinite(params.arcWidthMeters) || params.arcWidthMeters <= 0.1f ||
+        !std::isfinite(params.heightMeters) || params.heightMeters <= 0.1f ||
+        !std::isfinite(params.cylinderRadiusMeters) || params.cylinderRadiusMeters <= 0.2f) {
+        return false;
+    }
+    const float centralAngle = params.arcWidthMeters / params.cylinderRadiusMeters;
+    constexpr float kPi = std::numbers::pi_v<float>;
+    if (!std::isfinite(centralAngle) || centralAngle <= 0.0f || centralAngle >= kPi) {
+        return false;
+    }
+    const float aspectRatio = params.arcWidthMeters / params.heightMeters;
+    if (!std::isfinite(aspectRatio) || aspectRatio <= 0.0f) {
+        return false;
+    }
+    if (!FiniteVec3(views[0].pose.position) || !FiniteVec3(views[1].pose.position)) {
+        return false;
+    }
+
+    const XrPosef leveledAnchor = LevelXrAnchorPose(anchor);
+    const float qy = leveledAnchor.orientation.y;
+    const float qw = leveledAnchor.orientation.w;
+    const float fx = -2.0f * qw * qy;
+    const float fz = -(1.0f - 2.0f * qy * qy);
+
+    const float midX = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
+    const float midY = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
+    const float midZ = 0.5f * (views[0].pose.position.z + views[1].pose.position.z);
+    // In XR_KHR_composition_layer_cylinder, the image center (u=0.5) lies at
+    // local (0, 0, -radius) = pose.position + forward * radius. Offset the axis
+    // along forward by (distance - radius) so the front center sits at distance.
+    const float axisOffset = params.distanceMeters - params.cylinderRadiusMeters;
+    out.pose.orientation = leveledAnchor.orientation;
+    out.pose.position = {
+        midX + fx * axisOffset,
+        midY,
+        midZ + fz * axisOffset,
+    };
+    out.radius = params.cylinderRadiusMeters;
+    out.centralAngle = centralAngle;
+    out.aspectRatio = aspectRatio;
+    return std::isfinite(out.pose.position.x) && std::isfinite(out.pose.position.y) &&
+           std::isfinite(out.pose.position.z);
+}
+
+XrExtent2Di ComputeHudCylinderSwapchainExtent(std::uint32_t hudWidth, std::uint32_t hudHeight,
+                                              std::uint32_t maxWidth, std::uint32_t maxHeight) noexcept {
+    if (hudWidth == 0 || hudHeight == 0 || maxWidth == 0 || maxHeight == 0) {
+        return {};
+    }
+    std::uint32_t outW = hudWidth;
+    std::uint32_t outH = hudHeight;
+    if (outW > maxWidth || outH > maxHeight) {
+        const double scaleW = static_cast<double>(maxWidth) / static_cast<double>(outW);
+        const double scaleH = static_cast<double>(maxHeight) / static_cast<double>(outH);
+        const double scale = std::min(scaleW, scaleH);
+        outW = std::max(2u, static_cast<std::uint32_t>(std::lround(static_cast<double>(outW) * scale)));
+        outH = std::max(2u, static_cast<std::uint32_t>(std::lround(static_cast<double>(outH) * scale)));
+        // Keep even dimensions for clean hardware filtering/compression.
+        if (outW > 2u && (outW & 1u) != 0u) outW -= 1u;
+        if (outH > 2u && (outH & 1u) != 0u) outH -= 1u;
+    }
+    return {static_cast<std::int32_t>(outW), static_cast<std::int32_t>(outH)};
+}
+
 }  // namespace dwvr

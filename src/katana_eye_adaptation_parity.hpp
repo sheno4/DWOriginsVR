@@ -212,4 +212,37 @@ private:
     bool valid_{};
 };
 
+// Tracks static-shadow cache invalidation when directional sun shadow maps are
+// shared across stereo eyes. While Right Eye skips WorldShadowUpdate, Left Eye
+// keeps Katana's native cross-frame static shadow cache warm (dirty=0). If any
+// non-standard scene falls back to per-eye shadows on Right Eye, both Right Eye
+// and the following Left Eye frame perform a one-shot resync before returning
+// to cached static shadows.
+struct StereoStaticShadowCacheState {
+    bool forceLeftResetNextFrame{};
+
+    bool ShouldInvalidateStaticCache(bool sharedShadowsEnabled, bool isRightEye) noexcept {
+        if (!sharedShadowsEnabled) {
+            forceLeftResetNextFrame = false;
+            return true;
+        }
+        if (isRightEye) {
+            forceLeftResetNextFrame = true;
+            return true;
+        }
+        if (forceLeftResetNextFrame) {
+            forceLeftResetNextFrame = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool ShouldIsolateWorldShadowKey(bool sharedShadowsEnabled, bool isRightEye) const noexcept {
+        if (!sharedShadowsEnabled) {
+            return true;
+        }
+        return isRightEye || forceLeftResetNextFrame;
+    }
+};
+
 }  // namespace dwvr

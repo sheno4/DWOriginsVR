@@ -299,6 +299,7 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             recording.worldDepthStackIndex = -1;
             recording.worldDepthColorSurface = nullptr;
             recording.worldDepthSurface = nullptr;
+            TryActivateRightSharedShadowWrapper(recording);
         }
     }
 }

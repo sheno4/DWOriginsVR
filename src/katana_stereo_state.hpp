@@ -81,6 +81,11 @@ struct Recording {
     bool rightEyeUsingPrimaryEa2{};
     bool rightEyeSkipEa2Compute{};
     bool primaryLensFirstExec{};
+    const void* leftShadowWrapper{};
+    const void* leftShadowRenderer{};
+    const void* leftTertiaryShadowRenderer{};
+    const void* savedRightShadowWrapper{};
+    bool rightShadowShared{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
@@ -285,6 +290,8 @@ inline bool IsGraphNodeClass(const void* record, const void* instance, std::uint
 std::span<const Site> GetKatanaStockStereoPassSites() noexcept;
 std::span<const Site> GetKatanaStereoSkySites() noexcept;
 std::span<const Site> GetKatanaStereoShadowFxSites() noexcept;
+void TryActivateRightSharedShadowWrapper(Recording& work) noexcept;
+void RestoreRightShadowWrapper(Recording& work) noexcept;
 std::span<const Site> GetKatanaStereoExposureFxSites() noexcept;
 std::span<const Site> GetKatanaStereoWaterFxSites() noexcept;
 

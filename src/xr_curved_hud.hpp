@@ -16,6 +16,25 @@ struct CurvedHudParams {
     float cylinderRadiusMeters{2.65f};  // Gentle inward wrap (~0.51 m at left/right edges)
 };
 
+struct NativeCylinderHudGeometry {
+    XrPosef pose{};
+    float radius{};
+    float centralAngle{};
+    float aspectRatio{};
+};
+
+// Computes exact OpenXR XR_KHR_composition_layer_cylinder parameters matching
+// the world-locked curved 4:3 HUD mesh (BuildCurvedHudConstants) point-for-point.
+bool BuildNativeCylinderHudGeometry(const XrPosef& anchor, const std::array<XrView, 2>& views,
+                                    const CurvedHudParams& params,
+                                    NativeCylinderHudGeometry& out) noexcept;
+
+// Computes the swapchain extent for the native OpenXR cylinder HUD layer,
+// preserving aspect ratio and keeping 1:1 resolution up to maxWidth x maxHeight.
+XrExtent2Di ComputeHudCylinderSwapchainExtent(std::uint32_t hudWidth, std::uint32_t hudHeight,
+                                              std::uint32_t maxWidth = 2560u,
+                                              std::uint32_t maxHeight = 2160u) noexcept;
+
 struct FullscreenHudFade {
     std::array<float, 3> premulSrgb{};  // Premultiplied sRGB fade color (0 for black; a for white)
     float alpha{};                       // [0, 1] uniform fullscreen fade coverage
@@ -96,11 +115,29 @@ public:
                 ID3D12Resource* depthDestination = nullptr,
                 float depthNearZ = 0.05f, float depthFarZ = 100.0f);
 
+    // Applies ONLY the vertex-culled full-FOV fade pass onto `destination`
+    // (0 pixels rasterized when no fullscreen fade is active). Used per eye
+    // when the curved HUD itself is submitted via XR_KHR_composition_layer_cylinder.
+    bool RecordFullFovFadeOnly(ID3D12GraphicsCommandList* commands, UINT commandSlot,
+                               ID3D12Resource* destination,
+                               ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                               ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState);
+
+    // Resolves the dual-background (black/gray) #334 HUD pair ONCE per frame
+    // into a premultiplied RGBA cylinder swapchain texture (with any uniform
+    // fullscreen fade factored out). Uses a disjoint descriptor slot so it can
+    // share the same command list with RecordFullFovFadeOnly on `commandSlot`.
+    bool RecordMatteResolve(ID3D12GraphicsCommandList* commands, UINT commandSlot,
+                            ID3D12Resource* hudDestination,
+                            ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                            ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState);
+
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> fadePipeline_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> matteResolvePipeline_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> depthStampPipeline_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap_;

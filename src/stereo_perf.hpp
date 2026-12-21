@@ -15,7 +15,9 @@ struct Counter {
 };
 
 inline Counter allocations, acquisitions, signals, published, superseded, accepted;
-inline Counter directSamples, stagedSamples, slotsBusy, colorTimeouts, depthTimeouts;
+inline Counter directSamples, stagedSamples, depthDirectSamples, depthStagedSamples;
+inline Counter hudCylinderFrames, hudShaderFrames, shadowsShared, shadowsPerEye, xrBatchedSubmits;
+inline Counter slotsBusy, colorTimeouts, depthTimeouts;
 inline Counter waitFrameNs, waitImageNs, endFrameNs;
 
 template<class Call>

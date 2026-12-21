@@ -266,13 +266,14 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
     nextNativeHealthLog_ = now + std::chrono::seconds(10);
     const auto viewStats = GetKatanaNativeViewStats();
     const auto dlssStats = GetKatanaDlssStats();
-    char message[1024]{};
+    char message[1280]{};
     sprintf_s(message,
               "Katana stereo health (total): submitted=%llu depth=%llu missedHandoff=%llu missedColor=%llu hudHeld=%llu "
               "menuFallback=%llu jobsReady=%llu unculled=%llu jobsMissed=%llu monoSkipped=%llu pkgMissing=%llu "
               "dlss=%llu/%llu dlssgOff=%u tokenFix=%llu extentFix=%llu resets=%llu/%llu jitterReuse=%llu "
               "published=%llu superseded=%llu accepted=%llu alloc/acquire=%llu/%llu signals=%llu "
-              "sampleDirect/staged=%llu/%llu slotsBusy=%llu timeoutColor/depth=%llu/%llu "
+              "sampleDirect/staged=%llu/%llu depthDirect/staged=%llu/%llu hud(cyl/shader)=%llu/%llu "
+              "shadow(shared/perEye)=%llu/%llu xrBatch=%llu slotsBusy=%llu timeoutColor/depth=%llu/%llu "
               "xrUs(waitFrame/waitImage/endFrame)=%llu/%llu/%llu.",
               nativeSubmitted_, nativeDepthSubmitted_, nativeMissedHandoff_, nativeMissedColor_, nativeHudHeld_,
               stereoFallbacksToMenu_, viewStats.pairsReady, viewStats.pairsUnculled,
@@ -282,7 +283,11 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
               dlssStats.extentCorrections, dlssStats.resets[0], dlssStats.resets[1], dlssStats.jitterReuses,
               stereo_perf::published.Read(), stereo_perf::superseded.Read(), stereo_perf::accepted.Read(),
               stereo_perf::allocations.Read(), stereo_perf::acquisitions.Read(), stereo_perf::signals.Read(),
-              stereo_perf::directSamples.Read(), stereo_perf::stagedSamples.Read(), stereo_perf::slotsBusy.Read(),
+              stereo_perf::directSamples.Read(), stereo_perf::stagedSamples.Read(),
+              stereo_perf::depthDirectSamples.Read(), stereo_perf::depthStagedSamples.Read(),
+              stereo_perf::hudCylinderFrames.Read(), stereo_perf::hudShaderFrames.Read(),
+              stereo_perf::shadowsShared.Read(), stereo_perf::shadowsPerEye.Read(),
+              stereo_perf::xrBatchedSubmits.Read(), stereo_perf::slotsBusy.Read(),
               stereo_perf::colorTimeouts.Read(), stereo_perf::depthTimeouts.Read(),
               stereo_perf::waitFrameNs.Read() / 1000, stereo_perf::waitImageNs.Read() / 1000,
               stereo_perf::endFrameNs.Read() / 1000);

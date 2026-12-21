@@ -12,6 +12,7 @@
 #include <openxr/openxr_platform.h>
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cwctype>
 #include <string>
@@ -242,6 +243,48 @@ OpenXrProbeStatus ProbeOpenXrHmd() noexcept {
 }
 #endif
 
+bool ParseBoolToggleValue(std::wstring_view value, bool& outEnabled) {
+    const auto lowered = ToLowerAsciiWide(TrimWide(value));
+    if (lowered.empty()) {
+        return false;
+    }
+    if (lowered == L"on" || lowered == L"1" || lowered == L"true" ||
+        lowered == L"yes" || lowered == L"enable" || lowered == L"enabled") {
+        outEnabled = true;
+        return true;
+    }
+    if (lowered == L"off" || lowered == L"0" || lowered == L"false" ||
+        lowered == L"no" || lowered == L"disable" || lowered == L"disabled") {
+        outEnabled = false;
+        return true;
+    }
+    return false;
+}
+
+bool ParseHudLayerModeValue(std::wstring_view value, VrHudLayerMode& outMode) {
+    const auto lowered = ToLowerAsciiWide(TrimWide(value));
+    if (lowered.empty()) {
+        return false;
+    }
+    if (lowered == L"auto" || lowered == L"default") {
+        outMode = VrHudLayerMode::Auto;
+        return true;
+    }
+    if (lowered == L"cylinder" || lowered == L"native" || lowered == L"layer") {
+        outMode = VrHudLayerMode::Cylinder;
+        return true;
+    }
+    if (lowered == L"shader" || lowered == L"inline" || lowered == L"composite") {
+        outMode = VrHudLayerMode::Shader;
+        return true;
+    }
+    return false;
+}
+
+std::atomic<bool> gDepthEnabled{true};
+std::atomic<int> gHudLayerMode{static_cast<int>(VrHudLayerMode::Auto)};
+std::atomic<bool> gSharedShadowsEnabled{true};
+
 }  // namespace
 
 bool ParseVrLaunchModeValue(std::wstring_view value, VrLaunchMode& outMode) {
@@ -310,6 +353,56 @@ ResolvedVrLaunchMode ResolveVrLaunchMode(std::wstring_view commandLine,
     return {VrLaunchMode::Auto, VrLaunchModeSource::Default};
 }
 
+VrRuntimeOptions ResolveVrRuntimeOptions(std::wstring_view commandLine,
+                                         std::wstring_view depthEnv,
+                                         std::wstring_view hudLayerEnv,
+                                         std::wstring_view sharedShadowsEnv) {
+    VrRuntimeOptions opts{};
+    bool parsedBool{};
+    if (ParseBoolToggleValue(depthEnv, parsedBool)) {
+        opts.depthEnabled = parsedBool;
+    }
+    VrHudLayerMode parsedHud{};
+    if (ParseHudLayerModeValue(hudLayerEnv, parsedHud)) {
+        opts.hudLayerMode = parsedHud;
+    }
+    if (ParseBoolToggleValue(sharedShadowsEnv, parsedBool)) {
+        opts.sharedShadowsEnabled = parsedBool;
+    }
+
+    const auto tokens = TokenizeCommandLine(commandLine);
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        const auto arg = ToLowerAsciiWide(tokens[i]);
+        if (arg == L"--vr-no-depth" || arg == L"-vr-no-depth" || arg == L"--no-vr-depth") {
+            opts.depthEnabled = false;
+        } else if (arg == L"--vr-depth" || arg == L"-vr-depth") {
+            opts.depthEnabled = true;
+        } else if (arg.starts_with(L"--vr-depth=")) {
+            if (ParseBoolToggleValue(std::wstring_view{arg}.substr(11), parsedBool)) {
+                opts.depthEnabled = parsedBool;
+            }
+        } else if (arg == L"--vr-hud-shader" || arg == L"-vr-hud-shader") {
+            opts.hudLayerMode = VrHudLayerMode::Shader;
+        } else if (arg == L"--vr-hud-cylinder" || arg == L"-vr-hud-cylinder") {
+            opts.hudLayerMode = VrHudLayerMode::Cylinder;
+        } else if (arg.starts_with(L"--vr-hud-layer=")) {
+            if (ParseHudLayerModeValue(std::wstring_view{arg}.substr(15), parsedHud)) {
+                opts.hudLayerMode = parsedHud;
+            }
+        } else if (arg == L"--vr-per-eye-shadows" || arg == L"-vr-per-eye-shadows" ||
+                   arg == L"--vr-no-shared-shadows") {
+            opts.sharedShadowsEnabled = false;
+        } else if (arg == L"--vr-shared-shadows" || arg == L"-vr-shared-shadows") {
+            opts.sharedShadowsEnabled = true;
+        } else if (arg.starts_with(L"--vr-shared-shadows=")) {
+            if (ParseBoolToggleValue(std::wstring_view{arg}.substr(20), parsedBool)) {
+                opts.sharedShadowsEnabled = parsedBool;
+            }
+        }
+    }
+    return opts;
+}
+
 bool IsSteamVrRuntimePath(std::wstring_view runtimeJsonPath) {
     const auto lowered = ToLowerAsciiWide(runtimeJsonPath);
     return lowered.find(L"steamxr") != std::wstring::npos ||
@@ -367,6 +460,33 @@ VrLaunchDecision EvaluateVrLaunchOnStartup() {
     }
     return DecideVrActivation(resolved, probe);
 #endif
+}
+
+VrRuntimeOptions EvaluateVrRuntimeOptions() {
+#ifdef DWORIGINSVR_LAUNCH_MODE_PURE_ONLY
+    return {};
+#else
+    const wchar_t* rawCmd = GetCommandLineW();
+    const std::wstring_view cmd = rawCmd ? std::wstring_view{rawCmd} : std::wstring_view{};
+    const auto depthEnv = ReadEnvironmentVar(L"DWORIGINSVR_DEPTH");
+    const auto hudEnv = ReadEnvironmentVar(L"DWORIGINSVR_HUD_LAYER");
+    const auto shadowsEnv = ReadEnvironmentVar(L"DWORIGINSVR_SHARED_SHADOWS");
+    return ResolveVrRuntimeOptions(cmd, depthEnv, hudEnv, shadowsEnv);
+#endif
+}
+
+const VrRuntimeOptions& ActiveVrRuntimeOptions() noexcept {
+    thread_local VrRuntimeOptions snapshot{};
+    snapshot.depthEnabled = gDepthEnabled.load(std::memory_order_relaxed);
+    snapshot.hudLayerMode = static_cast<VrHudLayerMode>(gHudLayerMode.load(std::memory_order_relaxed));
+    snapshot.sharedShadowsEnabled = gSharedShadowsEnabled.load(std::memory_order_relaxed);
+    return snapshot;
+}
+
+void SetActiveVrRuntimeOptions(const VrRuntimeOptions& options) noexcept {
+    gDepthEnabled.store(options.depthEnabled, std::memory_order_relaxed);
+    gHudLayerMode.store(static_cast<int>(options.hudLayerMode), std::memory_order_relaxed);
+    gSharedShadowsEnabled.store(options.sharedShadowsEnabled, std::memory_order_relaxed);
 }
 
 }  // namespace dwvr

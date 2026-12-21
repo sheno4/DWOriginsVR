@@ -49,14 +49,20 @@ void XrSession::Impl::RecordDirectCopy(ID3D12GraphicsCommandList* commands,
     commands->ResourceBarrier(count, transitions.data());
 }
 
-bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination,
-                                ID3D12Resource* depthDestination, ID3D12Resource* source,
-                                D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
-                                const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw,
-                                const DepthDrawArgs* depthDraw, bool* outDepthCopied) {
-    if (outDepthCopied) {
-        *outDepthCopied = false;
-    }
+bool XrSession::Impl::RecordEyeList(CopyCommands& commands, ID3D12Resource* destination,
+                                    ID3D12Resource* depthDestination, ID3D12Resource* source,
+                                    D3D12_RESOURCE_STATES sourceState, const XrBlitUvRect& uvRect,
+                                    const HudDrawArgs* hudDraw, bool hudFadeOnly,
+                                    ID3D12Resource* hudCylinderDestination,
+                                    const DepthDrawArgs* depthDraw, bool* outDepthCopied,
+                                    ID3D12Resource** outRetainedDepth,
+                                    ID3D12Resource** outRetainedHudBlack,
+                                    ID3D12Resource** outRetainedHudGray) {
+    if (outDepthCopied) *outDepthCopied = false;
+    if (outRetainedDepth) *outRetainedDepth = nullptr;
+    if (outRetainedHudBlack) *outRetainedHudBlack = nullptr;
+    if (outRetainedHudGray) *outRetainedHudGray = nullptr;
+
     if (!CheckD3D(commands.allocator->Reset(), "ID3D12CommandAllocator::Reset") ||
         !CheckD3D(commands.list->Reset(commands.allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) {
         reopen = true;
@@ -66,13 +72,12 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     const auto commandSlot = static_cast<UINT>(&commands - copies.data());
     const auto sourceDesc = source->GetDesc();
     const bool needsCrop = !IsIdentityUvRect(uvRect);
-    // Validation also accepts BGRA eyes for an RGBA session (and vice
-    // versa). Only a typed blit can convert between those channel orders.
     if (directCopyCompatible && !needsCrop && TypelessFormat(sourceDesc.Format) == TypelessFormat(submissionFormat) &&
         HasCopyDimensions(destination->GetDesc(), static_cast<std::uint32_t>(sourceDesc.Width), sourceDesc.Height)) {
         RecordDirectCopy(commands.list.Get(), destination, source, sourceState);
     } else {
         if (!blit.Record(commands.list.Get(), commandSlot, destination, source, sourceState, uvRect)) {
+            commands.list->Close();
             reopen = true;
             return false;
         }
@@ -91,34 +96,279 @@ bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destinat
     ID3D12Resource* retainedHudBlack = nullptr;
     ID3D12Resource* retainedHudGray = nullptr;
     if (hudDraw && hudDraw->blackResource && hudDraw->grayResource) {
-        const CurvedHudParams hudParams{};
-        if (curvedHud.Record(commands.list.Get(), commandSlot, destination,
-                             hudDraw->blackResource, hudDraw->blackState,
-                             hudDraw->grayResource, hudDraw->grayState,
-                             hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex, hudParams,
-                             depthCopied ? depthDestination : nullptr,
-                             depthCopied ? depthDraw->nearZ : 0.05f,
-                             depthCopied ? depthDraw->farZ : 100.0f)) {
-            retainedHudBlack = hudDraw->blackResource;
-            retainedHudGray = hudDraw->grayResource;
-            if (!loggedCurvedHud) {
-                loggedCurvedHud = true;
-                const auto hudDesc = hudDraw->blackResource->GetDesc();
-                char msg[224]{};
-                std::snprintf(msg, sizeof(msg),
-                              "OpenXR compositing dual-matted 4:3 curved 3D HUD (%llux%u, dist=%.2fm, arc=%.2fx%.2fm, R=%.2fm).",
-                              static_cast<unsigned long long>(hudDesc.Width), hudDesc.Height,
-                              static_cast<double>(hudParams.distanceMeters),
-                              static_cast<double>(hudParams.arcWidthMeters),
-                              static_cast<double>(hudParams.heightMeters),
-                              static_cast<double>(hudParams.cylinderRadiusMeters));
-                Log(msg);
+        if (hudFadeOnly) {
+            if (curvedHud.RecordFullFovFadeOnly(commands.list.Get(), commandSlot, destination,
+                                                hudDraw->blackResource, hudDraw->blackState,
+                                                hudDraw->grayResource, hudDraw->grayState)) {
+                retainedHudBlack = hudDraw->blackResource;
+                retainedHudGray = hudDraw->grayResource;
+            }
+            if (hudCylinderDestination) {
+                if (!curvedHud.RecordMatteResolve(commands.list.Get(), commandSlot, hudCylinderDestination,
+                                                  hudDraw->blackResource, hudDraw->blackState,
+                                                  hudDraw->grayResource, hudDraw->grayState)) {
+                    commands.list->Close();
+                    return false;
+                }
+                retainedHudBlack = hudDraw->blackResource;
+                retainedHudGray = hudDraw->grayResource;
+                if (!loggedCylinderHud) {
+                    loggedCylinderHud = true;
+                    const CurvedHudParams hudParams{};
+                    const auto hudSrcDesc = hudDraw->blackResource->GetDesc();
+                    const auto hudDstDesc = hudCylinderDestination->GetDesc();
+                    char msg[240]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "OpenXR submitting native 4:3 cylinder HUD layer (%llux%u -> %llux%u, dist=%.2fm, arc=%.2fx%.2fm, R=%.2fm).",
+                                  static_cast<unsigned long long>(hudSrcDesc.Width), hudSrcDesc.Height,
+                                  static_cast<unsigned long long>(hudDstDesc.Width), hudDstDesc.Height,
+                                  static_cast<double>(hudParams.distanceMeters),
+                                  static_cast<double>(hudParams.arcWidthMeters),
+                                  static_cast<double>(hudParams.heightMeters),
+                                  static_cast<double>(hudParams.cylinderRadiusMeters));
+                    Log(msg);
+                }
+            }
+        } else {
+            const CurvedHudParams hudParams{};
+            if (curvedHud.Record(commands.list.Get(), commandSlot, destination,
+                                 hudDraw->blackResource, hudDraw->blackState,
+                                 hudDraw->grayResource, hudDraw->grayState,
+                                 hudDraw->anchor, hudDraw->views, hudDraw->eyeIndex, hudParams,
+                                 depthCopied ? depthDestination : nullptr,
+                                 depthCopied ? depthDraw->nearZ : 0.05f,
+                                 depthCopied ? depthDraw->farZ : 100.0f)) {
+                retainedHudBlack = hudDraw->blackResource;
+                retainedHudGray = hudDraw->grayResource;
+                if (!loggedCurvedHud) {
+                    loggedCurvedHud = true;
+                    const auto hudDesc = hudDraw->blackResource->GetDesc();
+                    char msg[224]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "OpenXR compositing dual-matted 4:3 curved 3D HUD (%llux%u, dist=%.2fm, arc=%.2fx%.2fm, R=%.2fm).",
+                                  static_cast<unsigned long long>(hudDesc.Width), hudDesc.Height,
+                                  static_cast<double>(hudParams.distanceMeters),
+                                  static_cast<double>(hudParams.arcWidthMeters),
+                                  static_cast<double>(hudParams.heightMeters),
+                                  static_cast<double>(hudParams.cylinderRadiusMeters));
+                    Log(msg);
+                }
             }
         }
     }
 
     if (!CheckD3D(commands.list->Close(), "ID3D12GraphicsCommandList::Close")) {
         reopen = true;
+        return false;
+    }
+    if (outDepthCopied) *outDepthCopied = depthCopied;
+    if (outRetainedDepth) *outRetainedDepth = retainedDepth;
+    if (outRetainedHudBlack) *outRetainedHudBlack = retainedHudBlack;
+    if (outRetainedHudGray) *outRetainedHudGray = retainedHudGray;
+    return true;
+}
+
+bool XrSession::Impl::CopyStereoPairBatched(std::array<CopyCommands*, 2> commands, StereoPair& pair,
+                                            const std::array<EyeRenderSource, 2>& sources,
+                                            const std::array<XrBlitUvRect, 2>& uvs,
+                                            const std::array<HudDrawArgs, 2>* hudDraws,
+                                            bool useCylinderHud,
+                                            const std::array<DepthDrawArgs, 2>* depthDraws,
+                                            std::array<bool, 2>& outDepthCopied,
+                                            bool& outHudCylinderWritten) {
+    outDepthCopied = {false, false};
+    outHudCylinderWritten = false;
+    if (!commands[0] || !commands[1]) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto desc = sources[i].resource->GetDesc();
+        if (!HasAcceptedEyeDimensions(desc, pair.eyes[i].extent, width, height) ||
+            !CompatibleColorFormat(desc.Format, format)) {
+            if (!warnedSource) {
+                Log("Skipped an OpenXR frame because its source size or format has no compatible transfer path.");
+                warnedSource = true;
+            }
+            return false;
+        }
+    }
+
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = std::clamp(frameState.predictedDisplayPeriod / 2, XrDuration{0}, kMaxImageWait);
+
+    const auto acquireAndWait = [&](Swapchain& sc, const char* acquireOp, const char* waitOp,
+                                    stereo_perf::Counter* timeoutCounter) -> bool {
+        if (!sc.acquired) {
+            XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            std::uint32_t index{};
+            if (!CheckSession(xrAcquireSwapchainImage(sc.handle, &acquire, &index), acquireOp)) {
+                return false;
+            }
+            sc.acquired = index;
+        }
+        const auto waitResult = stereo_perf::Timed(stereo_perf::waitImageNs, [&] {
+            return xrWaitSwapchainImage(sc.handle, &wait);
+        });
+        if (waitResult == XR_TIMEOUT_EXPIRED) {
+            if (timeoutCounter) timeoutCounter->Add();
+            return false;
+        }
+        if (!CheckSession(waitResult, waitOp)) {
+            reopen = true;
+            return false;
+        }
+        return true;
+    };
+    const auto releaseSwapchain = [&](Swapchain& sc, const char* op) -> bool {
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        const bool ok = CheckSession(xrReleaseSwapchainImage(sc.handle, &release), op);
+        sc.acquired.reset();
+        return ok;
+    };
+
+    std::array<bool, 2> colorWaited{false, false};
+    std::array<bool, 2> depthWaited{false, false};
+    bool hudWaited = false;
+    std::array<ID3D12Resource*, 2> colorTargets{};
+    std::array<ID3D12Resource*, 2> depthTargets{};
+    ID3D12Resource* hudTarget = nullptr;
+
+    const auto releaseAllWaited = [&](bool releaseCommandSources = false) -> bool {
+        if (releaseCommandSources) {
+            commands[0]->ReleaseSources();
+            commands[1]->ReleaseSources();
+        }
+        bool ok = true;
+        if (hudWaited) {
+            ok = releaseSwapchain(hudSwapchain, "xrReleaseSwapchainImage(hud)") && ok;
+            hudWaited = false;
+        }
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (depthWaited[i]) {
+                if (!releaseSwapchain(pair.depthEyes[i], "xrReleaseSwapchainImage(depth)")) {
+                    outDepthCopied[i] = false;
+                }
+                depthWaited[i] = false;
+            }
+            if (colorWaited[i]) {
+                if (!releaseSwapchain(pair.eyes[i], "xrReleaseSwapchainImage")) {
+                    reopen = true;
+                    ok = false;
+                }
+                colorWaited[i] = false;
+            }
+        }
+        return ok;
+    };
+
+    // Acquire and wait all required swapchains before recording or submitting GPU work.
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (!acquireAndWait(pair.eyes[i], "xrAcquireSwapchainImage", "xrWaitSwapchainImage",
+                            &stereo_perf::colorTimeouts)) {
+            releaseAllWaited(true);
+            return false;
+        }
+        colorWaited[i] = true;
+        const auto idx = *pair.eyes[i].acquired;
+        if (idx >= pair.eyes[i].images.size()) {
+            Log("The OpenXR runtime acquired an unknown swapchain image index.");
+            reopen = true;
+            releaseAllWaited(true);
+            return false;
+        }
+        colorTargets[i] = pair.eyes[i].images[idx].texture;
+
+        if (depthDraws && pair.depthEyes[i].handle != XR_NULL_HANDLE && (*depthDraws)[i].resource) {
+            if (acquireAndWait(pair.depthEyes[i], "xrAcquireSwapchainImage(depth)",
+                               "xrWaitSwapchainImage(depth)", &stereo_perf::depthTimeouts)) {
+                depthWaited[i] = true;
+                const auto dIdx = *pair.depthEyes[i].acquired;
+                if (dIdx < pair.depthEyes[i].images.size()) {
+                    depthTargets[i] = pair.depthEyes[i].images[dIdx].texture;
+                }
+            }
+        }
+    }
+
+    bool cylinderActive = false;
+    if (useCylinderHud && hudDraws && hudSwapchain.handle != XR_NULL_HANDLE) {
+        if (acquireAndWait(hudSwapchain, "xrAcquireSwapchainImage(hud)", "xrWaitSwapchainImage(hud)", nullptr)) {
+            hudWaited = true;
+            const auto hIdx = *hudSwapchain.acquired;
+            if (hIdx < hudSwapchain.images.size() && hudSwapchain.images[hIdx].texture) {
+                hudTarget = hudSwapchain.images[hIdx].texture;
+                cylinderActive = true;
+            }
+        }
+    }
+
+    std::array<ID3D12Resource*, 2> retainedDepth{};
+    std::array<ID3D12Resource*, 2> retainedHudBlack{};
+    std::array<ID3D12Resource*, 2> retainedHudGray{};
+    bool recordedOk = true;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const HudDrawArgs* hudArg = hudDraws ? &(*hudDraws)[i] : nullptr;
+        const DepthDrawArgs* depthArg = (depthDraws && depthTargets[i]) ? &(*depthDraws)[i] : nullptr;
+        ID3D12Resource* hudCylinderDst = (cylinderActive && i == 0) ? hudTarget : nullptr;
+        if (!RecordEyeList(*commands[i], colorTargets[i], depthTargets[i],
+                           sources[i].resource, sources[i].sourceState, uvs[i],
+                           hudArg, cylinderActive, hudCylinderDst, depthArg,
+                           &outDepthCopied[i], &retainedDepth[i], &retainedHudBlack[i], &retainedHudGray[i])) {
+            recordedOk = false;
+            break;
+        }
+    }
+    if (!recordedOk) {
+        releaseAllWaited(true);
+        return false;
+    }
+
+    for (std::size_t i = 0; i < 2; ++i) {
+        commands[i]->Retain(0, sources[i].resource);
+        commands[i]->Retain(1, retainedDepth[i]);
+        commands[i]->Retain(2, retainedHudBlack[i]);
+        commands[i]->Retain(3, retainedHudGray[i]);
+    }
+
+    // Submit both eye command lists (including the single-pass HUD matte resolve
+    // on eye 0) in ONE ExecuteCommandLists call and ONE GPU fence Signal.
+    std::array<ID3D12CommandList*, 2> batch{commands[0]->list.Get(), commands[1]->list.Get()};
+    queue->ExecuteCommandLists(static_cast<UINT>(batch.size()), batch.data());
+    const auto value = lastFence + 1;
+    if (!CheckD3D(queue->Signal(fence.Get(), value), "ID3D12CommandQueue::Signal")) {
+        signalFailed = true;
+        reopen = true;
+        releaseAllWaited();
+        return false;
+    }
+    commands[0]->fenceValue = value;
+    commands[1]->fenceValue = value;
+    lastFence = value;
+    stereo_perf::xrBatchedSubmits.Add();
+
+    outHudCylinderWritten = cylinderActive;
+    if (hudDraws) {
+        if (cylinderActive) {
+            stereo_perf::hudCylinderFrames.Add();
+        } else {
+            stereo_perf::hudShaderFrames.Add();
+        }
+    }
+    return releaseAllWaited();
+}
+
+bool XrSession::Impl::CopyImage(CopyCommands& commands, ID3D12Resource* destination,
+                                ID3D12Resource* depthDestination, ID3D12Resource* source,
+                                D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
+                                const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw,
+                                const DepthDrawArgs* depthDraw, bool* outDepthCopied) {
+    ID3D12Resource* retainedDepth = nullptr;
+    ID3D12Resource* retainedHudBlack = nullptr;
+    ID3D12Resource* retainedHudGray = nullptr;
+    bool depthCopied = false;
+    if (!RecordEyeList(commands, destination, depthDestination, source, sourceState, uvRect,
+                       hudDraw, false, nullptr, depthDraw, &depthCopied,
+                       &retainedDepth, &retainedHudBlack, &retainedHudGray)) {
         return false;
     }
 
@@ -416,63 +666,70 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
     const auto writePair = displayedPair ? 1 - *displayedPair : 0;
     auto& pair = stereoPairs[writePair];
     bool copied = false;
-    bool depthCopied0 = false;
-    bool depthCopied1 = false;
+    std::array<bool, 2> depthCopied{false, false};
+    bool hudCylinderWritten = false;
+    NativeCylinderHudGeometry cylinderGeom{};
     try {
         const bool validRendered = rendered.serial != 0 &&
                                    rendered.trackingOrigin == pendingStereo->trackingOrigin;
         if (unchanged && validRendered && ValidateStereoSources(rendered, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
             if (!commands[1]) stereo_perf::slotsBusy.Add();
-            const auto uv0 = ComputeSymmetricFovUvRect(rendered.views[0].fov);
-            const auto uv1 = ComputeSymmetricFovUvRect(rendered.views[1].fov);
+            const std::array<XrBlitUvRect, 2> uvs{
+                ComputeSymmetricFovUvRect(rendered.views[0].fov),
+                ComputeSymmetricFovUvRect(rendered.views[1].fov),
+            };
             const bool useHud = ValidateHudOverlay(hudOverlay);
-            HudDrawArgs hud0{};
-            HudDrawArgs hud1{};
+            std::array<HudDrawArgs, 2> hudDraws{};
+            bool useCylinderHud = false;
             if (useHud) {
                 const XrPosef anchorPose = hudAnchor ? *hudAnchor : rendered.head;
-                hud0 = {hudOverlay->blackResource, hudOverlay->grayResource,
-                        hudOverlay->blackState, hudOverlay->grayState,
-                        anchorPose, rendered.views, 0u};
-                hud1 = {hudOverlay->blackResource, hudOverlay->grayResource,
-                        hudOverlay->blackState, hudOverlay->grayState,
-                        anchorPose, rendered.views, 1u};
+                hudDraws[0] = {hudOverlay->blackResource, hudOverlay->grayResource,
+                               hudOverlay->blackState, hudOverlay->grayState,
+                               anchorPose, rendered.views, 0u};
+                hudDraws[1] = {hudOverlay->blackResource, hudOverlay->grayResource,
+                               hudOverlay->blackState, hudOverlay->grayState,
+                               anchorPose, rendered.views, 1u};
+                const CurvedHudParams hudParams{};
+                const auto hudDesc = hudOverlay->blackResource->GetDesc();
+                if (cylinderExtensionEnabled &&
+                    BuildNativeCylinderHudGeometry(anchorPose, rendered.views, hudParams, cylinderGeom) &&
+                    PrepareHudSwapchain(static_cast<std::uint32_t>(hudDesc.Width), hudDesc.Height)) {
+                    useCylinderHud = true;
+                }
             }
             const bool useDepth = ValidateStereoDepthSources(depthSources);
-            DepthDrawArgs depth0{};
-            DepthDrawArgs depth1{};
+            std::array<DepthDrawArgs, 2> depthDraws{};
             if (useDepth) {
-                depth0 = {(*depthSources)[0].resource, (*depthSources)[0].sourceState,
-                          ComposeDepthUvRect((*depthSources)[0].activeUvRect, uv0),
-                          (*depthSources)[0].nearZ, (*depthSources)[0].farZ};
-                depth1 = {(*depthSources)[1].resource, (*depthSources)[1].sourceState,
-                          ComposeDepthUvRect((*depthSources)[1].activeUvRect, uv1),
-                          (*depthSources)[1].nearZ, (*depthSources)[1].farZ};
+                depthDraws[0] = {(*depthSources)[0].resource, (*depthSources)[0].sourceState,
+                                 ComposeDepthUvRect((*depthSources)[0].activeUvRect, uvs[0]),
+                                 (*depthSources)[0].nearZ, (*depthSources)[0].farZ};
+                depthDraws[1] = {(*depthSources)[1].resource, (*depthSources)[1].sourceState,
+                                 ComposeDepthUvRect((*depthSources)[1].activeUvRect, uvs[1]),
+                                 (*depthSources)[1].nearZ, (*depthSources)[1].farZ};
             }
-            const auto copyEye = [&](std::size_t i, const XrBlitUvRect& uv,
-                                     const HudDrawArgs& hud, const DepthDrawArgs& depth, bool& hasDepth) {
-                auto& slot = *commands[i];
-                // Pin before executing the list, even if a later signal or
-                // the second eye fails. GetReadyCopies retires each slot.
-                slot.leases[0] = sources[i].lease;
-                if (useDepth) slot.leases[1] = (*depthSources)[i].lease;
-                if (useHud) {
-                    slot.leases[2] = hudOverlay->leases[0];
-                    slot.leases[3] = hudOverlay->leases[1];
+            if (commands[1]) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    auto& slot = *commands[i];
+                    slot.leases[0] = sources[i].lease;
+                    if (useDepth) slot.leases[1] = (*depthSources)[i].lease;
+                    if (useHud) {
+                        slot.leases[2] = hudOverlay->leases[0];
+                        slot.leases[3] = hudOverlay->leases[1];
+                    }
                 }
-                return CopyEye(slot, pair.eyes[i], useDepth ? &pair.depthEyes[i] : nullptr,
-                               sources[i].resource, sources[i].sourceState, uv,
-                               useHud ? &hud : nullptr, useDepth ? &depth : nullptr, &hasDepth);
-            };
-            copied = commands[1] && copyEye(0, uv0, hud0, depth0, depthCopied0) &&
-                     copyEye(1, uv1, hud1, depth1, depthCopied1);
+                copied = CopyStereoPairBatched(commands, pair, sources, uvs,
+                                               useHud ? &hudDraws : nullptr, useCylinderHud,
+                                               useDepth ? &depthDraws : nullptr,
+                                               depthCopied, hudCylinderWritten);
+            }
             if (copied && !loggedSymmetricCrop) {
                 loggedSymmetricCrop = true;
                 char message[192]{};
                 std::snprintf(message, sizeof(message),
                               "OpenXR symmetric-frustum UV crop L=(%.4f,%.4f)+(%.4f,%.4f) R=(%.4f,%.4f)+(%.4f,%.4f).",
-                              uv0.uOffset, uv0.vOffset, uv0.uScale, uv0.vScale,
-                              uv1.uOffset, uv1.vOffset, uv1.uScale, uv1.vScale);
+                              uvs[0].uOffset, uvs[0].vOffset, uvs[0].uScale, uvs[0].vScale,
+                              uvs[1].uOffset, uvs[1].vOffset, uvs[1].uScale, uvs[1].vScale);
                 Log(message);
             }
         }
@@ -486,10 +743,25 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
     }
 
     pair.views = rendered.views;
-    pair.hasDepth = depthCopied0 && depthCopied1 && depthSources != nullptr;
+    pair.hasDepth = depthCopied[0] && depthCopied[1] && depthSources != nullptr;
     if (pair.hasDepth) {
         pair.depthNearZ = {(*depthSources)[0].nearZ, (*depthSources)[1].nearZ};
         pair.depthFarZ = {(*depthSources)[0].farZ, (*depthSources)[1].farZ};
+    }
+    pair.hasHudCylinder = hudCylinderWritten && hudSwapchain.handle != XR_NULL_HANDLE;
+    if (pair.hasHudCylinder) {
+        pair.hudCylinder = XrCompositionLayerCylinderKHR{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        pair.hudCylinder.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        pair.hudCylinder.space = localSpace;
+        pair.hudCylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        pair.hudCylinder.subImage.swapchain = hudSwapchain.handle;
+        pair.hudCylinder.subImage.imageRect.offset = {0, 0};
+        pair.hudCylinder.subImage.imageRect.extent = hudSwapchain.extent;
+        pair.hudCylinder.subImage.imageArrayIndex = 0;
+        pair.hudCylinder.pose = cylinderGeom.pose;
+        pair.hudCylinder.radius = cylinderGeom.radius;
+        pair.hudCylinder.centralAngle = cylinderGeom.centralAngle;
+        pair.hudCylinder.aspectRatio = cylinderGeom.aspectRatio;
     }
     pair.displayTime = pendingStereo->predictedDisplayTime;
     if (!FinishFrame(&pair)) {

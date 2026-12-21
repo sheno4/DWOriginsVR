@@ -222,6 +222,71 @@ void XrSession::Impl::DestroySwapchain(Swapchain& swapchain) {
     swapchain = {};
 }
 
+bool XrSession::Impl::PrepareHudSwapchain(std::uint32_t hudWidth, std::uint32_t hudHeight) {
+    if (!cylinderExtensionEnabled || hudSwapchainFailed || submissionFormat == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    const auto targetExtent = ComputeHudCylinderSwapchainExtent(hudWidth, hudHeight);
+    if (targetExtent.width <= 0 || targetExtent.height <= 0) {
+        return false;
+    }
+    if (hudSwapchain.handle != XR_NULL_HANDLE &&
+        hudSwapchain.extent.width == targetExtent.width &&
+        hudSwapchain.extent.height == targetExtent.height) {
+        return true;
+    }
+    if (hudSwapchain.handle != XR_NULL_HANDLE) {
+        DrainCopies();
+        for (auto& pair : stereoPairs) {
+            pair.hasHudCylinder = false;
+        }
+        DestroySwapchain(hudSwapchain);
+    }
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    info.format = submissionFormat;
+    info.sampleCount = 1;
+    info.width = static_cast<std::uint32_t>(targetExtent.width);
+    info.height = static_cast<std::uint32_t>(targetExtent.height);
+    info.faceCount = 1;
+    info.arraySize = 1;
+    info.mipCount = 1;
+    if (!CheckSession(xrCreateSwapchain(session, &info, &hudSwapchain.handle), "xrCreateSwapchain(hud)")) {
+        hudSwapchain = {};
+        hudSwapchainFailed = true;
+        Log("OpenXR native cylinder HUD swapchain creation failed; falling back to shader curved HUD.");
+        return false;
+    }
+    std::uint32_t count{};
+    if (!CheckSession(xrEnumerateSwapchainImages(hudSwapchain.handle, 0, &count, nullptr),
+                      "xrEnumerateSwapchainImages(hud)") || count == 0) {
+        DestroySwapchain(hudSwapchain);
+        hudSwapchainFailed = true;
+        return false;
+    }
+    hudSwapchain.images.assign(count, XrSwapchainImageD3D12KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    auto* images = reinterpret_cast<XrSwapchainImageBaseHeader*>(hudSwapchain.images.data());
+    if (!CheckSession(xrEnumerateSwapchainImages(hudSwapchain.handle, count, &count, images),
+                      "xrEnumerateSwapchainImages(hud)")) {
+        DestroySwapchain(hudSwapchain);
+        hudSwapchainFailed = true;
+        return false;
+    }
+    for (const auto& image : hudSwapchain.images) {
+        const auto desc = image.texture ? image.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+        if (!HasCopyDimensions(desc, info.width, info.height) ||
+            (desc.Format != submissionFormat && desc.Format != TypelessFormat(submissionFormat)) ||
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
+            Log("An OpenXR cylinder HUD swapchain texture is incompatible; falling back to shader curved HUD.");
+            DestroySwapchain(hudSwapchain);
+            hudSwapchainFailed = true;
+            return false;
+        }
+    }
+    hudSwapchain.extent = targetExtent;
+    return true;
+}
+
 bool XrSession::Impl::CreateCopyCommands() {
     if (!CheckD3D(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())),
                   "CreateFence")) {
@@ -297,7 +362,10 @@ void XrSession::Impl::ReleaseStereoSwapchains() {
             DestroySwapchain(depthEye);
         }
         pair.hasDepth = false;
+        pair.hasHudCylinder = false;
     }
+    DestroySwapchain(hudSwapchain);
+    hudSwapchainFailed = false;
     swapchainsReady = false;
     depthSwapchainsReady = false;
 }
@@ -327,6 +395,7 @@ void XrSession::Impl::ReleaseCopyCommands() {
     loggedDepthSubmission = false;
     loggedSymmetricCrop = false;
     loggedCurvedHud = false;
+    loggedCylinderHud = false;
     loggedMenu = false;
     warnedSource = false;
 }

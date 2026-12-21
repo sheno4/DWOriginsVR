@@ -190,6 +190,7 @@ Handle FakeHandle(UINT_PTR value) {
 struct Swapchain {
     ComPtr<ID3D12Resource> image;
     bool isDepth{};
+    bool isHud{};
     bool acquired{};
     bool waited{};
 };
@@ -201,6 +202,7 @@ struct Submission {
     std::uint32_t viewCount{};
     std::array<XrCompositionLayerProjectionView, 2> views{};
     std::array<std::optional<XrCompositionLayerDepthInfoKHR>, 2> depthInfos{};
+    std::optional<XrCompositionLayerCylinderKHR> cylinder;
     std::optional<XrCompositionLayerQuad> quad;
 };
 
@@ -214,6 +216,8 @@ struct Runtime {
     bool offerDepthExtension{false};
     bool offerDepthFormat{true};
     bool depthExtensionEnabled{};
+    bool offerCylinderExtension{false};
+    bool cylinderExtensionEnabled{};
     std::array<UINT, 2> eyeWidth{sourceWidth, sourceWidth};
     std::array<UINT, 2> eyeHeight{sourceHeight, sourceHeight};
     bool pendingReady{true};
@@ -239,8 +243,10 @@ struct Runtime {
     int timeoutImageWait{};
     int releases{};
     int depthReleases{};
+    int hudReleases{};
     std::array<XrSwapchain, 2> lastReleases{};
     std::array<XrSwapchain, 2> lastDepthReleases{};
+    XrSwapchain lastHudRelease{XR_NULL_HANDLE};
     std::vector<Submission> submissions;
 };
 

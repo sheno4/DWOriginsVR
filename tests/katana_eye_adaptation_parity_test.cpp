@@ -275,11 +275,37 @@ void TestPreExposureSync() {
     EXPECT(!sync.ConsumeRight(&packageA).has_value());
 }
 
+void TestStereoStaticShadowCacheState() {
+    dwvr::StereoStaticShadowCacheState state{};
+
+    // Shared shadows enabled: steady-state Left Eye preserves native static shadow cache (dirty=0).
+    EXPECT(!state.ShouldInvalidateStaticCache(true, false));
+    EXPECT(!state.ShouldIsolateWorldShadowKey(true, false));
+    EXPECT(!state.ShouldInvalidateStaticCache(true, false));
+
+    // If a non-standard scene falls back to per-eye Right Eye shadow update,
+    // Right Eye invalidates once AND arms a one-shot resync on the next Left Eye frame.
+    EXPECT(state.ShouldInvalidateStaticCache(true, true));
+    EXPECT(state.ShouldIsolateWorldShadowKey(true, true));
+    EXPECT(state.ShouldIsolateWorldShadowKey(true, false));
+    EXPECT(state.ShouldInvalidateStaticCache(true, false));
+    // Subsequent Left Eye frame returns immediately to warm static cache (dirty=0).
+    EXPECT(!state.ShouldInvalidateStaticCache(true, false));
+    EXPECT(!state.ShouldIsolateWorldShadowKey(true, false));
+
+    // Shared shadows disabled (--vr-per-eye-shadows): legacy per-eye invalidation always active.
+    EXPECT(state.ShouldInvalidateStaticCache(false, false));
+    EXPECT(state.ShouldInvalidateStaticCache(false, true));
+    EXPECT(state.ShouldIsolateWorldShadowKey(false, false));
+    EXPECT(state.ShouldIsolateWorldShadowKey(false, true));
+}
+
 }  // namespace
 
 int main() {
     TestRightApplyResetPlaneClearGuard();
     TestPreExposureSync();
+    TestStereoStaticShadowCacheState();
     TestNativeEa2TextureValidation();
     TestRightEyeEa2SwapPlan();
     TestEa2ComputePassClassification();

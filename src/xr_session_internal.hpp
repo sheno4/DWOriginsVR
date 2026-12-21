@@ -196,6 +196,8 @@ struct XrSession::Impl {
         std::array<float, 2> depthNearZ{};
         std::array<float, 2> depthFarZ{};
         bool hasDepth{};
+        bool hasHudCylinder{};
+        XrCompositionLayerCylinderKHR hudCylinder{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
         XrTime displayTime{};
     };
 
@@ -246,6 +248,8 @@ struct XrSession::Impl {
     DXGI_FORMAT depthSubmissionFormat{DXGI_FORMAT_UNKNOWN};
     bool directCopyCompatible{};
     bool depthExtensionEnabled{};
+    bool cylinderExtensionEnabled{};
+    XrSessionOptions options{};
     XrBlit blit;
     XrDepthBlit depthBlit;
     XrCurvedHud curvedHud;
@@ -262,6 +266,8 @@ struct XrSession::Impl {
     XrSpace viewSpace{XR_NULL_HANDLE};
     std::array<StereoPair, 2> stereoPairs;
     Swapchain menuSwapchain;
+    Swapchain hudSwapchain;
+    bool hudSwapchainFailed{};
     std::optional<std::size_t> displayedPair;
     bool running{};
     bool reopen{};
@@ -276,6 +282,7 @@ struct XrSession::Impl {
     bool loggedDepthSubmission{};
     bool loggedSymmetricCrop{};
     bool loggedCurvedHud{};
+    bool loggedCylinderHud{};
     bool loggedMenu{};
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     std::optional<XrTime> spaceChange;
@@ -297,6 +304,7 @@ struct XrSession::Impl {
     bool CreateSwapchains();
     bool CreateSwapchain(Swapchain& swapchain, const XrExtent2Di& extent);
     bool CreateDepthSwapchain(Swapchain& swapchain, const XrExtent2Di& extent);
+    bool PrepareHudSwapchain(std::uint32_t hudWidth, std::uint32_t hudHeight);
     void DestroySwapchain(Swapchain& swapchain);
     bool CreateCopyCommands();
     void RecordDirectCopy(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
@@ -342,6 +350,22 @@ struct XrSession::Impl {
                             const HudDrawArgs* hudDraw = nullptr, const DepthDrawArgs* depthDraw = nullptr,
                             bool* outDepthCopied = nullptr);
     std::array<CopyCommands*, 2> GetReadyCopies();
+    bool RecordEyeList(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* depthDestination,
+                       ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
+                       const XrBlitUvRect& uvRect, const HudDrawArgs* hudDraw,
+                       bool hudFadeOnly, ID3D12Resource* hudCylinderDestination,
+                       const DepthDrawArgs* depthDraw, bool* outDepthCopied,
+                       ID3D12Resource** outRetainedDepth,
+                       ID3D12Resource** outRetainedHudBlack,
+                       ID3D12Resource** outRetainedHudGray);
+    bool CopyStereoPairBatched(std::array<CopyCommands*, 2> commands, StereoPair& pair,
+                               const std::array<EyeRenderSource, 2>& sources,
+                               const std::array<XrBlitUvRect, 2>& uvs,
+                               const std::array<HudDrawArgs, 2>* hudDraws,
+                               bool useCylinderHud,
+                               const std::array<DepthDrawArgs, 2>* depthDraws,
+                               std::array<bool, 2>& outDepthCopied,
+                               bool& outHudCylinderWritten);
     bool CopyImage(CopyCommands& commands, ID3D12Resource* destination, ID3D12Resource* depthDestination,
                    ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, CopySourceLifetime lifetime,
                    const XrBlitUvRect& uvRect = {}, const HudDrawArgs* hudDraw = nullptr,

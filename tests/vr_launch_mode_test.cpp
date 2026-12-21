@@ -125,6 +125,41 @@ bool TestDecisionMatrix() {
     return true;
 }
 
+bool TestRuntimeOptions() {
+    // Defaults: depth ON, hudLayer Auto, sharedShadows ON.
+    {
+        const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"", L"", L"");
+        if (!o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || !o.sharedShadowsEnabled) return false;
+    }
+    // Env overrides.
+    {
+        const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"0", L"shader", L"off");
+        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Shader || o.sharedShadowsEnabled) return false;
+    }
+    // CLI overrides Env.
+    {
+        const auto o = ResolveVrRuntimeOptions(
+            L"DWORIGINS.exe --vr-depth --vr-hud-cylinder --vr-shared-shadows",
+            L"off", L"shader", L"0");
+        if (!o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Cylinder || !o.sharedShadowsEnabled) return false;
+    }
+    // Short CLI disable flags.
+    {
+        const auto o = ResolveVrRuntimeOptions(
+            L"\"D:\\DWOriginsVR-no-depth\\DWORIGINS.exe\" --vr-no-depth --vr-hud-shader --vr-per-eye-shadows",
+            L"on", L"cylinder", L"on");
+        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Shader || o.sharedShadowsEnabled) return false;
+    }
+    // Explicit key=value CLI flags.
+    {
+        const auto o = ResolveVrRuntimeOptions(
+            L"DWORIGINS.exe --vr-depth=false --vr-hud-layer=auto --vr-shared-shadows=false",
+            L"", L"shader", L"");
+        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || o.sharedShadowsEnabled) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +178,10 @@ int main() {
     }
     if (!TestDecisionMatrix()) {
         std::fprintf(stderr, "FAIL: TestDecisionMatrix\n");
+        return 1;
+    }
+    if (!TestRuntimeOptions()) {
+        std::fprintf(stderr, "FAIL: TestRuntimeOptions\n");
         return 1;
     }
     std::printf("vr_launch_mode_test: all assertions passed\n");

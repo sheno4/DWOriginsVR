@@ -50,6 +50,11 @@ struct EyeDepthSource {
     std::shared_ptr<ID3D12Resource> lease{};
 };
 
+struct XrSessionOptions {
+    bool depthEnabled{true};
+    bool preferCylinderHud{true};
+};
+
 // Serialize calls on the render path. A new source size or format can use the
 // existing session as long as the D3D12 graphics binding stays the same.
 class XrSession {
@@ -60,7 +65,8 @@ public:
     XrSession& operator=(const XrSession&) = delete;
 
     bool Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format,
-                   std::uint32_t width, std::uint32_t height);
+                   std::uint32_t width, std::uint32_t height,
+                   const XrSessionOptions& options = {});
     bool NeedsReconfigure() const noexcept;
     bool PrepareStereoSubmission();
 

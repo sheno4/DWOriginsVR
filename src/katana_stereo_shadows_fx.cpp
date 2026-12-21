@@ -3,10 +3,13 @@
 #include "katana_eye_adaptation_parity.hpp"
 #include "katana_stereo.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
+#include "vr_launch_mode.hpp"
 
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -17,9 +20,21 @@ thread_local std::uintptr_t rearmShadowSingleton{};
 thread_local std::uint64_t rearmShadowFrameSerial{};
 thread_local std::array<std::uint32_t, 2> eyeWorldShadowKeys{};
 thread_local std::array<bool, 2> eyeWorldShadowKeyInit{};
+thread_local StereoStaticShadowCacheState staticShadowCacheState{};
 thread_local std::array<const void*, 2> lastVolFogStates{};
+std::atomic<bool> loggedSharedStereoShadows{};
+std::atomic<bool> loggedSharedSubLightShadows{};
+std::atomic<bool> loggedSharedTertiaryShadows{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
+
+constexpr std::size_t kViewShadowWrapperOffset = 0x3d38;
+
+const void* ReadViewShadowRenderer(const void* view) noexcept {
+    const auto* wrapper = view ? Read<const void*>(view, kViewShadowWrapperOffset) : nullptr;
+    const auto* holder = wrapper ? Read<const void*>(wrapper, 0x20) : nullptr;
+    return holder ? Read<const void*>(holder, 0) : nullptr;
+}
 
 std::optional<float> ActiveStereoEyeAspect() noexcept {
     const auto& work = recording;
@@ -81,15 +96,89 @@ void InvalidateSharedStaticShadowCache(SafetyHookContext& ctx) noexcept {
     if (ReadAt<const void*>(ctx.rcx) != gameImage + kWorldShadowRendererVtable) {
         return;
     }
+    const bool sharedEnabled = ActiveVrRuntimeOptions().sharedShadowsEnabled;
+    const bool isRightEye = recording.slot == kKatanaStereoRightSlot;
+    if (!staticShadowCacheState.ShouldInvalidateStaticCache(sharedEnabled, isRightEye)) {
+        return;
+    }
     // 0x3bb8f10 is a single global static shadow map array shared across Left
     // (slot 0) and Right (slot 6), while each eye owns its own WorldShadowRenderer.
-    // Set the engine's built-in dirty flag (+0x1410) so each eye re-renders
-    // static cascades for its own frustum instead of sampling the other eye's.
+    // Set the engine's built-in dirty flag (+0x1410) only when per-eye shadow
+    // rendering is active (or recovering from a fallback frame).
     constexpr std::size_t kStaticShadowDirtyOffset = 0x1410;
     constexpr std::uint8_t kDirty = 1;
     std::memcpy(reinterpret_cast<void*>(ctx.rcx + kStaticShadowDirtyOffset), &kDirty, sizeof(kDirty));
     if (FirstReport(Stage::WorldShadowStaticCacheReset)) {
         Log("Katana invalidated the shared static shadow map cache per eye.");
+    }
+}
+
+void ShareStereoDirectionalShadow(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rax || !gameImage) {
+        return;
+    }
+    if (work.slot == 0) {
+        if (reinterpret_cast<const void*>(ctx.r15) != work.pair->views[0]) {
+            return;
+        }
+        if (ReadAt<const void*>(ctx.rax) == gameImage + kWorldShadowRendererVtable) {
+            work.leftShadowWrapper = Read<const void*>(work.pair->views[0], kViewShadowWrapperOffset);
+            work.leftShadowRenderer = reinterpret_cast<const void*>(ctx.rax);
+        }
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && reinterpret_cast<const void*>(ctx.r15) == work.pair->views[1]) {
+        if (work.rightShadowShared && reinterpret_cast<const void*>(ctx.rax) == work.leftShadowRenderer) {
+            // [rbp+0x1C0] already holds the valid leftShadowRenderer stored at
+            // 0x1EF10AA; zeroing rax takes Katana's native je 0x1EF1BBC branch
+            // to skip duplicate right-eye Freeze (static) and Normal (dynamic)
+            // directional sun CSM passes cleanly.
+            ctx.rax = 0;
+            stereo_perf::shadowsShared.Add();
+            if (!loggedSharedStereoShadows.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana shared left-eye directional sun shadow maps with the native right eye (static shadow cache preserved).");
+            }
+        } else {
+            stereo_perf::shadowsPerEye.Add();
+        }
+    }
+}
+
+void SkipRightSharedSubLightShadows(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || work.slot != kKatanaStereoRightSlot || !work.rightShadowShared ||
+        reinterpret_cast<const void*>(ctx.r15) != work.pair->views[1]) {
+        return;
+    }
+    if (ctx.r8 != 0) {
+        // Right eye points at leftShadowWrapper whose 4 sub-light shadow maps
+        // were already rendered by slot 0. Zero r8 to take je 0x1EF2A1B cleanly.
+        ctx.r8 = 0;
+        if (!loggedSharedSubLightShadows.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana reused left-eye sub-light shadow maps for the native right eye.");
+        }
+    }
+}
+
+void ShareStereoTertiaryShadow(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !ctx.rax) {
+        return;
+    }
+    if (work.slot == 0) {
+        if (reinterpret_cast<const void*>(ctx.r15) == work.pair->views[0]) {
+            work.leftTertiaryShadowRenderer = reinterpret_cast<const void*>(ctx.rax);
+        }
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.rightShadowShared &&
+        reinterpret_cast<const void*>(ctx.r15) == work.pair->views[1] &&
+        reinterpret_cast<const void*>(ctx.rax) == work.leftTertiaryShadowRenderer) {
+        ctx.rax = 0;
+        if (!loggedSharedTertiaryShadows.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana reused left-eye tertiary shadow maps for the native right eye.");
+        }
     }
 }
 
@@ -126,8 +215,15 @@ void IsolateWorldShadowKey(SafetyHookContext& ctx) noexcept {
     // invalidation whenever the left eye just updated the static key.
     constexpr std::size_t kSharedShadowKeyRva = 0x3c42744;
     constexpr std::size_t kRendererShadowKeyOffset = 0xdb8;
-    const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const bool isRightEye = recording.slot == kKatanaStereoRightSlot;
+    const std::size_t eye = isRightEye ? 1u : 0u;
     const auto currentKey = ReadAt<std::uint32_t>(ctx.rbx + kRendererShadowKeyOffset);
+    if (!staticShadowCacheState.ShouldIsolateWorldShadowKey(
+            ActiveVrRuntimeOptions().sharedShadowsEnabled, isRightEye)) {
+        eyeWorldShadowKeys[eye] = currentKey;
+        eyeWorldShadowKeyInit[eye] = true;
+        return;
+    }
     const std::uint32_t previousKey = eyeWorldShadowKeyInit[eye] ? eyeWorldShadowKeys[eye] : (currentKey ^ 1u);
     auto* sharedKey = const_cast<std::byte*>(gameImage + kSharedShadowKeyRva);
     std::memcpy(sharedKey, &previousKey, sizeof(previousKey));
@@ -416,6 +512,15 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
 }
 
 
+constexpr std::uint8_t kWorldShadowMainGateBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0x02, 0x0b, 0x00, 0x00, 0x48, 0x05, 0x50, 0x02, 0x00, 0x00,
+};
+constexpr std::uint8_t kWorldShadowSubLightGateBytes[]{
+    0x4d, 0x85, 0xc0, 0x0f, 0x84, 0x4f, 0x0e, 0x00, 0x00, 0x4c, 0x39, 0xb5, 0xb8, 0x01, 0x00, 0x00,
+};
+constexpr std::uint8_t kWorldShadowTertiaryGateBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0x46, 0x40, 0x00, 0x00, 0x0f, 0x57, 0xc9, 0xf3, 0x44, 0x0f, 0x11,
+};
 constexpr std::uint8_t kShadowCascadeCacheOob[]{
     0xe8, 0x88, 0x7f, 0xdc, 0xfe, 0x8b, 0x93, 0x60, 0x05, 0x00, 0x00, 0x4c, 0x8d, 0x83,
 };
@@ -496,6 +601,9 @@ constexpr std::uint8_t kHelperPointShadowGateBytes[]{
 };
 
 constexpr std::array kShadowFxSites{
+    Site{0x1ef10b1, kWorldShadowMainGateBytes, &ShareStereoDirectionalShadow},
+    Site{0x1ef1bc3, kWorldShadowSubLightGateBytes, &SkipRightSharedSubLightShadows},
+    Site{0x1ef2a47, kWorldShadowTertiaryGateBytes, &ShareStereoTertiaryShadow},
     Site{0x1ef1433, kShadowCascadeCacheOob, &FixRightShadowCascadeCache},
     Site{0xcb7450, kWorldShadowUpdateBytes, &InvalidateSharedStaticShadowCache},
     Site{0xcbb5c0, kShadowGlobalObjBytes, &RearmShadowGlobalReset},
@@ -528,6 +636,38 @@ constexpr std::array kShadowFxSites{
 
 std::span<const Site> GetKatanaStereoShadowFxSites() noexcept {
     return kShadowFxSites;
+}
+
+void TryActivateRightSharedShadowWrapper(Recording& work) noexcept {
+    work.rightShadowShared = false;
+    work.savedRightShadowWrapper = nullptr;
+    if (!ActiveVrRuntimeOptions().sharedShadowsEnabled || !work.pair || !work.leftShadowWrapper ||
+        !work.leftShadowRenderer || !work.pair->views[0] || !work.pair->views[1] ||
+        work.pair->views[0] == work.pair->views[1] || !gameImage) {
+        return;
+    }
+    const auto* rightView = work.pair->views[1];
+    const auto* rightWrapper = Read<const void*>(rightView, kViewShadowWrapperOffset);
+    if (!rightWrapper || rightWrapper == work.leftShadowWrapper) {
+        return;
+    }
+    const auto* rightRenderer = ReadViewShadowRenderer(rightView);
+    if (!rightRenderer || Read<const void*>(rightRenderer, 0) != gameImage + kWorldShadowRendererVtable) {
+        return;
+    }
+    work.savedRightShadowWrapper = rightWrapper;
+    std::memcpy(const_cast<std::byte*>(rightView) + kViewShadowWrapperOffset,
+                &work.leftShadowWrapper, sizeof(work.leftShadowWrapper));
+    work.rightShadowShared = true;
+}
+
+void RestoreRightShadowWrapper(Recording& work) noexcept {
+    if (work.rightShadowShared && work.savedRightShadowWrapper && work.pair && work.pair->views[1]) {
+        std::memcpy(const_cast<std::byte*>(work.pair->views[1]) + kViewShadowWrapperOffset,
+                    &work.savedRightShadowWrapper, sizeof(work.savedRightShadowWrapper));
+    }
+    work.rightShadowShared = false;
+    work.savedRightShadowWrapper = nullptr;
 }
 
 }  // namespace dwvr::stock_stereo_detail

@@ -695,14 +695,367 @@ void TestCurvedHudDepthStamping(const Gpu& gpu) {
     std::puts("PASS: curved HUD depth stamping and transparent fade submissions");
 }
 
+void TestNativeCylinderGeometryMatchesShaderMesh() {
+    // Verify BuildNativeCylinderHudGeometry matches BuildCurvedHudConstants
+    // point-for-point on the 3D cylinder surface across yawed/pitched anchors.
+    const float yaw = 0.55f;
+    const float pitch = 0.30f;
+    const float cy = std::cos(yaw * 0.5f), sy = std::sin(yaw * 0.5f);
+    const float cp = std::cos(pitch * 0.5f), sp = std::sin(pitch * 0.5f);
+    // q = qYaw * qPitch
+    XrPosef anchor{};
+    anchor.orientation = {cy * sp, sy * cp, -sy * sp, cy * cp};
+    anchor.position = {1.2f, 1.65f, -0.4f};
+
+    std::array<XrView, 2> views{};
+    views.fill(XrView{XR_TYPE_VIEW});
+    views[0].pose = {anchor.orientation, {1.17f, 1.65f, -0.4f}};
+    views[1].pose = {anchor.orientation, {1.23f, 1.65f, -0.4f}};
+    views[0].fov = {-0.8f, 0.7f, 0.7f, -0.7f};
+    views[1].fov = {-0.7f, 0.8f, 0.7f, -0.7f};
+
+    const dwvr::CurvedHudParams params{};
+    dwvr::CurvedHudConstants shaderConst{};
+    dwvr::NativeCylinderHudGeometry nativeGeom{};
+    Require(dwvr::BuildCurvedHudConstants(anchor, views, 0u, params, true, true, shaderConst),
+            "BuildCurvedHudConstants failed");
+    Require(dwvr::BuildNativeCylinderHudGeometry(anchor, views, params, nativeGeom),
+            "BuildNativeCylinderHudGeometry failed");
+
+    // Extract OpenXR cylinder local basis from nativeGeom.pose.orientation.
+    const float qx = nativeGeom.pose.orientation.x;
+    const float qy = nativeGeom.pose.orientation.y;
+    const float qz = nativeGeom.pose.orientation.z;
+    const float qw = nativeGeom.pose.orientation.w;
+    const std::array<float, 3> right{
+        1.0f - 2.0f * (qy * qy + qz * qz),
+        2.0f * (qx * qy + qw * qz),
+        2.0f * (qx * qz - qw * qy),
+    };
+    const std::array<float, 3> up{
+        2.0f * (qx * qy - qw * qz),
+        1.0f - 2.0f * (qx * qx + qz * qz),
+        2.0f * (qy * qz + qw * qx),
+    };
+    const std::array<float, 3> back{
+        2.0f * (qx * qz + qw * qy),
+        2.0f * (qy * qz - qw * qx),
+        1.0f - 2.0f * (qx * qx + qy * qy),
+    };
+    const float height = (nativeGeom.radius * nativeGeom.centralAngle) / nativeGeom.aspectRatio;
+    for (float u : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+        for (float v : {0.0f, 0.5f, 1.0f}) {
+            std::array<float, 3> shaderWorld{}, ndc{};
+            Require(dwvr::EvaluateCurvedHudPoint(shaderConst, u, v, shaderWorld, ndc),
+                    "EvaluateCurvedHudPoint failed");
+            // OpenXR XR_KHR_composition_layer_cylinder surface in local coords:
+            //   x = +R * sin(phi), y = (0.5 - v) * H, z = -R * cos(phi)
+            const float phi = (u - 0.5f) * nativeGeom.centralAngle;
+            const float lx = nativeGeom.radius * std::sin(phi);
+            const float ly = (0.5f - v) * height;
+            const float lz = -nativeGeom.radius * std::cos(phi);
+            const std::array<float, 3> xrWorld{
+                nativeGeom.pose.position.x + right[0] * lx + up[0] * ly + back[0] * lz,
+                nativeGeom.pose.position.y + right[1] * lx + up[1] * ly + back[1] * lz,
+                nativeGeom.pose.position.z + right[2] * lx + up[2] * ly + back[2] * lz,
+            };
+            for (std::size_t c = 0; c < 3; ++c) {
+                Require(std::fabs(shaderWorld[c] - xrWorld[c]) < 1.0e-4f,
+                        "native OpenXR cylinder geometry diverged from shader curved HUD mesh");
+            }
+        }
+    }
+
+    // Verify swapchain extent capping preserves aspect ratio and keeps <=2560 1:1.
+    const auto fhd = dwvr::ComputeHudCylinderSwapchainExtent(1920, 1080);
+    Require(fhd.width == 1920 && fhd.height == 1080, "1080p HUD extent should stay 1:1");
+    const auto uhd = dwvr::ComputeHudCylinderSwapchainExtent(3840, 2160);
+    Require(uhd.width == 2560 && uhd.height == 1440, "4K HUD extent should scale cleanly to 2560x1440");
+    std::puts("PASS: native OpenXR cylinder HUD geometry matches shader mesh point-for-point");
+}
+
+void TestNativeCylinderHudLayerAndFade(const Gpu& gpu) {
+    StartRuntime(gpu);
+    runtime.offerDepthExtension = true;
+    runtime.offerCylinderExtension = true;
+    const Sources sources(gpu);
+
+    const auto fillSolid = [&](ID3D12Resource* tex, D3D12_RESOURCE_STATES state,
+                               std::array<unsigned char, 4> rgba) {
+        const auto desc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 bytes{};
+        gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+        D3D12_HEAP_PROPERTIES upHeap{};
+        upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bDesc{};
+        bDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bDesc.Width = bytes;
+        bDesc.Height = 1;
+        bDesc.DepthOrArraySize = 1;
+        bDesc.MipLevels = 1;
+        bDesc.SampleDesc.Count = 1;
+        bDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> upBuf;
+        CheckD3D(gpu.device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bDesc,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(upBuf.GetAddressOf())),
+                 "cylinder eye upload");
+        unsigned char* mapped{};
+        CheckD3D(upBuf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "map eye upload");
+        for (UINT y = 0; y < desc.Height; ++y) {
+            auto* row = mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch;
+            for (UINT x = 0; x < desc.Width; ++x) {
+                row[x * 4 + 0] = rgba[0];
+                row[x * 4 + 1] = rgba[1];
+                row[x * 4 + 2] = rgba[2];
+                row[x * 4 + 3] = rgba[3];
+            }
+        }
+        upBuf->Unmap(0, nullptr);
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+                 "alloc");
+        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                               IID_PPV_ARGS(cmd.GetAddressOf())),
+                 "list");
+        if (state != D3D12_RESOURCE_STATE_COPY_DEST) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {tex, 0, state, D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd->ResourceBarrier(1, &b);
+        }
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{upBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        srcLoc.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        if (state != D3D12_RESOURCE_STATE_COPY_DEST) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {tex, 0, D3D12_RESOURCE_STATE_COPY_DEST, state};
+            cmd->ResourceBarrier(1, &b);
+        }
+        CheckD3D(cmd->Close(), "close");
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.Wait();
+    };
+    fillSolid(sources.left.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, {200, 100, 40, 255});
+    fillSolid(sources.right.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, {200, 100, 40, 255});
+
+    auto hudBlackTex = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto hudGrayTex = MakeTexture(gpu.device.Get(), sourceWidth, sourceHeight, sourceFormat, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto uploadHud = [&](bool withFade) {
+        const auto desc = hudBlackTex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 bytes{};
+        gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+        D3D12_HEAP_PROPERTIES upHeap{};
+        upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bDesc{};
+        bDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bDesc.Width = bytes;
+        bDesc.Height = 1;
+        bDesc.DepthOrArraySize = 1;
+        bDesc.MipLevels = 1;
+        bDesc.SampleDesc.Count = 1;
+        bDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> upB, upG;
+        CheckD3D(gpu.device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bDesc,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(upB.GetAddressOf())),
+                 "hudB up");
+        CheckD3D(gpu.device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bDesc,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(upG.GetAddressOf())),
+                 "hudG up");
+        const auto fill = [&](ID3D12Resource* buf, unsigned char bgVal) {
+            unsigned char* mapped{};
+            CheckD3D(buf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "map hud");
+            for (UINT y = 0; y < sourceHeight; ++y) {
+                auto* row = mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch;
+                for (UINT x = 0; x < sourceWidth; ++x) {
+                    const bool inCenter = x >= sourceWidth / 4 && x < (sourceWidth * 3) / 4 &&
+                                          y >= sourceHeight / 4 && y < (sourceHeight * 3) / 4;
+                    row[x * 4 + 0] = inCenter ? 0 : bgVal;
+                    row[x * 4 + 1] = inCenter ? 255 : bgVal;
+                    row[x * 4 + 2] = inCenter ? 0 : bgVal;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+            buf->Unmap(0, nullptr);
+        };
+        // Normal: bgBlack=0, bgGray=128 (transmittance=1.0 -> fadeAlpha=0).
+        // 50% dark fade: bgBlack=0, bgGray=64 (transmittance=0.5 -> fadeAlpha=0.5).
+        fill(upB.Get(), 0);
+        fill(upG.Get(), withFade ? 64 : 128);
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+                 "alloc");
+        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                               IID_PPV_ARGS(cmd.GetAddressOf())),
+                 "list");
+        D3D12_TEXTURE_COPY_LOCATION sB{upB.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        sB.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION dB{hudBlackTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cmd->CopyTextureRegion(&dB, 0, 0, 0, &sB, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION sG{upG.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        sG.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION dG{hudGrayTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cmd->CopyTextureRegion(&dG, 0, 0, 0, &sG, nullptr);
+        CheckD3D(cmd->Close(), "close");
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.Wait();
+    };
+
+    const auto readPixel = [&](ID3D12Resource* tex, UINT sx, UINT sy) -> std::array<unsigned char, 4> {
+        const auto dstDesc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT rfp{};
+        UINT64 rBytes{};
+        gpu.device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &rfp, nullptr, nullptr, &rBytes);
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = rBytes;
+        rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1;
+        rbDesc.MipLevels = 1;
+        rbDesc.SampleDesc.Count = 1;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> rbBuf;
+        CheckD3D(gpu.device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     IID_PPV_ARGS(rbBuf.GetAddressOf())),
+                 "rb");
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        CheckD3D(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())),
+                 "alloc");
+        CheckD3D(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                               IID_PPV_ARGS(cmd.GetAddressOf())),
+                 "list");
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {tex, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{rbBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dstLoc.PlacedFootprint = rfp;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cmd->ResourceBarrier(1, &b);
+        CheckD3D(cmd->Close(), "close");
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.Wait();
+        const unsigned char* px{};
+        CheckD3D(rbBuf->Map(0, nullptr, reinterpret_cast<void**>(const_cast<unsigned char**>(&px))), "map rb");
+        const auto* p = px + rfp.Offset + static_cast<std::size_t>(sy) * rfp.Footprint.RowPitch +
+                        static_cast<std::size_t>(sx) * 4;
+        const std::array<unsigned char, 4> out{p[0], p[1], p[2], p[3]};
+        rbBuf->Unmap(0, nullptr);
+        return out;
+    };
+
+    dwvr::XrSession session;
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight),
+            "cylinder HUD session configure failed");
+    Require(runtime.cylinderExtensionEnabled && runtime.depthExtensionEnabled,
+            "cylinder and depth extensions must both be enabled");
+
+    const dwvr::HudOverlaySource hud{hudBlackTex.Get(), hudGrayTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                     D3D12_RESOURCE_STATE_COPY_DEST, gpu.queue.Get()};
+
+    // Case 1: Normal gameplay HUD (no fade -> fade vertex shader clips all eye pixels,
+    // HUD rendered ONCE into native OpenXR cylinder swapchain, NOT baked onto eye color).
+    uploadHud(false);
+    const auto frame1 = BeginStereo(session);
+    const auto pair1 = sources.For(frame1);
+    Require(session.EndStereoFrame(frame1, frame1, pair1, false, &hud, &frame1.head) &&
+                runtime.releases == 2 && runtime.hudReleases == 1,
+            "native cylinder HUD stereo submission failed");
+    const auto& sub1 = runtime.submissions.back();
+    Require(sub1.layerCount == 2 && sub1.cylinder.has_value(),
+            "xrEndFrame did not submit projection + native cylinder HUD layer");
+    Require(sub1.cylinder->layerFlags == XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT &&
+                sub1.cylinder->subImage.swapchain == runtime.lastHudRelease &&
+                sub1.cylinder->eyeVisibility == XR_EYE_VISIBILITY_BOTH &&
+                std::fabs(sub1.cylinder->aspectRatio - (4.0f / 3.0f)) < 1.0e-4f,
+            "native cylinder HUD layer parameters incorrect");
+    gpu.VerifyRestoredStates(pair1);
+#ifndef DWORIGINSVR_SKIP_HUD_PIXELS
+    {
+        auto* leftEye = reinterpret_cast<Swapchain*>(runtime.lastReleases[0]);
+        auto* hudSc = reinterpret_cast<Swapchain*>(runtime.lastHudRelease);
+        // Eye center must remain original orange-red (200,100,40), NOT green HUD.
+        const auto eyeCenter = readPixel(leftEye->image.Get(), sourceWidth / 2, sourceHeight / 2);
+        Require(eyeCenter[0] > 180 && eyeCenter[1] < 120 && eyeCenter[2] < 60,
+                "native cylinder mode unexpectedly baked HUD onto eye swapchain or altered eye color");
+        // Cylinder HUD swapchain: outer corner transparent (0,0,0,0), center opaque green (0,255,0,255).
+        const auto hudCorner = readPixel(hudSc->image.Get(), 0, 0);
+        const auto hudCenter = readPixel(hudSc->image.Get(), sourceWidth / 2, sourceHeight / 2);
+        Require(hudCorner[0] == 0 && hudCorner[1] == 0 && hudCorner[2] == 0 && hudCorner[3] == 0,
+                "native cylinder HUD border was not transparent");
+        Require(hudCenter[0] < 16 && hudCenter[1] > 240 && hudCenter[2] < 16 && hudCenter[3] > 240,
+                "native cylinder HUD center was not opaque green");
+    }
+#endif
+
+    // Case 2: 50% dark fullscreen fade -> eye swapchain is darkened across 100% of FOV,
+    // while cylinder HUD swapchain factors out the fade so border stays transparent alpha=0.
+    uploadHud(true);
+    const auto frame2 = BeginStereo(session);
+    Require(session.EndStereoFrame(frame2, frame2, sources.For(frame2), false, &hud, &frame2.head) &&
+                runtime.hudReleases == 2,
+            "native cylinder HUD with fullscreen fade failed");
+#ifndef DWORIGINSVR_SKIP_HUD_PIXELS
+    {
+        auto* leftEye = reinterpret_cast<Swapchain*>(runtime.lastReleases[0]);
+        auto* hudSc = reinterpret_cast<Swapchain*>(runtime.lastHudRelease);
+        const auto eyeCorner = readPixel(leftEye->image.Get(), 0, 0);
+        const auto eyeCenter = readPixel(leftEye->image.Get(), sourceWidth / 2, sourceHeight / 2);
+        // 50% linear darkening of sRGB 200 (~0.58 lin -> ~0.29 lin -> ~146 sRGB).
+        Require(eyeCorner[0] > 110 && eyeCorner[0] < 170 &&
+                    std::abs(static_cast<int>(eyeCorner[0]) - static_cast<int>(eyeCenter[0])) <= 4,
+                "full-FOV fade did not darken eye swapchain uniformly under native cylinder HUD mode");
+        const auto hudCorner = readPixel(hudSc->image.Get(), 0, 0);
+        const auto hudCenter = readPixel(hudSc->image.Get(), sourceWidth / 2, sourceHeight / 2);
+        Require(hudCorner[3] == 0, "fullscreen fade leaked alpha into cylinder HUD border");
+        Require(hudCenter[1] > 240 && hudCenter[3] > 240, "cylinder HUD center lost green icon during fade");
+    }
+#endif
+
+    session.Reset();
+    CheckBalanced();
+
+    // Case 3: Verify user option overrides disable depth and cylinder HUD cleanly.
+    StartRuntime(gpu);
+    runtime.offerDepthExtension = true;
+    runtime.offerCylinderExtension = true;
+    const dwvr::XrSessionOptions optOff{false, false};
+    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight, optOff),
+            "reconfigure with depth=off hud=shader failed");
+    Require(!runtime.depthExtensionEnabled && !runtime.cylinderExtensionEnabled,
+            "XrSessionOptions failed to disable depth and cylinder HUD extensions");
+    session.Reset();
+    CheckBalanced();
+    std::puts("PASS: native OpenXR cylinder HUD layer, full-FOV fade separation, and option overrides");
+}
+
 }  // namespace
 
 int main() {
     try {
+        TestNativeCylinderGeometryMatchesShaderMesh();
         const Gpu gpu;
         TestCurvedHudOverlay(gpu);
         TestCurvedHudFullscreenFade(gpu);
         TestCurvedHudDepthStamping(gpu);
+        TestNativeCylinderHudLayerAndFade(gpu);
         if (gpu.CheckDebugMessages()) {
             std::puts("PASS: D3D12 debug validation of curved HUD overlay and full-FOV fade");
         } else {

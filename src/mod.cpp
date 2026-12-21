@@ -121,7 +121,12 @@ public:
                 Log("The game queue did not return its D3D12 device.");
                 return;
             }
-            configured_ = xr_.Configure(device.Get(), queue, format_, width_, height_);
+            const auto& opts = ActiveVrRuntimeOptions();
+            const XrSessionOptions xrOpts{
+                opts.depthEnabled,
+                opts.hudLayerMode != VrHudLayerMode::Shader,
+            };
+            configured_ = xr_.Configure(device.Get(), queue, format_, width_, height_, xrOpts);
             if (!configured_) {
                 return;
             }
@@ -203,6 +208,19 @@ void Initialize() {
     Log(launch.message.c_str());
     if (!launch.activate) {
         return;
+    }
+    const auto runtimeOptions = EvaluateVrRuntimeOptions();
+    SetActiveVrRuntimeOptions(runtimeOptions);
+    {
+        const char* hudModeName = runtimeOptions.hudLayerMode == VrHudLayerMode::Shader
+                                      ? "shader"
+                                      : (runtimeOptions.hudLayerMode == VrHudLayerMode::Cylinder ? "cylinder" : "auto");
+        char optMsg[160]{};
+        std::snprintf(optMsg, sizeof(optMsg),
+                      "DWOriginsVR runtime options: depth=%s hudLayer=%s sharedShadows=%s.",
+                      runtimeOptions.depthEnabled ? "on" : "off", hudModeName,
+                      runtimeOptions.sharedShadowsEnabled ? "on" : "off");
+        Log(optMsg);
     }
     HMODULE self{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

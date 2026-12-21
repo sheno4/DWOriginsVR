@@ -124,7 +124,8 @@ extern "C" {
 
 XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties(
     const char*, std::uint32_t capacity, std::uint32_t* count, XrExtensionProperties* properties) {
-    const std::uint32_t total = runtime.offerDepthExtension ? 2u : 1u;
+    const std::uint32_t total =
+        1u + (runtime.offerDepthExtension ? 1u : 0u) + (runtime.offerCylinderExtension ? 1u : 0u);
     *count = total;
     if (capacity == 0) {
         return XR_SUCCESS;
@@ -132,25 +133,39 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties(
     if (capacity < total || !properties) {
         return XR_ERROR_SIZE_INSUFFICIENT;
     }
-    strcpy_s(properties[0].extensionName, XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
-    properties[0].extensionVersion = 1;
+    std::uint32_t idx = 0;
+    strcpy_s(properties[idx].extensionName, XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
+    properties[idx++].extensionVersion = 1;
     if (runtime.offerDepthExtension) {
-        strcpy_s(properties[1].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
-        properties[1].extensionVersion = 1;
+        strcpy_s(properties[idx].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+        properties[idx++].extensionVersion = 1;
+    }
+    if (runtime.offerCylinderExtension) {
+        strcpy_s(properties[idx].extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+        properties[idx++].extensionVersion = 1;
     }
     return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance) {
     runtime.depthExtensionEnabled = false;
+    runtime.cylinderExtensionEnabled = false;
     if (info && info->enabledExtensionNames) {
         for (std::uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-            if (info->enabledExtensionNames[i] &&
-                std::strcmp(info->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) {
+            if (!info->enabledExtensionNames[i]) {
+                continue;
+            }
+            if (std::strcmp(info->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) {
                 if (!runtime.offerDepthExtension) {
                     return XR_ERROR_EXTENSION_NOT_PRESENT;
                 }
                 runtime.depthExtensionEnabled = true;
+            } else if (std::strcmp(info->enabledExtensionNames[i],
+                                   XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
+                if (!runtime.offerCylinderExtension) {
+                    return XR_ERROR_EXTENSION_NOT_PRESENT;
+                }
+                runtime.cylinderExtensionEnabled = true;
             }
         }
     }
@@ -257,6 +272,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCre
     }
     auto& swapchain = *free;
     const bool isDepth = (info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool isHud = !isDepth && (info->usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) != 0;
     try {
         if (isDepth) {
             swapchain.image = MakeDepthTexture(runtime.device, info->width, info->height,
@@ -267,6 +283,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCre
                                           static_cast<DXGI_FORMAT>(info->format), D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
         swapchain.isDepth = isDepth;
+        swapchain.isHud = isHud;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return XR_ERROR_RUNTIME_FAILURE;
@@ -416,6 +433,9 @@ XRAPI_ATTR XrResult XRAPI_CALL xrReleaseSwapchainImage(XrSwapchain chain, const 
         ++runtime.depthReleases;
         runtime.lastDepthReleases[0] = runtime.lastDepthReleases[1];
         runtime.lastDepthReleases[1] = chain;
+    } else if (swapchain.isHud) {
+        ++runtime.hudReleases;
+        runtime.lastHudRelease = chain;
     } else {
         ++runtime.releases;
         runtime.lastReleases[0] = runtime.lastReleases[1];
@@ -455,6 +475,8 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info)
                         }
                     }
                 }
+            } else if (header->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+                result.cylinder = *reinterpret_cast<const XrCompositionLayerCylinderKHR*>(header);
             } else if (header->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
                 result.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(header);
             }
