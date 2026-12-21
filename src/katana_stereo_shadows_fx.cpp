@@ -26,6 +26,9 @@ std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSharedSubLightShadows{};
 std::atomic<bool> loggedSharedTertiaryShadows{};
 std::atomic<bool> loggedSharedLocalLightShadows{};
+std::atomic<bool> loggedSsaoAsymmetricRays{};
+std::atomic<bool> loggedClusterAsymmetricFrustum{};
+std::atomic<bool> loggedCsmAsymmetricBounds{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
 
@@ -589,6 +592,73 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void FixSsaoRayParam1(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rdi || ctx.r8 != ctx.rdi + 0x1340) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+        std::memcpy(reinterpret_cast<void*>(ctx.r8), ray.data(), sizeof(ray));
+        if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+void FixSsaoRayParam2(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+        std::memcpy(ctx.xmm9.f32, ray.data(), sizeof(ray));
+        if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+void FixClusterLightFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rdi || !ctx.rbp || ctx.rdx != ctx.rbp - 0x29) {
+        return;
+    }
+    auto* tempProjection = reinterpret_cast<std::byte*>(ctx.rdx);
+    const auto* sourceProjection = reinterpret_cast<const std::byte*>(ctx.rdi + 0xb0);
+    if (ApplyKatanaAsymmetricFrustumLens({tempProjection, 16 * sizeof(float)},
+                                         {sourceProjection, 16 * sizeof(float)}) &&
+        !loggedClusterAsymmetricFrustum.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana preserved asymmetric VR frustum offsets for clustered light culling.");
+    }
+}
+
+void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r14 || !ctx.rsp) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.r14 + 0xb0);
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricMaxTan({projection, 16 * sizeof(float)}, maxTanX, maxTanY)) {
+        return;
+    }
+    const auto tanX = ReadAt<float>(ctx.rsp + 0x38);
+    const auto tanY = ReadAt<float>(ctx.rsp + 0x40);
+    bool widened = false;
+    if (maxTanX > tanX) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x38), &maxTanX, sizeof(maxTanX));
+        widened = true;
+    }
+    if (maxTanY > tanY) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x40), &maxTanY, sizeof(maxTanY));
+        widened = true;
+    }
+    if (widened && !loggedCsmAsymmetricBounds.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana widened CSM shadow frustum tangents for asymmetric VR eye lenses.");
+    }
+}
+
 
 constexpr std::uint8_t kLocalLightShadowGateBytes[]{
     0x48, 0x85, 0xd2, 0x0f, 0x84, 0xc1, 0x3f, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x80, 0x06, 0x00, 0x00,
@@ -686,6 +756,21 @@ constexpr std::uint8_t kDeferredPointShadowGateBytes[]{
 constexpr std::uint8_t kHelperPointShadowGateBytes[]{
     0x8d, 0x42, 0xff, 0x83, 0xf8, 0x0e, 0x76, 0x14, 0x48, 0x8b, 0x05, 0x3e, 0x49, 0xf0, 0x01, 0x48,
 };
+constexpr std::uint8_t kSsaoRayParam1Bytes[]{
+    0xe8, 0x13, 0xe5, 0xc0, 0xfe, 0x48, 0x8b, 0x47, 0x20, 0x48, 0x85, 0xc0, 0x74, 0x51, 0x83, 0xb8,
+};
+constexpr std::uint8_t kSsaoRayParam2Bytes[]{
+    0x44, 0x0f, 0x11, 0x49, 0x04, 0x48, 0x8b, 0xcf, 0x45, 0x0f, 0x57, 0xd7, 0xe8, 0x19, 0x5b, 0x54,
+};
+constexpr std::uint8_t kClusterCullFrustum1Bytes[]{
+    0xe8, 0x07, 0x4d, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
+};
+constexpr std::uint8_t kClusterCullFrustum2Bytes[]{
+    0xe8, 0x75, 0x48, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
+};
+constexpr std::uint8_t kCsmShadowFrustumTanBytes[]{
+    0xe8, 0x39, 0x2a, 0xfe, 0xff, 0x44, 0x0f, 0x28, 0x84, 0x24, 0xa0, 0x05, 0x00, 0x00, 0x40, 0x32,
+};
 
 constexpr std::array kShadowFxSites{
     Site{0x1fa629d, kLocalLightShadowGateBytes, &ShareStereoLocalLightShadows},
@@ -702,6 +787,11 @@ constexpr std::array kShadowFxSites{
     Site{0x1a6acd0, kSpotShadowSlot, &EnableRightSubLightShadow},
     Site{0x1f90706, kDeferredPointShadowGateBytes, &EnableDeferredRightPointShadow},
     Site{0x1cb7103, kHelperPointShadowGateBytes, &EnableHelperRightPointShadow},
+    Site{0x1cf5ad8, kSsaoRayParam1Bytes, &FixSsaoRayParam1},
+    Site{0x1cf6f96, kSsaoRayParam2Bytes, &FixSsaoRayParam2},
+    Site{0x2372df4, kClusterCullFrustum1Bytes, &FixClusterLightFrustum},
+    Site{0x2373286, kClusterCullFrustum2Bytes, &FixClusterLightFrustum},
+    Site{0x23a9612, kCsmShadowFrustumTanBytes, &WidenCsmShadowFrustum},
     Site{0x1ed182d, kVolFogSkyLightBytes, &SupplyVolFogRightSkyLight},
     Site{0x1cab78b, kVolFogHelperSlotBytes, &EnableVolFogRightPointShadow},
     Site{0x2661c2f, kVolumetricFogHistory1Bytes, &DisableVolumetricFogCrossEyeHistory},

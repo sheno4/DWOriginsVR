@@ -675,10 +675,7 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
         if (unchanged && validRendered && ValidateStereoSources(rendered, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
             if (!commands[1]) stereo_perf::slotsBusy.Add();
-            const std::array<XrBlitUvRect, 2> uvs{
-                ComputeSymmetricFovUvRect(rendered.views[0].fov),
-                ComputeSymmetricFovUvRect(rendered.views[1].fov),
-            };
+            const std::array<XrBlitUvRect, 2> uvs{};
             const bool useHud = ValidateHudOverlay(hudOverlay);
             std::array<HudDrawArgs, 2> hudDraws{};
             bool useCylinderHud = false;
@@ -725,11 +722,20 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
             }
             if (copied && !loggedSymmetricCrop) {
                 loggedSymmetricCrop = true;
-                char message[192]{};
+                const auto leftDesc = sources[0].resource->GetDesc();
+                const auto rightDesc = sources[1].resource->GetDesc();
+                const bool leftDirect = directCopyCompatible &&
+                    TypelessFormat(leftDesc.Format) == TypelessFormat(submissionFormat) &&
+                    HasEyeDimensions(leftDesc, pair.eyes[0].extent);
+                const bool rightDirect = directCopyCompatible &&
+                    TypelessFormat(rightDesc.Format) == TypelessFormat(submissionFormat) &&
+                    HasEyeDimensions(rightDesc, pair.eyes[1].extent);
+                char message[224]{};
                 std::snprintf(message, sizeof(message),
-                              "OpenXR symmetric-frustum UV crop L=(%.4f,%.4f)+(%.4f,%.4f) R=(%.4f,%.4f)+(%.4f,%.4f).",
-                              uvs[0].uOffset, uvs[0].vOffset, uvs[0].uScale, uvs[0].vScale,
-                              uvs[1].uOffset, uvs[1].vOffset, uvs[1].uScale, uvs[1].vScale);
+                              "OpenXR native asymmetric 1:1 eye transfer active (zero UV crop, directCopy=%u/%u, L=%llux%u R=%llux%u).",
+                              leftDirect ? 1u : 0u, rightDirect ? 1u : 0u,
+                              static_cast<unsigned long long>(leftDesc.Width), leftDesc.Height,
+                              static_cast<unsigned long long>(rightDesc.Width), rightDesc.Height);
                 Log(message);
             }
         }

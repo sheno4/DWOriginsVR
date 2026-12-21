@@ -1067,14 +1067,18 @@ bool TestMoraleHudAlignedView1Camera() {
             }
             std::memcpy(eyeCam.data(), fullEyeCam.data(), eyeCam.size());
 
-            // Check cleared roll and symmetric projection (_31 == 0, _32 == 0).
+            // Check cleared roll and exact asymmetric OpenXR projection.
             float writtenRoll = 1.0f;
             std::memcpy(&writtenRoll, fullEyeCam.data() + 0x150, sizeof(writtenRoll));
             XMFLOAT4X4 eyeProj{};
             std::memcpy(&eyeProj, eyeCam.data() + 0xc0, sizeof(eyeProj));
-            if (!Near(writtenRoll, 0.0f, 1.0e-6f) || !Near(eyeProj._31, 0.0f, 1.0e-6f) ||
-                !Near(eyeProj._32, 0.0f, 1.0e-6f)) {
-                std::fprintf(stderr, "FAIL: BuildHudAligned roll/proj asymmetry for %s eye %u\n", hc.label, eyeIdx);
+            const XMFLOAT4X4 expectedProj = MakeAsymmetricReverseDepthProj(eyes[eyeIdx].fov);
+            if (!Near(writtenRoll, 0.0f, 1.0e-6f) ||
+                !Near(eyeProj._11, expectedProj._11, 1.0e-5f) ||
+                !Near(eyeProj._22, expectedProj._22, 1.0e-5f) ||
+                !Near(eyeProj._31, expectedProj._31, 1.0e-5f) ||
+                !Near(eyeProj._32, expectedProj._32, 1.0e-5f)) {
+                std::fprintf(stderr, "FAIL: BuildHudAligned roll/proj mismatch for %s eye %u\n", hc.label, eyeIdx);
                 return false;
             }
 
@@ -1087,10 +1091,9 @@ bool TestMoraleHudAlignedView1Camera() {
                 std::fprintf(stderr, "FAIL: CurvedHud reference evaluation failed for %s eye %u\n", hc.label, eyeIdx);
                 return false;
             }
-            const XrBlitUvRect uvRect = ComputeSymmetricFovUvRect(eyes[eyeIdx].fov);
             const std::span<const std::byte, 64> eyeVp{eyeCam.data() + 0x100, 64};
 
-            // Verify exact convergence across all authored .g1e particle depths.
+            // Verify exact 1:1 convergence (zero UV crop) across all authored .g1e particle depths.
             for (const float zAsset : kAssetDepths) {
                 const XMVECTOR pCam = XMVectorSet(refNdcX * authoredTanHalfX * zAsset,
                                                   refNdcY * authoredTanHalfY * zAsset,
@@ -1098,19 +1101,12 @@ bool TestMoraleHudAlignedView1Camera() {
                 const XMVECTOR pWorld = XMVector4Transform(pCam, nativeCamToWorld);
                 XMFLOAT3 pw{};
                 XMStoreFloat3(&pw, pWorld);
-                float symNdcX{}, symNdcY{};
-                if (!ProjectKatanaWorldToNdc({pw.x, pw.y, pw.z}, eyeVp, symNdcX, symNdcY)) {
+                float xrNdcX{}, xrNdcY{};
+                if (!ProjectKatanaWorldToNdc({pw.x, pw.y, pw.z}, eyeVp, xrNdcX, xrNdcY)) {
                     std::fprintf(stderr, "FAIL: particle projection failed for %s eye %u z=%g\n",
                                  hc.label, eyeIdx, zAsset);
                     return false;
                 }
-                // Apply exact XrBlit crop from symmetric render target to asymmetric OpenXR swapchain.
-                const float uSym = 0.5f + 0.5f * symNdcX;
-                const float vSym = 0.5f - 0.5f * symNdcY;
-                const float uXr = (uSym - uvRect.uOffset) / uvRect.uScale;
-                const float vXr = (vSym - uvRect.vOffset) / uvRect.vScale;
-                const float xrNdcX = 2.0f * uXr - 1.0f;
-                const float xrNdcY = 1.0f - 2.0f * vXr;
                 if (!Near(xrNdcX, hudNdc[0], 1.0e-3f) || !Near(xrNdcY, hudNdc[1], 1.0e-3f)) {
                     std::fprintf(stderr,
                                  "FAIL: %s eye %u z=%g VFX NDC (%g,%g) != CurvedHUD NDC (%g,%g)\n",

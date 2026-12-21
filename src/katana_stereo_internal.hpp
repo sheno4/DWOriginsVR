@@ -147,31 +147,25 @@ inline bool SetProjection(CameraFields& camera, const XrFovf& fov) noexcept {
     const float top = std::tan(fov.angleUp);
     const float horizontalSpan = right - left;
     const float verticalSpan = top - bottom;
-    if (horizontalSpan <= 0.0f || verticalSpan <= 0.0f) {
-        return false;
-    }
-
-    const float tanHalfX = std::fmax(std::fabs(left), std::fabs(right));
-    const float tanHalfY = std::fmax(std::fabs(bottom), std::fabs(top));
-    if (!std::isfinite(tanHalfX) || !std::isfinite(tanHalfY) ||
-        tanHalfX <= 0.0f || tanHalfY <= 0.0f) {
+    if (!std::isfinite(horizontalSpan) || !std::isfinite(verticalSpan) ||
+        horizontalSpan <= 0.0f || verticalSpan <= 0.0f) {
         return false;
     }
 
     auto& p = camera.projection;
     const float clipWScale = -p._34;
-    // Render Katana with a strictly symmetric bounding projection so every
-    // engine shader and frustum builder that assumes _31 == 0 and _32 == 0
-    // (deferred lighting, shadows, sky, volumetric fog, SSAO, post-effects)
-    // matches the geometry pass pixel-for-pixel. XrBlit crops the exact
-    // asymmetric OpenXR sub-rectangle when transferring to the headset.
-    p._11 = clipWScale / tanHalfX;
-    p._22 = clipWScale / tanHalfY;
-    p._31 = 0.0f;
-    p._32 = 0.0f;
+    // Render Katana directly with the exact asymmetric OpenXR eye frustum so
+    // 100% of rendered pixels map 1:1 to the headset swapchain with zero UV crop.
+    // Engine passes that reconstruct rays or frusta from (verticalFov, aspect)
+    // are synchronized via dedicated hooks (SSAO, cluster culling, CSM, sky,
+    // horizon clip, and OceanSim).
+    p._11 = 2.0f * clipWScale / horizontalSpan;
+    p._22 = 2.0f * clipWScale / verticalSpan;
+    p._31 = clipWScale * (right + left) / horizontalSpan;
+    p._32 = clipWScale * (top + bottom) / verticalSpan;
 
-    camera.verticalFov = 2.0f * std::atan(tanHalfY);
-    camera.aspect = tanHalfX / tanHalfY;
+    camera.verticalFov = 2.0f * std::atan(verticalSpan * 0.5f);
+    camera.aspect = horizontalSpan / verticalSpan;
     return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f &&
            std::isfinite(camera.verticalFov) && camera.verticalFov > 0.0f &&
            std::isfinite(camera.aspect) && camera.aspect > 0.0f;

@@ -382,7 +382,7 @@ bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& le
 
     // Rigid zero-roll rotation mapping View 1's authored corner ray directly
     // onto this eye's ray to the 3D curved HUD point (refU, refV). Combined
-    // with the unscaled symmetric OpenXR projection, this yields exact HUD
+    // with the exact asymmetric OpenXR projection, this yields exact HUD
     // convergence in both eyes at every head yaw/pitch/roll with zero particle
     // stretching, zero angular swimming, and zero sensitivity to .g1e depth.
     XMMATRIX authFrame{};

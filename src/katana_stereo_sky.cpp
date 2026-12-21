@@ -337,6 +337,40 @@ void PreserveHorizonClipUpB(SafetyHookContext& ctx) noexcept {
     PreserveHorizonClipUp(ctx, -0x30);
 }
 
+void FixHorizonClipAAsymmetricY(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || !ctx.rbp ||
+        (work.slot != 0u && work.slot != kKatanaStereoRightSlot)) {
+        return;
+    }
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const auto* view = work.pair->views[eye];
+    if (!view) {
+        return;
+    }
+    // 0x267C890 computes symmetric horizon NDC Y = tan(theta) / tan(vfov / 2)
+    // from the stack camera copy at [rbp-0xB0] (vfov at +0x98, aspect at +0x9C).
+    // Verify this call matches the active stereo eye before shifting by -_32 / (-_34).
+    const float copiedVfov = ReadAt<float>(ctx.rbp + 0x98);
+    const float copiedAspect = ReadAt<float>(ctx.rbp + 0x9c);
+    const float eyeVfov = Read<float>(view, 0x148);
+    const float eyeAspect = Read<float>(view, 0x14c);
+    if (!std::isfinite(copiedVfov) || !std::isfinite(copiedAspect) ||
+        std::fabs(copiedVfov - eyeVfov) > 1.0e-4f || std::fabs(copiedAspect - eyeAspect) > 1.0e-4f) {
+        return;
+    }
+    const float p32 = Read<float>(view, 0xc0 + 9 * sizeof(float));
+    const float p34 = Read<float>(view, 0xc0 + 11 * sizeof(float));
+    if (!std::isfinite(p32) || !std::isfinite(p34) || p34 >= -1.0e-4f || std::fabs(p32) <= 1.0e-5f) {
+        return;
+    }
+    ctx.xmm6.f32[0] -= p32 / (-p34);
+    static std::atomic<bool> loggedHorizonClipAsym{};
+    if (!loggedHorizonClipAsym.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana applied asymmetric vertical frustum offset to HorizonClipA.");
+    }
+}
+
 void ObserveSkyDrawResult(SafetyHookContext& ctx) noexcept {
     if (recording.skyDrawCallerStack == ctx.rsp) {
         recording.skyCameraPayload = nullptr;
@@ -589,6 +623,9 @@ constexpr std::uint8_t kHorizonClipUpABytes[]{
 constexpr std::uint8_t kHorizonClipUpBBytes[]{
     0x0f, 0x28, 0xc8, 0x0f, 0x5c, 0x4d, 0xc0, 0x0f, 0x29, 0x55, 0xd0, 0xc7, 0x85, 0xf0, 0x00,
 };
+constexpr std::uint8_t kHorizonClipAExitBytes[]{
+    0x0f, 0x28, 0xc6, 0x48, 0x8b, 0x8d, 0xc0, 0x00, 0x00, 0x00, 0x48, 0x33, 0xcc, 0xe8, 0xc1, 0x30,
+};
 constexpr std::uint8_t kStaticNatureFlag4ProjBytes[]{
     0x0f, 0x28, 0x85, 0x10, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x50, 0x05, 0x00, 0x00,
 };
@@ -616,6 +653,7 @@ constexpr std::array kSkySites{
     Site{0x2617fbe, kCloudCoordinates, &AlignCloudCoordinates},
     Site{0x261701a, kSkyRayOptics, &PreserveSkyRayOptics<4>},
     Site{0x267c908, kHorizonClipUpABytes, &PreserveHorizonClipUpA},
+    Site{0x267cb5d, kHorizonClipAExitBytes, &FixHorizonClipAAsymmetricY},
     Site{0x267ccb6, kHorizonClipUpBBytes, &PreserveHorizonClipUpB},
     Site{kSkyDrawResultRva, kSkyDrawResult, &ObserveSkyDrawResult},
     Site{0x1ee4515, kSkySplitComposite, &ObserveSkyComposite},
