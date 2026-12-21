@@ -1,0 +1,280 @@
+#pragma once
+
+#include <openxr/openxr.h>
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace dwvr {
+
+enum class FastReadStatus : std::uint8_t {
+    Hit = 0,
+    Miss = 1,
+    Contended = 2,
+};
+
+// Lock-free seqlock cache for the most recently published stereo (scene, package)
+// pair. Written exclusively under the handoff SRWLOCK; read on every worker-thread
+// Scene::Submit* / WorldTraversal hook without acquiring a shared lock.
+class PreparedStereoFastCache {
+public:
+    void Publish(std::uintptr_t scene, std::uintptr_t package) noexcept {
+        const auto s = seq_.load(std::memory_order_relaxed);
+        seq_.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        scene_.store(scene, std::memory_order_relaxed);
+        package_.store(package, std::memory_order_relaxed);
+        seq_.store(s + 2u, std::memory_order_release);
+    }
+
+    void Clear() noexcept { Publish(0u, 0u); }
+
+    void InvalidateIfPackage(std::uintptr_t package) noexcept {
+        if (package != 0u && package_.load(std::memory_order_relaxed) == package) {
+            Clear();
+        }
+    }
+
+    bool Matches(std::uintptr_t scene, std::uintptr_t package) const noexcept {
+        if (!scene || !package) {
+            return false;
+        }
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            const auto s1 = seq_.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) {
+                continue;
+            }
+            const auto cachedScene = scene_.load(std::memory_order_relaxed);
+            const auto cachedPkg = package_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq_.load(std::memory_order_relaxed) == s1) {
+                return cachedScene == scene && cachedPkg == package;
+            }
+        }
+        return false;
+    }
+
+    bool MatchesPackage(std::uintptr_t package) const noexcept {
+        if (!package) {
+            return false;
+        }
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            const auto s1 = seq_.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) {
+                continue;
+            }
+            const auto cachedPkg = package_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq_.load(std::memory_order_relaxed) == s1) {
+                return cachedPkg == package;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::atomic<std::uint64_t> seq_{0u};
+    std::atomic<std::uintptr_t> scene_{0u};
+    std::atomic<std::uintptr_t> package_{0u};
+};
+
+// Lock-free seqlock snapshot for active OpenXR head tracking poses read by
+// high-frequency frustum-culling and overhead-UI hooks across worker threads.
+// All payload fields are relaxed atomics so concurrent readers never incur a
+// C++ data race; writers are serialized by the caller's exclusive lock.
+class HeadTrackingFastSnapshot {
+public:
+    void Store(const XrPosef& anchor, const std::array<XrView, 2>& eyes,
+               std::uintptr_t scene, std::uint64_t tickMs) noexcept {
+        const auto s = seq_.load(std::memory_order_relaxed);
+        seq_.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+
+        std::array<float, kFloatCount> raw{};
+        PackPose(anchor, raw.data());
+        PackPose(eyes[0].pose, raw.data() + 7u);
+        PackFov(eyes[0].fov, raw.data() + 14u);
+        PackPose(eyes[1].pose, raw.data() + 18u);
+        PackFov(eyes[1].fov, raw.data() + 25u);
+        for (std::size_t i = 0; i < kFloatCount; ++i) {
+            floats_[i].store(std::bit_cast<std::uint32_t>(raw[i]), std::memory_order_relaxed);
+        }
+        scene_.store(scene, std::memory_order_relaxed);
+        tickMs_.store(tickMs, std::memory_order_relaxed);
+        valid_.store(1u, std::memory_order_relaxed);
+
+        seq_.store(s + 2u, std::memory_order_release);
+    }
+
+    void Clear() noexcept {
+        const auto s = seq_.load(std::memory_order_relaxed);
+        seq_.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        valid_.store(0u, std::memory_order_relaxed);
+        scene_.store(0u, std::memory_order_relaxed);
+        tickMs_.store(0u, std::memory_order_relaxed);
+        seq_.store(s + 2u, std::memory_order_release);
+    }
+
+    FastReadStatus TryRead(std::uint64_t nowTickMs, std::uint64_t maxAgeMs,
+                           std::uintptr_t requiredScene, XrPosef& outAnchor,
+                           std::array<XrView, 2>& outEyes, std::uintptr_t* outScene = nullptr) const noexcept {
+        for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+            const auto s1 = seq_.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) {
+                continue;
+            }
+            const auto valid = valid_.load(std::memory_order_relaxed);
+            const auto scene = scene_.load(std::memory_order_relaxed);
+            const auto tickMs = tickMs_.load(std::memory_order_relaxed);
+            std::array<float, kFloatCount> raw{};
+            if (valid != 0u) {
+                for (std::size_t i = 0; i < kFloatCount; ++i) {
+                    raw[i] = std::bit_cast<float>(floats_[i].load(std::memory_order_relaxed));
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq_.load(std::memory_order_relaxed) != s1) {
+                continue;
+            }
+            if (valid == 0u || (requiredScene != 0u && scene != requiredScene)) {
+                return FastReadStatus::Miss;
+            }
+            if (nowTickMs >= tickMs && (nowTickMs - tickMs) > maxAgeMs) {
+                return FastReadStatus::Miss;
+            }
+            UnpackPose(raw.data(), outAnchor);
+            outEyes[0] = XrView{XR_TYPE_VIEW, nullptr, {}, {}};
+            outEyes[1] = XrView{XR_TYPE_VIEW, nullptr, {}, {}};
+            UnpackPose(raw.data() + 7u, outEyes[0].pose);
+            UnpackFov(raw.data() + 14u, outEyes[0].fov);
+            UnpackPose(raw.data() + 18u, outEyes[1].pose);
+            UnpackFov(raw.data() + 25u, outEyes[1].fov);
+            if (outScene) {
+                *outScene = scene;
+            }
+            return FastReadStatus::Hit;
+        }
+        return FastReadStatus::Contended;
+    }
+
+private:
+    static constexpr std::size_t kFloatCount = 29u;
+
+    static void PackPose(const XrPosef& p, float* dst) noexcept {
+        dst[0] = p.orientation.x;
+        dst[1] = p.orientation.y;
+        dst[2] = p.orientation.z;
+        dst[3] = p.orientation.w;
+        dst[4] = p.position.x;
+        dst[5] = p.position.y;
+        dst[6] = p.position.z;
+    }
+
+    static void UnpackPose(const float* src, XrPosef& p) noexcept {
+        p.orientation = {src[0], src[1], src[2], src[3]};
+        p.position = {src[4], src[5], src[6]};
+    }
+
+    static void PackFov(const XrFovf& f, float* dst) noexcept {
+        dst[0] = f.angleLeft;
+        dst[1] = f.angleRight;
+        dst[2] = f.angleUp;
+        dst[3] = f.angleDown;
+    }
+
+    static void UnpackFov(const float* src, XrFovf& f) noexcept {
+        f = {src[0], src[1], src[2], src[3]};
+    }
+
+    std::atomic<std::uint64_t> seq_{0u};
+    std::atomic<std::uint32_t> valid_{0u};
+    std::atomic<std::uintptr_t> scene_{0u};
+    std::atomic<std::uint64_t> tickMs_{0u};
+    std::array<std::atomic<std::uint32_t>, kFloatCount> floats_{};
+};
+
+// Thread-local per-wrapper O(1) cache mapping DrawPacket* -> resolved overhead
+// anchor + pivot so right-eye #328 draws (and repeated packet uploads on left)
+// resolve without re-acquiring packetLock or re-scanning layout chains.
+template <typename AnchorT, std::size_t Capacity = 1024u>
+class PacketAnchorFrameCache {
+    static_assert((Capacity & (Capacity - 1u)) == 0u);
+    static constexpr std::size_t kMaxEntries = (Capacity * 3u) / 4u;
+
+public:
+    void Clear() noexcept {
+        if (count_ == 0u) {
+            return;
+        }
+        slots_.fill({});
+        count_ = 0u;
+    }
+
+    bool Find(std::uintptr_t packet, const AnchorT*& outAnchor, bool& outHasPivot,
+              std::array<float, 3>& outPivot) const noexcept {
+        if (!packet || count_ == 0u) {
+            return false;
+        }
+        std::size_t idx = Hash(packet);
+        for (std::size_t probe = 0; probe < Capacity; ++probe) {
+            const auto& slot = slots_[(idx + probe) & (Capacity - 1u)];
+            if (!slot.packet) {
+                return false;
+            }
+            if (slot.packet == packet) {
+                outAnchor = slot.anchor;
+                outHasPivot = slot.hasPivot;
+                outPivot = slot.pivot;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Insert(std::uintptr_t packet, const AnchorT* anchor, bool hasPivot,
+                const std::array<float, 3>& pivot) noexcept {
+        if (!packet || count_ >= kMaxEntries) {
+            return;
+        }
+        std::size_t idx = Hash(packet);
+        for (std::size_t probe = 0; probe < Capacity; ++probe) {
+            auto& slot = slots_[(idx + probe) & (Capacity - 1u)];
+            if (!slot.packet) {
+                slot = Entry{packet, anchor, hasPivot, pivot};
+                ++count_;
+                return;
+            }
+            if (slot.packet == packet) {
+                slot = Entry{packet, anchor, hasPivot, pivot};
+                return;
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t Count() const noexcept { return count_; }
+
+private:
+    struct Entry {
+        std::uintptr_t packet{};
+        const AnchorT* anchor{};
+        bool hasPivot{};
+        std::array<float, 3> pivot{};
+    };
+
+    static std::size_t Hash(std::uintptr_t packet) noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(packet) >> 4;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 27;
+        return static_cast<std::size_t>(h & (Capacity - 1u));
+    }
+
+    std::array<Entry, Capacity> slots_{};
+    std::size_t count_{};
+};
+
+}  // namespace dwvr

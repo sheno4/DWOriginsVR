@@ -3,6 +3,7 @@
 #include "katana_stereo.hpp"
 #include "katana_water_parity.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <array>
 #include <atomic>
@@ -268,6 +269,90 @@ void CopyOceanSimUpdateTail(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void SkipRightOceanSimGpuBuild(SafetyHookContext& ctx) noexcept {
+    // 0x266746F (OceanSim pre-draw, rdi=OceanSim, sil==0):
+    // Left eye runs WaveRT render (0x2667C30) + 3 GPU FFT compute dispatches +
+    // displacement render into [left+0x160][[left+0x144]] and [left+0x2C0].
+    // Right eye keeps its own tile/horizon VB & fence rings, skips the duplicate
+    // GPU FFT/WaveRT build cleanly via 0x26676AE, and binds left's finished
+    // textures read-only inside OceanSim::Draw.
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || !ctx.rdi) {
+        return;
+    }
+    const auto ringCapacity = ReadAt<std::uint32_t>(ctx.rdi + kOceanSimRingCapacity);
+    const auto ringIndex = ReadAt<std::uint32_t>(ctx.rdi + kOceanSimRingIndex);
+    const auto fftTexArray = ReadAt<std::uintptr_t>(ctx.rdi + kOceanSimFftTexArray);
+    const auto waveRt = ReadAt<std::uintptr_t>(ctx.rdi + kOceanSimWaveRt);
+    const bool buildsFft = ReadAt<std::uint8_t>(ctx.rdi + kOceanSimEnableFft) != 0u;
+    const bool buildsWaveRt = ReadAt<std::uint8_t>(ctx.rdi + kOceanSimEnableWaveRt) != 0u &&
+                              Read<std::uint8_t>(gameImage + kOceanSimWaveRtGlobalEnableRva) != 0u;
+    const bool validFftSlot =
+        !buildsFft ||
+        (fftTexArray != 0u && ringCapacity != 0u && ringIndex < ringCapacity &&
+         ReadAt<std::uintptr_t>(fftTexArray + static_cast<std::size_t>(ringIndex) * sizeof(void*)) != 0u);
+    const bool validWaveRt = !buildsWaveRt || waveRt != 0u;
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot snap{
+        ctx.rdi,
+        ringIndex,
+        fftTexArray,
+        waveRt,
+        buildsFft && validFftSlot,
+        buildsWaveRt && validWaveRt,
+    };
+    auto& sync = recording.waterParity.oceanSims;
+    const auto* left = sync.OnGpuBuild(*eye, snap);
+    if (*eye == 0u || !left || (!buildsFft && !buildsWaveRt)) {
+        return;
+    }
+    if (left->buildsFft != buildsFft || left->buildsWaveRt != buildsWaveRt) {
+        return;
+    }
+    if (left->oceanSim != ctx.rdi) {
+        if (!AreOceanSimStereoTwins(AsBytes(left->oceanSim), AsBytes(ctx.rdi))) {
+            return;
+        }
+        sync.ActivateGpuShare(ctx.rdi, *left);
+    } else {
+        sync.NoteGpuShare();
+    }
+    ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + kOceanSimGpuBuildSkipRva);
+    stereo_perf::oceanFftShared.Add();
+    static std::atomic<bool> loggedOceanGpuShare{};
+    if (!loggedOceanGpuShare.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana shared left-eye OceanSim GPU FFT and WaveRT textures read-only with the native right eye.");
+    }
+}
+
+void BindLeftOceanFftTexture(SafetyHookContext& ctx) noexcept {
+    // 0x2668610 (OceanSim::Draw, r12=OceanSim): immediately before
+    // mov r8, [r8+rax*8]; call 0x141992AB0. Redirect right twin to left's
+    // freshly rendered FFT displacement texture read-only.
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || *eye != 1u || !ctx.r12) {
+        return;
+    }
+    const auto* share = recording.waterParity.oceanSims.FindGpuShare(ctx.r12);
+    if (share && share->shareFft && share->leftFftTexArray != 0u) {
+        ctx.rax = share->leftRingIndex;
+        ctx.r8 = share->leftFftTexArray;
+    }
+}
+
+void BindLeftOceanWaveRtTexture(SafetyHookContext& ctx) noexcept {
+    // 0x26697A4 (OceanSim::Draw, r12=OceanSim): immediately before
+    // test r9, r9; je ...; lea r8, [r9+0x10]; call [rax+0x118]. Redirect right
+    // twin to left's freshly rendered WaveRT texture read-only.
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || *eye != 1u || !ctx.r12) {
+        return;
+    }
+    const auto* share = recording.waterParity.oceanSims.FindGpuShare(ctx.r12);
+    if (share && share->shareWaveRt && share->leftWaveRt != 0u) {
+        ctx.r9 = share->leftWaveRt;
+    }
+}
+
 void PreserveOceanSimMeshProjection(SafetyHookContext& ctx) noexcept {
     const auto eye = ActiveStereoWaterEye();
     if (!eye || !ctx.rbp || !ctx.r14) {
@@ -316,6 +401,15 @@ constexpr std::uint8_t kOceanSimUpdateTailBytes[]{
 constexpr std::uint8_t kOceanFftCreateSeedBytes[]{
     0x89, 0x83, 0xdc, 0x00, 0x00, 0x00, 0x45, 0x8b, 0xcd, 0x48, 0x8b, 0x94, 0x24, 0xb8, 0x00, 0x00, 0x00,
 };
+constexpr std::uint8_t kOceanSimGpuBuildGateBytes[]{
+    0x40, 0x38, 0xb7, 0xc1, 0x07, 0x00, 0x00, 0x74, 0x14, 0x40, 0x38, 0x35, 0x2f, 0x48, 0x55, 0x01,
+};
+constexpr std::uint8_t kOceanSimDrawFftBindBytes[]{
+    0x44, 0x8d, 0x4f, 0x10, 0x4d, 0x8b, 0x04, 0xc0, 0xe8, 0x93, 0xa4, 0x32, 0xff, 0x4d, 0x8b, 0x84,
+};
+constexpr std::uint8_t kOceanSimDrawWaveRtBindBytes[]{
+    0x4d, 0x85, 0xc9, 0x74, 0x15, 0x48, 0x8b, 0x03, 0x4d, 0x8d, 0x41, 0x10, 0xba, 0x15, 0x00, 0x00,
+};
 constexpr std::uint8_t kOceanSimMeshProjBytes[]{
     0x0f, 0x28, 0x85, 0xc0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x00, 0x01, 0x00, 0x00,
 };
@@ -333,6 +427,9 @@ constexpr std::array kWaterFxSites{
     Site{0x26662b0, kOceanSimVirtualUpdateBytes, &SyncOceanSimUpdate},
     Site{0x26664cc, kOceanSimUpdateTailBytes, &CopyOceanSimUpdateTail},
     Site{0x26b9119, kOceanFftCreateSeedBytes, &SeedStereoOceanFft},
+    Site{0x266746f, kOceanSimGpuBuildGateBytes, &SkipRightOceanSimGpuBuild},
+    Site{0x2668610, kOceanSimDrawFftBindBytes, &BindLeftOceanFftTexture},
+    Site{0x26697a4, kOceanSimDrawWaveRtBindBytes, &BindLeftOceanWaveRtTexture},
     Site{0x2668b13, kOceanSimMeshProjBytes, &PreserveOceanSimMeshProjection},
 };
 

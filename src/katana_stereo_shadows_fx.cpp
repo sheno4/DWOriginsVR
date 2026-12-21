@@ -25,6 +25,7 @@ thread_local std::array<const void*, 2> lastVolFogStates{};
 std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSharedSubLightShadows{};
 std::atomic<bool> loggedSharedTertiaryShadows{};
+std::atomic<bool> loggedSharedLocalLightShadows{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
 
@@ -110,6 +111,33 @@ void InvalidateSharedStaticShadowCache(SafetyHookContext& ctx) noexcept {
     std::memcpy(reinterpret_cast<void*>(ctx.rcx + kStaticShadowDirtyOffset), &kDirty, sizeof(kDirty));
     if (FirstReport(Stage::WorldShadowStaticCacheReset)) {
         Log("Katana invalidated the shared static shadow map cache per eye.");
+    }
+}
+
+void ShareStereoLocalLightShadows(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rbp || !ctx.rdx ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.scene.package ||
+        ReadAt<const void*>(ctx.rbp - 0x48) != work.context) {
+        return;
+    }
+    // LightPass #28 (0x1FA6190) renders point/spot local-light shadow arrays
+    // (TCubicShadowmapArray, TPlanarShadowmapArray, TCubicESMArray, TPlanarESMArray)
+    // into shared world-space shadow atlases already remapped to slot 0 for the
+    // right eye. Skip the duplicate right-eye pass via native je 0x1FAA267.
+    if (work.slot == 0u && work.colorEyes == 0u &&
+        reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[0]) {
+        work.leftLocalLightShadowRendered = true;
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[1] &&
+        ActiveVrRuntimeOptions().sharedShadowsEnabled && work.leftLocalLightShadowRendered) {
+        ctx.rdx = 0u;
+        stereo_perf::localLightShadowsShared.Add();
+        if (!loggedSharedLocalLightShadows.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana shared left-eye LightPass local point/spot shadow maps with the native right eye.");
+        }
     }
 }
 
@@ -512,6 +540,9 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
 }
 
 
+constexpr std::uint8_t kLocalLightShadowGateBytes[]{
+    0x48, 0x85, 0xd2, 0x0f, 0x84, 0xc1, 0x3f, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x80, 0x06, 0x00, 0x00,
+};
 constexpr std::uint8_t kWorldShadowMainGateBytes[]{
     0x48, 0x85, 0xc0, 0x0f, 0x84, 0x02, 0x0b, 0x00, 0x00, 0x48, 0x05, 0x50, 0x02, 0x00, 0x00,
 };
@@ -601,6 +632,7 @@ constexpr std::uint8_t kHelperPointShadowGateBytes[]{
 };
 
 constexpr std::array kShadowFxSites{
+    Site{0x1fa629d, kLocalLightShadowGateBytes, &ShareStereoLocalLightShadows},
     Site{0x1ef10b1, kWorldShadowMainGateBytes, &ShareStereoDirectionalShadow},
     Site{0x1ef1bc3, kWorldShadowSubLightGateBytes, &SkipRightSharedSubLightShadows},
     Site{0x1ef2a47, kWorldShadowTertiaryGateBytes, &ShareStereoTertiaryShadow},

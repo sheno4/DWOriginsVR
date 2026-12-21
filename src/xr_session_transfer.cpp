@@ -97,16 +97,11 @@ bool XrSession::Impl::RecordEyeList(CopyCommands& commands, ID3D12Resource* dest
     ID3D12Resource* retainedHudGray = nullptr;
     if (hudDraw && hudDraw->blackResource && hudDraw->grayResource) {
         if (hudFadeOnly) {
-            if (curvedHud.RecordFullFovFadeOnly(commands.list.Get(), commandSlot, destination,
-                                                hudDraw->blackResource, hudDraw->blackState,
-                                                hudDraw->grayResource, hudDraw->grayState)) {
-                retainedHudBlack = hudDraw->blackResource;
-                retainedHudGray = hudDraw->grayResource;
-            }
             if (hudCylinderDestination) {
-                if (!curvedHud.RecordMatteResolve(commands.list.Get(), commandSlot, hudCylinderDestination,
-                                                  hudDraw->blackResource, hudDraw->blackState,
-                                                  hudDraw->grayResource, hudDraw->grayState)) {
+                if (!curvedHud.RecordFullFovFadeAndMatteResolve(commands.list.Get(), commandSlot,
+                                                                destination, hudCylinderDestination,
+                                                                hudDraw->blackResource, hudDraw->blackState,
+                                                                hudDraw->grayResource, hudDraw->grayState)) {
                     commands.list->Close();
                     return false;
                 }
@@ -128,6 +123,11 @@ bool XrSession::Impl::RecordEyeList(CopyCommands& commands, ID3D12Resource* dest
                                   static_cast<double>(hudParams.cylinderRadiusMeters));
                     Log(msg);
                 }
+            } else if (curvedHud.RecordFullFovFadeOnly(commands.list.Get(), commandSlot, destination,
+                                                       hudDraw->blackResource, hudDraw->blackState,
+                                                       hudDraw->grayResource, hudDraw->grayState)) {
+                retainedHudBlack = hudDraw->blackResource;
+                retainedHudGray = hudDraw->grayResource;
             }
         } else {
             const CurvedHudParams hudParams{};

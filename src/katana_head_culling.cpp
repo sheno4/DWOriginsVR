@@ -3,6 +3,7 @@
 #include "katana_stereo_ui.hpp"
 #include "log.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -35,14 +36,9 @@ void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
         0xc62316, 0xc6232d, 0xc66ab1, 0xc66ac8, 0xc67199, 0xc671b0,
         0x108af32,
     };
-    bool matched = false;
-    for (const auto expected : kCullingCopyReturns) {
-        if (returnRva == expected) {
-            matched = true;
-            break;
-        }
-    }
-    if (!matched) {
+    static_assert(std::ranges::is_sorted(kCullingCopyReturns));
+    if (returnRva < kCullingCopyReturns.front() || returnRva > kCullingCopyReturns.back() ||
+        !std::binary_search(kCullingCopyReturns.begin(), kCullingCopyReturns.end(), returnRva)) {
         return;
     }
     XrPosef anchor{};

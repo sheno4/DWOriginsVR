@@ -51,10 +51,7 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
     // Count every wrapper, including ones which failed to capture both colors.
     // Trace every frame only on request. Opening the log in a draw loop can
     // otherwise cause missed handoffs on the render thread.
-    static const bool trace = [] {
-        wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"DWORIGINSVR_STEREO_TRACE", value, 2) == 1 && value[0] == L'1';
-    }();
+    const bool trace = IsKatanaStereoTraceEnabled();
     struct Counts {
         SceneRenderInputs scene{};
         unsigned frames{}, incomplete{}, unequal{}, aligned{};
@@ -149,7 +146,7 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
         "uiGates(empty=%u/%u badVp=%u/%u offRt=%u/%u rawFail=%u/%u) "
         "corners=%#x rayErr=%.6g/%.6g overhead=%u/%u fallback=%u/%u sortZ=%u/%u decodedZ=%u/%u "
         "hud(fix=%#x glyph=%#x c5=%u/%u c6=%u/%u sub=%u/%u blur=%u/%u bNest=%u/%u bRoot=%u/%u bMat=%u/%u c8=%u/%u bRect=%dx%d copy=%#x wide=%u/%u) "
-        "ocean(sync=%u shared=%u unmatched=%u rejected=%u tail=%u rippleSkip=%u rippleCopy=%u) "
+        "ocean(sync=%u shared=%u unmatched=%u rejected=%u tail=%u rippleSkip=%u rippleCopy=%u gpuShare=%u) "
         "totals(frames=%u incomplete=%u unequalSky=%u aligned=%u windMatches=%u uvMatches=%u uvMisses=%u).",
         static_cast<unsigned long long>(work.pair->sceneEpoch), static_cast<unsigned long long>(work.pair->frameSerial),
         work.colorEyes, work.depthEyes, static_cast<unsigned>(restored), work.skyCallEyes, work.skyResults[0], work.skyResults[1],
@@ -185,7 +182,7 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
         work.waterParity.oceanSims.Syncs(), work.waterParity.oceanSims.SharedSkips(),
         work.waterParity.oceanSims.Unmatched(), work.waterParity.oceanSims.Rejected(),
         work.waterParity.oceanSims.TailCopies(), work.waterParity.oceanSims.RippleSkips(),
-        work.waterParity.oceanSims.RippleCopies(),
+        work.waterParity.oceanSims.RippleCopies(), work.waterParity.oceanSims.GpuShares(),
         counts.frames, counts.incomplete, counts.unequal, counts.aligned, counts.windMatches, counts.uvMatches, counts.uvMisses);
     Log(message);
 }
@@ -196,6 +193,14 @@ void ReportStereoPasses(const Recording& work, const SceneRenderInputs& inputs, 
 bool FirstReport(Stage stage) noexcept {
     const auto bit = static_cast<std::uint64_t>(stage);
     return (reportedStages.fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
+}
+
+bool IsKatanaStereoTraceEnabled() noexcept {
+    static const bool trace = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"DWORIGINSVR_STEREO_TRACE", value, 2) == 1 && value[0] == L'1';
+    }();
+    return trace;
 }
 
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept {

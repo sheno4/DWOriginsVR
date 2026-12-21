@@ -1,6 +1,7 @@
 #include "katana_native_views_internal.hpp"
 
 #include "katana_dlss_stereo.hpp"
+#include "katana_stereo_hotpath.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -39,6 +40,8 @@ std::array<KatanaScenePackage, 16> preparedScenes{};
 std::size_t nextPreparedScene{};
 std::atomic<std::uint64_t> statPackagesMissing{};
 std::uint64_t nextSceneEpoch{};
+PreparedStereoFastCache preparedFastCache{};
+HeadTrackingFastSnapshot trackingFastSnapshot{};
 
 void SeedCameraBanks(std::byte* package, std::size_t offset, const KatanaCameraPayload& previous) noexcept {
     // 0x18A25B0 and 0x189FE99 compensate for dropped simulation jobs via
@@ -134,6 +137,9 @@ bool HasPreparedStereoViews(std::uintptr_t scene) noexcept {
         inFlightStereoPackage.load(std::memory_order_acquire) == packageAddress) {
         return true;
     }
+    if (preparedFastCache.Matches(scene, packageAddress)) {
+        return true;
+    }
     const auto* package = reinterpret_cast<const void*>(packageAddress);
     AcquireSRWLockShared(&handoff);
     // Geometry registration belongs to the native package. An OpenXR sample
@@ -163,6 +169,9 @@ bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept {
     if (inFlightStereoPackage.load(std::memory_order_acquire) == packageAddress) {
         return true;
     }
+    if (preparedFastCache.MatchesPackage(packageAddress)) {
+        return true;
+    }
     const auto* package = reinterpret_cast<const void*>(packageAddress);
     AcquireSRWLockShared(&handoff);
     const bool matches = std::ranges::any_of(preparedScenes, [package](const auto& entry) {
@@ -181,8 +190,19 @@ bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept {
 
 bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene) noexcept {
-    if (!ready.load(std::memory_order_acquire) || selectedScene.load(std::memory_order_acquire) == 0) {
+    if (!ready.load(std::memory_order_acquire)) {
         return false;
+    }
+    const auto activeScene = selectedScene.load(std::memory_order_acquire);
+    if (activeScene == 0u) {
+        return false;
+    }
+    const auto requiredScene = outScene ? activeScene : 0u;
+    const auto fastStatus = trackingFastSnapshot.TryRead(
+        GetTickCount64(), static_cast<std::uint64_t>(kMaxTrackingAge.count()),
+        requiredScene, outAnchor, outEyes, outScene);
+    if (fastStatus != FastReadStatus::Contended) {
+        return fastStatus == FastReadStatus::Hit;
     }
     AcquireSRWLockShared(&handoff);
     const bool valid = tracking.has_value() && (TrackingClock::now() - tracking->sampledAt) <= kMaxTrackingAge &&
@@ -273,6 +293,11 @@ bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_un
         preparedScenes[nextPreparedScene] = prepared;
         nextPreparedScene = (nextPreparedScene + 1) % preparedScenes.size();
     }
+    if (stereoViewsReady) {
+        preparedFastCache.Publish(job.scene, package);
+    } else {
+        preparedFastCache.InvalidateIfPackage(package);
+    }
     const auto jobSerial = job.captureRequested && job.request ? job.request->frame.serial : 0u;
     currentRequest = jobSerial != 0 && jobSerial >= minValidSerial;
     if (currentRequest && stereoViewsReady) {
@@ -324,6 +349,7 @@ bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor, c
     }
     tracking = Request{frame, anchor, reinterpret_cast<std::uintptr_t>(scene), TrackingClock::now()};
     pending = tracking;
+    trackingFastSnapshot.Store(anchor, frame.views, reinterpret_cast<std::uintptr_t>(scene), GetTickCount64());
     ReleaseSRWLockExclusive(&handoff);
     return true;
 }
@@ -344,6 +370,8 @@ void FinishKatanaNativeFrame(bool clearTracking) noexcept {
     minValidSerial = highestRequestedSerial + 1;
     if (clearTracking) {
         tracking.reset();
+        trackingFastSnapshot.Clear();
+        preparedFastCache.Clear();
         // A menu or loading interval can retain both the scene address and
         // tracking origin. Seed the next pair from its own poses and let the
         // first claim notify DLSS once. A skipped job alone is not a cut.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "katana_stereo_ui.hpp"
+#include "katana_stereo_hotpath.hpp"
 #include "katana_ui_ownership.hpp"
 
 #include "katana_stereo.hpp"
@@ -160,6 +161,7 @@ extern thread_local std::array<OverheadMarker, kMaxOverheadMarkers> tlFrameSnaps
 extern thread_local std::array<UnitLayouts, kMaxOverheadMarkers> tlFrameSnapshotLayouts;
 extern thread_local std::array<KatanaOverheadAnchor, kMaxOverheadMarkers> tlAnchors;
 extern thread_local std::unique_ptr<LayoutAnchorTable> tlLayoutTable;
+extern thread_local std::unique_ptr<PacketAnchorFrameCache<KatanaOverheadAnchor>> tlPacketAnchorCache;
 extern thread_local std::size_t tlFrameSnapshotCount;
 extern thread_local DepthCalibration calibration;
 extern thread_local alignas(16) std::array<std::byte, 64> tlEyeViewProj;

@@ -2,6 +2,7 @@
 
 #include "katana_stereo.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <algorithm>
 #include <array>
@@ -102,6 +103,8 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
         const auto count = SnapshotOverheadMarkers(tlFrameSnapshotMarkers, tlFrameSnapshotLayouts, work.pair->scene);
         if (!tlLayoutTable) tlLayoutTable.reset(new (std::nothrow) LayoutAnchorTable{});
         else tlLayoutTable->Clear();
+        if (!tlPacketAnchorCache) tlPacketAnchorCache.reset(new (std::nothrow) PacketAnchorFrameCache<KatanaOverheadAnchor>{});
+        else tlPacketAnchorCache->Clear();
         tlFrameSnapshotCount = 0;
         // The canvas depth conversion is independent of individual units.
         // Bridge brief marker gaps, but never carry it across camera cuts.
@@ -393,9 +396,17 @@ const KatanaOverheadAnchor* LookupPacketOwner(const SafetyHookContext& ctx, std:
         packet = inner;
     }
     if (!packet) return nullptr;
+    if (tlPacketAnchorCache) {
+        const KatanaOverheadAnchor* cachedAnchor{};
+        if (tlPacketAnchorCache->Find(packet, cachedAnchor, outHasPivot, outPivot)) {
+            stereo_perf::uiPacketCacheHits.Add();
+            return cachedAnchor;
+        }
+    }
     AcquireSRWLockShared(&packetLock);
     const auto rec = sharedPackets.FindRecord(packet);
     ReleaseSRWLockShared(&packetLock);
+    const KatanaOverheadAnchor* resolvedAnchor = nullptr;
     for (const auto layout : rec.layouts) {
         if (!layout) break;
         if (const auto* anchor = tlLayoutTable->Find(layout)) {
@@ -403,10 +414,14 @@ const KatanaOverheadAnchor* LookupPacketOwner(const SafetyHookContext& ctx, std:
                 outHasPivot = true;
                 outPivot = rec.pivot;
             }
-            return anchor;
+            resolvedAnchor = anchor;
+            break;
         }
     }
-    return nullptr;
+    if (tlPacketAnchorCache) {
+        tlPacketAnchorCache->Insert(packet, resolvedAnchor, outHasPivot, outPivot);
+    }
+    return resolvedAnchor;
 }
 
 // All three native upload paths can replace _43 through SSL+480. Read the
@@ -438,7 +453,9 @@ void ObserveHudElementDiag(std::uintptr_t sslCtx, std::uintptr_t elemMatReg) noe
         ++recording.hudSubRtDraws[hudDiag.pass];
         return;
     }
-    if (!hudDiag.hasVpOrig || !elemMatReg) {
+    // Wide-quad classification runs a 4x4 matrix multiply + 2x hypot per #334
+    // element x 2 passes purely for trace diagnostics; skip in normal play.
+    if (!IsKatanaStereoTraceEnabled() || !hudDiag.hasVpOrig || !elemMatReg) {
         return;
     }
     std::array<std::byte, 64> elemMat{};

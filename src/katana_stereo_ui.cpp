@@ -34,6 +34,7 @@ thread_local std::array<OverheadMarker, kMaxOverheadMarkers> tlFrameSnapshotMark
 thread_local std::array<UnitLayouts, kMaxOverheadMarkers> tlFrameSnapshotLayouts{};
 thread_local std::array<KatanaOverheadAnchor, kMaxOverheadMarkers> tlAnchors{};
 thread_local std::unique_ptr<LayoutAnchorTable> tlLayoutTable;
+thread_local std::unique_ptr<PacketAnchorFrameCache<KatanaOverheadAnchor>> tlPacketAnchorCache;
 thread_local std::size_t tlFrameSnapshotCount{};
 thread_local DepthCalibration calibration{};
 thread_local alignas(16) std::array<std::byte, 64> tlEyeViewProj{};

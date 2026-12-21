@@ -2,8 +2,10 @@
 
 #include "katana_stereo.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -43,7 +45,39 @@ void ResolveRightSkyDraw(SafetyHookContext& ctx) noexcept {
 }
 
 void ResolveRightSkyAmbient(SafetyHookContext& ctx) noexcept {
-    if (recording.pair && reinterpret_cast<const void*>(ctx.rax) == recording.pair->views[1]) {
+    auto& work = recording;
+    if (!work.pair || !ctx.rbp || !ctx.rsp ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.scene.package) {
+        return;
+    }
+    const auto* outTex = ReadAt<const void*>(ctx.rsp + 0x78);
+    if (work.slot == 0u && work.colorEyes == 0u &&
+        reinterpret_cast<const void*>(ctx.rax) == work.pair->views[0]) {
+        // SkyAmbient (#8, 0x1EE10B0) renders view-independent hemisphere ambient
+        // lighting into a single shared target texture ([rsp+0x78]). Record it
+        // once all four native pre-draw null checks (0x1EE11C2..0x1EE11DD) pass.
+        if (outTex && ctx.r14 != 0u && ReadAt<const void*>(ctx.rbp + 0x150) != nullptr &&
+            ReadAt<const void*>(ctx.rbp + 0x1be8) != nullptr &&
+            ReadAt<const void*>(ctx.rbp + 0x1bf8) != nullptr) {
+            work.leftSkyAmbientTexture = outTex;
+        }
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        reinterpret_cast<const void*>(ctx.rax) == work.pair->views[1]) {
+        if (outTex && work.leftSkyAmbientTexture == outTex) {
+            // Both eyes write the exact same shared SkyAmbient texture from the
+            // same world sun/sky parameters. Zero r14 to take Katana's native
+            // je 0x1EE1C98 clean exit before pushing any RT or drawing.
+            ctx.r14 = 0u;
+            stereo_perf::skyAmbientShared.Add();
+            static std::atomic<bool> loggedSharedSkyAmbient{};
+            if (!loggedSharedSkyAmbient.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana shared left-eye SkyAmbient precomputation texture with the native right eye.");
+            }
+            return;
+        }
+        // Fallback if left skipped or a scene supplies distinct per-eye targets.
         // At the join R14 already contains the light record's +8 payload.
         std::uintptr_t light{};
         SupplyRightSkyLight(ctx.rdi, light);

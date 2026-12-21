@@ -132,6 +132,16 @@ public:
                             ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
                             ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState);
 
+    // Combined Eye-0 cylinder-HUD path: transitions the dual 4K HUD pair once,
+    // binds one SRV pair, runs the vertex-culled full-FOV fade onto `eyeDestination`,
+    // then resolves the cylinder HUD matte onto `hudDestination`, and restores
+    // both HUD textures once (eliminating redundant mid-list barrier round-trips).
+    bool RecordFullFovFadeAndMatteResolve(ID3D12GraphicsCommandList* commands, UINT commandSlot,
+                                          ID3D12Resource* eyeDestination,
+                                          ID3D12Resource* hudDestination,
+                                          ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                                          ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState);
+
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;

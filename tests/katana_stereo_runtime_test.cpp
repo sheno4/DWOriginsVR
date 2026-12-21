@@ -2,6 +2,7 @@
 #include "katana_capture_pool.hpp"
 #include "katana_eye_capture.hpp"
 #include "katana_menu_state.hpp"
+#include "katana_stereo_hotpath.hpp"
 #include "katana_test_helpers.hpp"
 #include "katana_water_parity.hpp"
 #include "xr_blit.hpp"
@@ -813,14 +814,159 @@ bool TestWaterParityTrackers() {
         return false;
     }
 
+    // 7. OceanSim GPU FFT & WaveRT read-only sharing across stereo twins.
+    state.Reset();
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot leftSnapA{
+        kOceanLeft, 1u, 0x30001000u, 0x30002000u, true, true,
+    };
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot leftSnapB{
+        kOceanLeftB, 0u, 0x30003000u, 0u, true, false,
+    };
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot rightSnapA{
+        kOceanRight, 0u, 0x40001000u, 0x40002000u, true, true,
+    };
+    const KatanaOceanSimStereoSync::GpuBuildSnapshot rightSnapB{
+        kOceanRightB, 1u, 0x40003000u, 0u, true, false,
+    };
+    if (ocean.OnGpuBuild(0u, leftSnapA) != nullptr || ocean.OnGpuBuild(0u, leftSnapB) != nullptr) {
+        std::fprintf(stderr, "FAIL: left OceanSim GPU build unexpectedly returned a share target\n");
+        return false;
+    }
+    const auto* matchedA = ocean.OnGpuBuild(1u, rightSnapA);
+    const auto* matchedB = ocean.OnGpuBuild(1u, rightSnapB);
+    const auto* unmatchedC = ocean.OnGpuBuild(1u, {0x20009000u, 0u, 0x50001000u, 0u, true, false});
+    if (!matchedA || matchedA->oceanSim != kOceanLeft || matchedA->ringIndex != 1u ||
+        !matchedB || matchedB->oceanSim != kOceanLeftB || matchedB->buildsWaveRt ||
+        unmatchedC != nullptr) {
+        std::fprintf(stderr, "FAIL: OceanSim GPU build ordinal pairing mismatch\n");
+        return false;
+    }
+    ocean.ActivateGpuShare(kOceanRight, *matchedA);
+    ocean.ActivateGpuShare(kOceanRightB, *matchedB);
+    const auto* bindA = ocean.FindGpuShare(kOceanRight);
+    const auto* bindB = ocean.FindGpuShare(kOceanRightB);
+    if (!bindA || !bindA->shareFft || !bindA->shareWaveRt ||
+        bindA->leftRingIndex != 1u || bindA->leftFftTexArray != 0x30001000u || bindA->leftWaveRt != 0x30002000u ||
+        !bindB || !bindB->shareFft || bindB->shareWaveRt || bindB->leftFftTexArray != 0x30003000u ||
+        ocean.FindGpuShare(kOceanLeft) != nullptr || ocean.GpuShares() != 2u) {
+        std::fprintf(stderr, "FAIL: OceanSim GPU share binding lookup mismatch\n");
+        return false;
+    }
+
     // Frame reset allows next frame's left eye to step cleanly.
     state.Reset();
     if (state.waterObjs.ShouldSkipUpdate(1u, kWaterA) ||
         state.oceanSims.OnUpdate(1u, kOceanRight, 1.0, 1.0f).action != KatanaOceanSimUpdateAction::PassThrough ||
         state.oceanSims.MatchRipples(1u, kOceanRight) != 0u ||
+        state.oceanSims.FindGpuShare(kOceanRight) != nullptr ||
+        state.oceanSims.GpuShares() != 0u ||
         state.reflectionUv.OnCall(1u, kReflObj, leftAfterPass1, 0.016f).action !=
             KatanaWaterUvReplayAction::PassThrough) {
         std::fprintf(stderr, "FAIL: Reset() did not clear previous frame water parity state\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestStereoHotpathCaches() {
+    // 1. PreparedStereoFastCache publish, match, selective invalidation, clear.
+    PreparedStereoFastCache prepared{};
+    constexpr std::uintptr_t kSceneA = 0x11110000u;
+    constexpr std::uintptr_t kSceneB = 0x22220000u;
+    constexpr std::uintptr_t kPkgA = 0x33330000u;
+    constexpr std::uintptr_t kPkgB = 0x44440000u;
+    if (prepared.Matches(kSceneA, kPkgA) || prepared.MatchesPackage(kPkgA)) {
+        std::fprintf(stderr, "FAIL: empty PreparedStereoFastCache matched\n");
+        return false;
+    }
+    prepared.Publish(kSceneA, kPkgA);
+    if (!prepared.Matches(kSceneA, kPkgA) || prepared.Matches(kSceneB, kPkgA) ||
+        prepared.Matches(kSceneA, kPkgB) || !prepared.MatchesPackage(kPkgA) || prepared.MatchesPackage(kPkgB)) {
+        std::fprintf(stderr, "FAIL: PreparedStereoFastCache match check failed\n");
+        return false;
+    }
+    prepared.InvalidateIfPackage(kPkgB);
+    if (!prepared.Matches(kSceneA, kPkgA)) {
+        std::fprintf(stderr, "FAIL: unrelated package invalidated PreparedStereoFastCache\n");
+        return false;
+    }
+    prepared.InvalidateIfPackage(kPkgA);
+    if (prepared.Matches(kSceneA, kPkgA) || prepared.MatchesPackage(kPkgA)) {
+        std::fprintf(stderr, "FAIL: matching package did not invalidate PreparedStereoFastCache\n");
+        return false;
+    }
+
+    // 2. HeadTrackingFastSnapshot lock-free pose/FOV roundtrip, scene filter, expiry, clear.
+    HeadTrackingFastSnapshot tracking{};
+    XrPosef outAnchor{};
+    std::array<XrView, 2> outEyes{};
+    std::uintptr_t outScene{};
+    if (tracking.TryRead(1000u, 250u, 0u, outAnchor, outEyes, &outScene) != FastReadStatus::Miss) {
+        std::fprintf(stderr, "FAIL: empty HeadTrackingFastSnapshot did not miss\n");
+        return false;
+    }
+    const XrPosef anchor{{0.1f, 0.2f, -0.3f, 0.927362f}, {1.25f, 1.70f, -0.5f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.1f, 0.0f, 0.995f}, {-0.032f, 1.70f, 0.0f}}, {-0.85f, 0.72f, 0.76f, -0.80f}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.1f, 0.0f, 0.995f}, {+0.032f, 1.70f, 0.0f}}, {-0.72f, 0.85f, 0.76f, -0.80f}},
+    }};
+    tracking.Store(anchor, eyes, kSceneA, 1000u);
+    if (tracking.TryRead(1200u, 250u, kSceneA, outAnchor, outEyes, &outScene) != FastReadStatus::Hit ||
+        outScene != kSceneA ||
+        !Near(outAnchor.position.x, anchor.position.x, 1.0e-6f) ||
+        !Near(outAnchor.orientation.z, anchor.orientation.z, 1.0e-6f) ||
+        !Near(outEyes[0].fov.angleLeft, eyes[0].fov.angleLeft, 1.0e-6f) ||
+        !Near(outEyes[1].pose.position.x, eyes[1].pose.position.x, 1.0e-6f) ||
+        outEyes[0].type != XR_TYPE_VIEW || outEyes[1].type != XR_TYPE_VIEW) {
+        std::fprintf(stderr, "FAIL: HeadTrackingFastSnapshot roundtrip mismatch\n");
+        return false;
+    }
+    if (tracking.TryRead(1200u, 250u, kSceneB, outAnchor, outEyes, &outScene) != FastReadStatus::Miss) {
+        std::fprintf(stderr, "FAIL: HeadTrackingFastSnapshot accepted mismatched scene\n");
+        return false;
+    }
+    if (tracking.TryRead(1251u, 250u, kSceneA, outAnchor, outEyes, &outScene) != FastReadStatus::Miss) {
+        std::fprintf(stderr, "FAIL: HeadTrackingFastSnapshot did not expire after maxAgeMs\n");
+        return false;
+    }
+    tracking.Clear();
+    if (tracking.TryRead(1050u, 250u, 0u, outAnchor, outEyes) != FastReadStatus::Miss) {
+        std::fprintf(stderr, "FAIL: cleared HeadTrackingFastSnapshot still hit\n");
+        return false;
+    }
+
+    // 3. PacketAnchorFrameCache hit, cached-miss, collision probing, clear.
+    struct DummyAnchor { int id{}; };
+    DummyAnchor a1{1}, a2{2};
+    PacketAnchorFrameCache<DummyAnchor, 16u> pktCache{};
+    const DummyAnchor* foundAnchor{};
+    bool foundHasPivot{};
+    std::array<float, 3> foundPivot{};
+    if (pktCache.Find(0x50001000u, foundAnchor, foundHasPivot, foundPivot)) {
+        std::fprintf(stderr, "FAIL: empty PacketAnchorFrameCache hit\n");
+        return false;
+    }
+    pktCache.Insert(0x50001000u, &a1, true, {10.0f, 20.0f, 30.0f});
+    pktCache.Insert(0x50002000u, nullptr, false, {});
+    pktCache.Insert(0x50003000u, &a2, false, {});
+    if (!pktCache.Find(0x50001000u, foundAnchor, foundHasPivot, foundPivot) ||
+        foundAnchor != &a1 || !foundHasPivot || foundPivot[1] != 20.0f) {
+        std::fprintf(stderr, "FAIL: PacketAnchorFrameCache hit mismatch\n");
+        return false;
+    }
+    if (!pktCache.Find(0x50002000u, foundAnchor, foundHasPivot, foundPivot) ||
+        foundAnchor != nullptr || foundHasPivot) {
+        std::fprintf(stderr, "FAIL: PacketAnchorFrameCache did not cache negative packet miss\n");
+        return false;
+    }
+    if (!pktCache.Find(0x50003000u, foundAnchor, foundHasPivot, foundPivot) || foundAnchor != &a2 ||
+        pktCache.Count() != 3u) {
+        std::fprintf(stderr, "FAIL: PacketAnchorFrameCache second anchor lookup failed\n");
+        return false;
+    }
+    pktCache.Clear();
+    if (pktCache.Count() != 0u || pktCache.Find(0x50001000u, foundAnchor, foundHasPivot, foundPivot)) {
+        std::fprintf(stderr, "FAIL: PacketAnchorFrameCache Clear() did not reset entries\n");
         return false;
     }
     return true;
@@ -836,6 +982,7 @@ int main() {
     if (!TestUnitCullCtxHeadTurnAndRestore()) { std::fprintf(stderr, "FAIL: TestUnitCullCtxHeadTurnAndRestore\n"); return 1; }
     if (!TestTransitionStatesAndFullFovHudFade()) { std::fprintf(stderr, "FAIL: TestTransitionStatesAndFullFovHudFade\n"); return 1; }
     if (!TestWaterParityTrackers()) { std::fprintf(stderr, "FAIL: TestWaterParityTrackers\n"); return 1; }
+    if (!TestStereoHotpathCaches()) { std::fprintf(stderr, "FAIL: TestStereoHotpathCaches\n"); return 1; }
     std::printf("katana_stereo_runtime_test: all assertions passed\n");
     return 0;
 }

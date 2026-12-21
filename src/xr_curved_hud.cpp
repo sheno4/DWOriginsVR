@@ -834,4 +834,112 @@ bool XrCurvedHud::RecordMatteResolve(ID3D12GraphicsCommandList* commands, UINT c
     return true;
 }
 
+bool XrCurvedHud::RecordFullFovFadeAndMatteResolve(ID3D12GraphicsCommandList* commands, UINT commandSlot,
+                                                   ID3D12Resource* eyeDestination,
+                                                   ID3D12Resource* hudDestination,
+                                                   ID3D12Resource* hudBlackTexture, D3D12_RESOURCE_STATES hudBlackState,
+                                                   ID3D12Resource* hudGrayTexture, D3D12_RESOURCE_STATES hudGrayState) {
+    if (!commands || !eyeDestination || !hudDestination || !hudBlackTexture || !hudGrayTexture ||
+        hudBlackTexture == hudGrayTexture || !device_ || !fadePipeline_ || !matteResolvePipeline_ ||
+        !rootSignature_ || !srvHeap_ || !rtvHeap_ || commandSlot >= commandSlots_) {
+        return false;
+    }
+
+    const auto blackDesc = hudBlackTexture->GetDesc();
+    const auto grayDesc = hudGrayTexture->GetDesc();
+    if (blackDesc.Width != grayDesc.Width || blackDesc.Height != grayDesc.Height ||
+        blackDesc.Format != grayDesc.Format) {
+        return false;
+    }
+    DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+    bool sourceIsSrgb = true;
+    if (!ResolveLinearHudSrvFormat(blackDesc.Format, srvFormat, sourceIsSrgb)) {
+        return false;
+    }
+
+    CurvedHudConstants constants{};
+    constants.colorFlags = {sourceIsSrgb ? 1.0f : 0.0f, IsSrgbFormat(targetFormat_) ? 1.0f : 0.0f, 0.0f, 0.0f};
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = srvFormat;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    const auto baseSlot = static_cast<SIZE_T>(commandSlot) * 2u;
+    const auto resolveSlot = baseSlot + 1u;
+    const auto baseSrvIndex = baseSlot * kSrvsPerCommandSlot;
+    auto srvCpu0 = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+    srvCpu0.ptr += static_cast<SIZE_T>(srvStride_) * baseSrvIndex;
+    auto srvCpu1 = srvCpu0;
+    srvCpu1.ptr += srvStride_;
+    device_->CreateShaderResourceView(hudBlackTexture, &srv, srvCpu0);
+    device_->CreateShaderResourceView(hudGrayTexture, &srv, srvCpu1);
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.Format = targetFormat_;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    auto eyeRtvCpu = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    eyeRtvCpu.ptr += static_cast<SIZE_T>(rtvStride_) * baseSlot;
+    auto hudRtvCpu = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    hudRtvCpu.ptr += static_cast<SIZE_T>(rtvStride_) * resolveSlot;
+    device_->CreateRenderTargetView(eyeDestination, &rtvDesc, eyeRtvCpu);
+    device_->CreateRenderTargetView(hudDestination, &rtvDesc, hudRtvCpu);
+
+    constexpr D3D12_RESOURCE_STATES kHudShaderReadState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    std::array<D3D12_RESOURCE_BARRIER, 2> beforeBarriers{};
+    UINT barrierCount = 0;
+    if ((hudBlackState & kHudShaderReadState) != kHudShaderReadState) {
+        beforeBarriers[barrierCount++] = TransitionHud(hudBlackTexture, hudBlackState, kHudShaderReadState);
+    }
+    if ((hudGrayState & kHudShaderReadState) != kHudShaderReadState) {
+        beforeBarriers[barrierCount++] = TransitionHud(hudGrayTexture, hudGrayState, kHudShaderReadState);
+    }
+    if (barrierCount > 0) {
+        commands->ResourceBarrier(barrierCount, beforeBarriers.data());
+    }
+
+    commands->SetGraphicsRootSignature(rootSignature_.Get());
+    ID3D12DescriptorHeap* heap = srvHeap_.Get();
+    commands->SetDescriptorHeaps(1, &heap);
+    auto srvGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += static_cast<UINT64>(srvStride_) * baseSrvIndex;
+    commands->SetGraphicsRootDescriptorTable(0, srvGpu);
+    commands->SetGraphicsRoot32BitConstants(1, static_cast<UINT>(sizeof(constants) / sizeof(UINT)), &constants, 0);
+    commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // Pass 1: vertex-culled full-FOV fade on eyeDestination (0 pixels rasterized when no fade).
+    const auto eyeDesc = eyeDestination->GetDesc();
+    const D3D12_VIEWPORT eyeViewport{
+        0.0f, 0.0f, static_cast<float>(eyeDesc.Width), static_cast<float>(eyeDesc.Height), 0.0f, 1.0f,
+    };
+    const D3D12_RECT eyeScissor{0, 0, static_cast<LONG>(eyeDesc.Width), static_cast<LONG>(eyeDesc.Height)};
+    commands->OMSetRenderTargets(1, &eyeRtvCpu, FALSE, nullptr);
+    commands->RSSetViewports(1, &eyeViewport);
+    commands->RSSetScissorRects(1, &eyeScissor);
+    commands->SetPipelineState(fadePipeline_.Get());
+    commands->DrawInstanced(3, 1, 0, 0);
+
+    // Pass 2: single-pass dual-background matte resolve into the native cylinder HUD swapchain,
+    // reusing the already-transitioned SRVs and root bindings without an extra barrier round-trip.
+    const auto hudDesc = hudDestination->GetDesc();
+    const D3D12_VIEWPORT hudViewport{
+        0.0f, 0.0f, static_cast<float>(hudDesc.Width), static_cast<float>(hudDesc.Height), 0.0f, 1.0f,
+    };
+    const D3D12_RECT hudScissor{0, 0, static_cast<LONG>(hudDesc.Width), static_cast<LONG>(hudDesc.Height)};
+    commands->OMSetRenderTargets(1, &hudRtvCpu, FALSE, nullptr);
+    commands->RSSetViewports(1, &hudViewport);
+    commands->RSSetScissorRects(1, &hudScissor);
+    commands->SetPipelineState(matteResolvePipeline_.Get());
+    commands->DrawInstanced(3, 1, 0, 0);
+
+    if (barrierCount > 0) {
+        for (UINT i = 0; i < barrierCount; ++i) {
+            std::swap(beforeBarriers[i].Transition.StateBefore, beforeBarriers[i].Transition.StateAfter);
+        }
+        commands->ResourceBarrier(barrierCount, beforeBarriers.data());
+    }
+    return true;
+}
+
 }  // namespace dwvr

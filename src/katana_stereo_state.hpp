@@ -86,6 +86,8 @@ struct Recording {
     const void* leftTertiaryShadowRenderer{};
     const void* savedRightShadowWrapper{};
     bool rightShadowShared{};
+    const void* leftSkyAmbientTexture{};
+    bool leftLocalLightShadowRendered{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
@@ -231,6 +233,7 @@ extern std::atomic<bool> packetTrackingActive;
 extern const std::byte* gameImage;
 
 bool FirstReport(Stage stage) noexcept;
+bool IsKatanaStereoTraceEnabled() noexcept;
 std::optional<ColorBinding> GetColorBinding(const void* writer) noexcept;
 std::optional<TargetBinding> GetTargetBinding(const void* writer) noexcept;
 void CaptureKatanaStereoEyeColor(Recording& work, std::uint32_t eye) noexcept;
