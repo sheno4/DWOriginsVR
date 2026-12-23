@@ -125,7 +125,6 @@ public:
             const XrSessionOptions xrOpts{
                 opts.depthEnabled,
                 opts.hudLayerMode != VrHudLayerMode::Shader,
-                opts.hudLayerMode == VrHudLayerMode::Cylinder,
             };
             configured_ = xr_.Configure(device.Get(), queue, format_, width_, height_, xrOpts);
             if (!configured_) {

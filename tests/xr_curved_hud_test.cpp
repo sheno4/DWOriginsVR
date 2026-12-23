@@ -1043,44 +1043,7 @@ void TestNativeCylinderHudLayerAndFade(const Gpu& gpu) {
             "XrSessionOptions failed to disable depth and cylinder HUD extensions");
     session.Reset();
     CheckBalanced();
-
-    // Case 4: On SteamVR/OpenXR, Auto mode must bypass the native cylinder HUD
-    // layer and composite via the exact shader curved HUD path (full alpha parity),
-    // while explicit forceCylinderHud=true still honors user opt-in.
-    StartRuntime(gpu);
-    runtime.runtimeName = "SteamVR/OpenXR";
-    runtime.offerDepthExtension = true;
-    runtime.offerCylinderExtension = true;
-    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight,
-                              dwvr::XrSessionOptions{true, true, false}),
-            "SteamVR Auto configure failed");
-    const auto frameSteam = BeginStereo(session);
-    Require(session.EndStereoFrame(frameSteam, frameSteam, sources.For(frameSteam), false, &hud, &frameSteam.head) &&
-                runtime.releases == 2 && runtime.hudReleases == 0,
-            "SteamVR Auto should composite HUD via shader path instead of cylinder swapchain");
-    const auto& subSteam = runtime.submissions.back();
-    Require(subSteam.layerCount == 1 && !subSteam.cylinder.has_value(),
-            "SteamVR Auto unexpectedly submitted a cylinder composition layer");
-    session.Reset();
-    CheckBalanced();
-
-    StartRuntime(gpu);
-    runtime.runtimeName = "SteamVR/OpenXR";
-    runtime.offerDepthExtension = true;
-    runtime.offerCylinderExtension = true;
-    Require(session.Configure(gpu.device.Get(), gpu.queue.Get(), sourceFormat, sourceWidth, sourceHeight,
-                              dwvr::XrSessionOptions{true, true, true}),
-            "SteamVR explicit cylinder configure failed");
-    const auto frameSteamForced = BeginStereo(session);
-    Require(session.EndStereoFrame(frameSteamForced, frameSteamForced, sources.For(frameSteamForced), false, &hud,
-                                   &frameSteamForced.head) &&
-                runtime.releases == 2 && runtime.hudReleases == 1,
-            "SteamVR explicit cylinder opt-in did not submit cylinder HUD swapchain");
-    Require(runtime.submissions.back().cylinder.has_value(),
-            "SteamVR explicit cylinder opt-in did not submit cylinder composition layer");
-    session.Reset();
-    CheckBalanced();
-    std::puts("PASS: native OpenXR cylinder HUD layer, full-FOV fade separation, SteamVR auto-shader fallback, and option overrides");
+    std::puts("PASS: native OpenXR cylinder HUD layer, full-FOV fade separation, and option overrides");
 }
 
 }  // namespace

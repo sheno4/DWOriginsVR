@@ -110,7 +110,7 @@ flowchart TD
 
 1. **常驻 HUD（`#334` 节点）——黑/灰双底差值抠图 + 4:3 弧面悬浮圆柱**（`katana_stereo_ui.cpp`、`xr_curved_hud.cpp`）：
    - 在 `SSL_Dispatch (0x1EEE600)` 将 `#334` 分别渲染到纯黑（`0xFF000000`）与中灰（`0xFF808080`）两张底图上，通过数学差值精确还原预乘 RGB 与 Alpha 通道（并将全屏淡入淡出自动提升至整眼全 FOV，避免暗框接缝），采集后立即将灰底清回纯黑。
-   - `XrCurvedHud` 默认在兼容的 OpenXR 运行时（如 VirtualDesktopXR）支持 `XR_KHR_composition_layer_cylinder` 时每帧单次解析透明 HUD 至独立圆柱交换链并以原生 `XrCompositionLayerCylinderKHR` 层提交（非淡出期间全视场淡出三角形在顶点阶段裁剪实现零眼像素着色，且左右眼与 HUD 传输合批为单次 `ExecuteCommandLists(2)` + 单次 GPU Fence 信号）；在 SteamVR 运行时（其圆柱合成层存在预乘/加法透明通道异常）、运行时不支持或显式开启 `--vr-hud-shader` 时自动回退至 64 列 4:3 弧面圆柱着色器合成 + 深度盖章。
+   - `XrCurvedHud` 默认在 OpenXR 运行时支持 `XR_KHR_composition_layer_cylinder` 时每帧单次解析透明 HUD 至独立圆柱交换链并以原生 `XrCompositionLayerCylinderKHR` 层提交（非淡出期间全视场淡出三角形在顶点阶段裁剪实现零眼像素着色，且左右眼与 HUD 传输合批为单次 `ExecuteCommandLists(2)` + 单次 GPU Fence 信号）；当运行时不支持或显式开启 `--vr-hud-shader` 时回退至 64 列 4:3 弧面圆柱着色器合成 + 深度盖章。
 2. **单位头顶与目标世界 UI（`#328` 节点：血条、外功盾、武将名、锁定准星、LT 战区/武将标）**（`katana_stereo_ui_overhead.cpp`、`katana_stereo_ui_packets.cpp`、`katana_stereo_ui_ssl.cpp`、`katana_stereo_ui_math.cpp`）：
    - 追踪游戏原生布局树、工作线程绘制包克隆与世界投影归属（`KatanaUiPacketMap` + 附着外功盾枢轴），使同一单位的血条、底槽、外功盾、文字与锁定指示器共用同一 3D 世界空间锚点与恒定角尺寸，朝向双眼中点且歪头直立，彻底消除抖动与错位。
 
@@ -280,7 +280,7 @@ python tools/package_release.py --version 1.0.0 `
 | --- | --- | --- |
 | `DWORIGINSVR_MODE` | `auto` / `on` / `off` | 覆盖默认的 `auto` VR 启动模式 |
 | `DWORIGINSVR_DEPTH` | `on` / `off` | 是否采集并提交 OpenXR 深度层（默认 `on`，命令行 `--vr-no-depth` 可关闭） |
-| `DWORIGINSVR_HUD_LAYER` | `auto` / `cylinder` / `shader` | 4:3 弧面 HUD 提交方式（默认 `auto` 在 VD 等兼容运行时使用原生 OpenXR 圆柱层，在 SteamVR 自动使用着色器合成以保证透明通道完整；`--vr-hud-shader` / `--vr-hud-cylinder` 可强制指定） |
+| `DWORIGINSVR_HUD_LAYER` | `auto` / `cylinder` / `shader` | 4:3 弧面 HUD 提交方式（默认 `auto` 在支持圆柱层扩展的运行时优先使用原生 OpenXR 圆柱层，不支持时回退着色器；`--vr-hud-shader` 可强制着色器合成） |
 | `DWORIGINSVR_SHARED_SHADOWS` | `on` / `off` | 是否双眼共享太阳定向光 CSM 阴影以保持静态阴影缓存热命中、消除细栅栏闪烁（默认 `on`，子光/三级/局部点聚光灯始终逐眼渲染；`--vr-per-eye-shadows` 可回退全逐眼） |
 | `DWORIGINSVR_STEREO_TRACE` | `1` | 逐帧输出 `Katana stereo passes` 详细诊断（默认仅在场景变化、首次事件、异常或每 600 帧记录） |
 

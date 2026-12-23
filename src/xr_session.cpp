@@ -5,33 +5,14 @@
 #endif
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <string>
 #include <vector>
 
 namespace dwvr {
 
 using namespace xr_detail;
-
-namespace {
-
-bool IsSteamVrOpenXrRuntimeName(const char* runtimeName) noexcept {
-    if (!runtimeName || runtimeName[0] == '\0') {
-        return false;
-    }
-    std::string lowered;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(runtimeName); *p != '\0'; ++p) {
-        lowered.push_back(static_cast<char>(std::tolower(*p)));
-    }
-    return lowered.find("steamvr") != std::string::npos ||
-           lowered.find("steamxr") != std::string::npos ||
-           lowered.find("openvr") != std::string::npos;
-}
-
-}  // namespace
 
 bool XrSession::Impl::Open() {
     depthExtensionEnabled = false;
@@ -95,30 +76,6 @@ bool XrSession::Impl::Open() {
     }
     depthExtensionEnabled = runtimeOffersDepth;
     cylinderExtensionEnabled = runtimeOffersCylinder;
-
-    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
-    bool haveRuntimeProperties = false;
-    if (CheckXr(xrGetInstanceProperties(instance, &runtime), "xrGetInstanceProperties")) {
-        haveRuntimeProperties = true;
-        char message[XR_MAX_RUNTIME_NAME_SIZE + 80]{};
-        std::snprintf(message, sizeof(message), "OpenXR runtime %s %u.%u.%u.",
-                      runtime.runtimeName, static_cast<unsigned>(XR_VERSION_MAJOR(runtime.runtimeVersion)),
-                      static_cast<unsigned>(XR_VERSION_MINOR(runtime.runtimeVersion)),
-                      static_cast<unsigned>(XR_VERSION_PATCH(runtime.runtimeVersion)));
-        Log(message);
-    }
-
-    bool steamVrCylinderFallback = false;
-    if (cylinderExtensionEnabled && !options.forceCylinderHud && haveRuntimeProperties &&
-        IsSteamVrOpenXrRuntimeName(runtime.runtimeName)) {
-        // SteamVR's OpenXR cylinder composition layer mishandles premultiplied +
-        // additive sRGB alpha transparency on HUD panels; automatically route
-        // SteamVR to the exact D3D12 shader curved HUD (with full alpha parity
-        // and curved depth stamping) unless the user explicitly forced cylinder.
-        cylinderExtensionEnabled = false;
-        steamVrCylinderFallback = true;
-    }
-
     if (!options.depthEnabled) {
         Log("OpenXR depth layer disabled by user option (--vr-no-depth / DWORIGINSVR_DEPTH=off); using color-only submission.");
     } else {
@@ -128,12 +85,19 @@ bool XrSession::Impl::Open() {
     }
     if (!options.preferCylinderHud) {
         Log("OpenXR native cylinder HUD disabled by user option (--vr-hud-shader / DWORIGINSVR_HUD_LAYER=shader); using shader HUD composite.");
-    } else if (steamVrCylinderFallback) {
-        Log("OpenXR detected SteamVR runtime; using exact D3D12 shader curved HUD instead of native cylinder layer for full alpha transparency parity.");
     } else {
         Log(cylinderExtensionEnabled
                 ? "OpenXR enabled XR_KHR_composition_layer_cylinder for single-pass native 4:3 curved HUD."
                 : "OpenXR runtime does not advertise XR_KHR_composition_layer_cylinder; using shader curved HUD composite.");
+    }
+    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
+    if (CheckXr(xrGetInstanceProperties(instance, &runtime), "xrGetInstanceProperties")) {
+        char message[XR_MAX_RUNTIME_NAME_SIZE + 80]{};
+        std::snprintf(message, sizeof(message), "OpenXR runtime %s %u.%u.%u.",
+                      runtime.runtimeName, static_cast<unsigned>(XR_VERSION_MAJOR(runtime.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_MINOR(runtime.runtimeVersion)),
+                      static_cast<unsigned>(XR_VERSION_PATCH(runtime.runtimeVersion)));
+        Log(message);
     }
 
     XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
@@ -560,8 +524,7 @@ bool XrSession::Configure(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_
     }
     if (!impl_ || impl_->device.Get() != device || impl_->queue.Get() != queue ||
         impl_->options.depthEnabled != options.depthEnabled ||
-        impl_->options.preferCylinderHud != options.preferCylinderHud ||
-        impl_->options.forceCylinderHud != options.forceCylinderHud) {
+        impl_->options.preferCylinderHud != options.preferCylinderHud) {
         Reset();
         ComPtr<ID3D12Device> queueDevice;
         if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||

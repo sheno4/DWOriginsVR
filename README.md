@@ -66,7 +66,7 @@
 | **命令行** | `--vr-auto` / `--vr-mode=auto` | 自动探测头显（默认） |
 | **环境变量** | `DWORIGINSVR_MODE=auto\|on\|off` | 与命令行对应 |
 | **性能 / 兼容开关** | `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` | 关闭 OpenXR 深度层采集与提交（不需要 SSW/ASW 时可减负） |
-| **性能 / 兼容开关** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 强制使用逐眼着色器合成曲面 HUD（SteamVR 运行时默认自动回退着色器以保证透明度一致，VD 等运行时默认原生圆柱 HUD 层） |
+| **性能 / 兼容开关** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 强制使用逐眼着色器合成曲面 HUD（默认在运行时支持 `XR_KHR_composition_layer_cylinder` 时优先原生圆柱 HUD 层，不支持时回退着色器） |
 | **性能 / 兼容开关** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 禁用太阳定向光 CSM 阴影共享，回退为逐眼重建（默认仅共享太阳光 CSM 以保持静态阴影缓存并消除细栅栏阴影闪烁，子光与局部点/聚光灯阴影始终逐眼渲染） |
 
 ---

@@ -176,7 +176,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info
 XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance) { return XR_SUCCESS; }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProperties(XrInstance, XrInstanceProperties* properties) {
-    strcpy_s(properties->runtimeName, runtime.runtimeName.c_str());
+    strcpy_s(properties->runtimeName, "stereo test fixture");
     properties->runtimeVersion = XR_MAKE_VERSION(1, 0, 0);
     return XR_SUCCESS;
 }
