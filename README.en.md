@@ -113,6 +113,6 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 <div align="center">
 
-[Contributing](CONTRIBUTING.md) · [Third-Party Notices](THIRD-PARTY-NOTICES.md)
+[Third-Party Notices](THIRD-PARTY-NOTICES.md)
 
 </div>

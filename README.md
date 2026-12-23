@@ -111,6 +111,6 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 <div align="center">
 
-[贡献规范](CONTRIBUTING.md) · [第三方开源许可声明](THIRD-PARTY-NOTICES.md)
+[第三方开源许可声明](THIRD-PARTY-NOTICES.md)
 
 </div>

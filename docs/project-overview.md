@@ -124,7 +124,6 @@ DWOriginsVR/
 ├── README.md                            # 仓库首页（简体中文，含中/英/日切换）
 ├── README.en.md                         # 仓库首页（English）
 ├── README.ja.md                         # 仓库首页（日本語）
-├── CONTRIBUTING.md                      # 贡献规范、门禁检查与逆向提交纪律
 ├── THIRD-PARTY-NOTICES.md               # 第三方开源组件许可声明
 ├── docs/                                # 逆向分析与项目文档
 │   ├── project-overview.md              # 本文档：完整架构、子系统、构建、测试与维护手册
@@ -307,4 +306,4 @@ python tools/package_release.py --version 1.0.0 `
    - [Katana 原版渲染管线逆向记录](katana-render-pipeline.md)
    - [原生渲染入口](native-render-entry.md)
    - [双眼天空与单位标记](katana-sky-overhead.md)
-   - [贡献规范](../CONTRIBUTING.md) · [第三方开源许可声明](../THIRD-PARTY-NOTICES.md)
+   - [第三方开源许可声明](../THIRD-PARTY-NOTICES.md)

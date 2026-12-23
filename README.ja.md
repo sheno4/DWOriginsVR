@@ -113,6 +113,6 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 <div align="center">
 
-[コントリビューション規約](CONTRIBUTING.md) · [サードパーティライセンス](THIRD-PARTY-NOTICES.md)
+[サードパーティライセンス](THIRD-PARTY-NOTICES.md)
 
 </div>
