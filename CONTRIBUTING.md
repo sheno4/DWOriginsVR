@@ -12,7 +12,7 @@
 参与开发前，请先阅读：
 - [项目架构与开发文档](docs/project-overview.md)
 - [维护与故障排查指南](docs/maintenance-guide.md)
-- [Katana 逆向手册与 256 处 Hook 全景清单](docs/reverse-engineering-catalog.md)
+- [Katana 逆向手册与 263 处 Hook 全景清单](docs/reverse-engineering-catalog.md)
 
 ## 2. 提交 Pull Request 前的必过门禁
 

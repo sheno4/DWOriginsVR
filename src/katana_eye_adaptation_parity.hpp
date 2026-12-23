@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 namespace dwvr {
@@ -242,6 +243,68 @@ struct StereoStaticShadowCacheState {
             return true;
         }
         return isRightEye || forceLeftResetNextFrame;
+    }
+};
+
+// Swaps only the Directional Sun CSM fields (+0x08 shader params, +0x20
+// WorldShadowRenderer** holder) inside Right Eye's ShadowWrapper ([view+0x3D38]),
+// leaving SubLightShadow (+0x30..+0x48) and TertiaryShadow (+0x50) private to
+// Right Eye. Keeping only Directional Sun CSM shared preserves Katana's
+// world-locked static Freeze shadow cache across frames (preventing thin
+// fence-bar shadow flicker) without corrupting per-slot SubLightShadow or
+// TertiaryShadow state.
+inline constexpr std::size_t kShadowWrapperParamsOffset = 0x08;
+inline constexpr std::size_t kShadowWrapperDirectionalHolderOffset = 0x20;
+
+struct StereoDirectionalShadowSwap {
+    void* rightWrapper{};
+    const void* savedParams{};
+    const void* savedHolder{};
+    bool active{};
+
+    bool Activate(const void* leftWrapper, const void* expectedLeftRenderer,
+                  void* candidateRightWrapper) noexcept {
+        Restore();
+        if (!leftWrapper || !expectedLeftRenderer || !candidateRightWrapper ||
+            candidateRightWrapper == leftWrapper) {
+            return false;
+        }
+        const void* leftParams{};
+        const void* leftHolder{};
+        std::memcpy(&leftParams,
+                    static_cast<const std::byte*>(leftWrapper) + kShadowWrapperParamsOffset,
+                    sizeof(leftParams));
+        std::memcpy(&leftHolder,
+                    static_cast<const std::byte*>(leftWrapper) + kShadowWrapperDirectionalHolderOffset,
+                    sizeof(leftHolder));
+        if (!leftHolder) {
+            return false;
+        }
+        const void* heldRenderer{};
+        std::memcpy(&heldRenderer, leftHolder, sizeof(heldRenderer));
+        if (heldRenderer != expectedLeftRenderer) {
+            return false;
+        }
+        auto* rightBytes = static_cast<std::byte*>(candidateRightWrapper);
+        std::memcpy(&savedParams, rightBytes + kShadowWrapperParamsOffset, sizeof(savedParams));
+        std::memcpy(&savedHolder, rightBytes + kShadowWrapperDirectionalHolderOffset, sizeof(savedHolder));
+        std::memcpy(rightBytes + kShadowWrapperParamsOffset, &leftParams, sizeof(leftParams));
+        std::memcpy(rightBytes + kShadowWrapperDirectionalHolderOffset, &leftHolder, sizeof(leftHolder));
+        rightWrapper = candidateRightWrapper;
+        active = true;
+        return true;
+    }
+
+    void Restore() noexcept {
+        if (active && rightWrapper) {
+            auto* rightBytes = static_cast<std::byte*>(rightWrapper);
+            std::memcpy(rightBytes + kShadowWrapperParamsOffset, &savedParams, sizeof(savedParams));
+            std::memcpy(rightBytes + kShadowWrapperDirectionalHolderOffset, &savedHolder, sizeof(savedHolder));
+        }
+        active = false;
+        rightWrapper = nullptr;
+        savedParams = nullptr;
+        savedHolder = nullptr;
     }
 };
 

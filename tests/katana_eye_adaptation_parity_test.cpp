@@ -300,12 +300,90 @@ void TestStereoStaticShadowCacheState() {
     EXPECT(state.ShouldIsolateWorldShadowKey(false, true));
 }
 
+void TestStereoDirectionalShadowSwap() {
+    alignas(16) std::array<std::byte, 0x90> leftWrapper{};
+    alignas(16) std::array<std::byte, 0x90> rightWrapper{};
+
+    int leftRendererObj = 1, rightRendererObj = 2, wrongRendererObj = 3;
+    const void* leftHolder = &leftRendererObj;
+    const void* rightHolder = &rightRendererObj;
+    int leftParams = 10, rightParams = 20;
+    int leftAux = 30, rightAux = 40;
+    int leftSub[4] = {100, 101, 102, 103};
+    int rightSub[4] = {200, 201, 202, 203};
+    int leftTertiary = 300, rightTertiary = 400;
+
+    const auto writePtr = [](std::array<std::byte, 0x90>& buf, std::size_t off, const void* p) {
+        std::memcpy(buf.data() + off, &p, sizeof(p));
+    };
+    const auto readPtr = [](const std::array<std::byte, 0x90>& buf, std::size_t off) {
+        const void* p{};
+        std::memcpy(&p, buf.data() + off, sizeof(p));
+        return p;
+    };
+
+    writePtr(leftWrapper, 0x08, &leftParams);
+    writePtr(leftWrapper, 0x20, &leftHolder);
+    writePtr(leftWrapper, 0x28, &leftAux);
+    for (std::size_t i = 0; i < 4; ++i) {
+        writePtr(leftWrapper, 0x30 + i * 8, &leftSub[i]);
+    }
+    writePtr(leftWrapper, 0x50, &leftTertiary);
+
+    writePtr(rightWrapper, 0x08, &rightParams);
+    writePtr(rightWrapper, 0x20, &rightHolder);
+    writePtr(rightWrapper, 0x28, &rightAux);
+    for (std::size_t i = 0; i < 4; ++i) {
+        writePtr(rightWrapper, 0x30 + i * 8, &rightSub[i]);
+    }
+    writePtr(rightWrapper, 0x50, &rightTertiary);
+
+    dwvr::StereoDirectionalShadowSwap swap{};
+
+    // Reject invalid/mismatched inputs without mutating rightWrapper.
+    EXPECT(!swap.Activate(nullptr, &leftRendererObj, rightWrapper.data()));
+    EXPECT(!swap.Activate(leftWrapper.data(), &wrongRendererObj, rightWrapper.data()));
+    EXPECT(!swap.Activate(leftWrapper.data(), &leftRendererObj, leftWrapper.data()));
+    EXPECT(readPtr(rightWrapper, 0x08) == &rightParams);
+    EXPECT(readPtr(rightWrapper, 0x20) == &rightHolder);
+
+    // Valid activation swaps ONLY +0x08 (params) and +0x20 (directional sun CSM holder).
+    EXPECT(swap.Activate(leftWrapper.data(), &leftRendererObj, rightWrapper.data()));
+    EXPECT(swap.active);
+    EXPECT(readPtr(rightWrapper, 0x08) == &leftParams);
+    EXPECT(readPtr(rightWrapper, 0x20) == &leftHolder);
+    // Aux (+0x28), SubLightShadow (+0x30..+0x48), and TertiaryShadow (+0x50) remain private to Right!
+    EXPECT(readPtr(rightWrapper, 0x28) == &rightAux);
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT(readPtr(rightWrapper, 0x30 + i * 8) == &rightSub[i]);
+    }
+    EXPECT(readPtr(rightWrapper, 0x50) == &rightTertiary);
+
+    // Restore puts Right's original +0x08 and +0x20 back cleanly.
+    swap.Restore();
+    EXPECT(!swap.active);
+    EXPECT(readPtr(rightWrapper, 0x08) == &rightParams);
+    EXPECT(readPtr(rightWrapper, 0x20) == &rightHolder);
+    EXPECT(readPtr(rightWrapper, 0x28) == &rightAux);
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT(readPtr(rightWrapper, 0x30 + i * 8) == &rightSub[i]);
+    }
+    EXPECT(readPtr(rightWrapper, 0x50) == &rightTertiary);
+
+    // Null left directional holder must fail cleanly.
+    writePtr(leftWrapper, 0x20, nullptr);
+    EXPECT(!swap.Activate(leftWrapper.data(), &leftRendererObj, rightWrapper.data()));
+    EXPECT(readPtr(rightWrapper, 0x08) == &rightParams);
+    EXPECT(readPtr(rightWrapper, 0x20) == &rightHolder);
+}
+
 }  // namespace
 
 int main() {
     TestRightApplyResetPlaneClearGuard();
     TestPreExposureSync();
     TestStereoStaticShadowCacheState();
+    TestStereoDirectionalShadowSwap();
     TestNativeEa2TextureValidation();
     TestRightEyeEa2SwapPlan();
     TestEa2ComputePassClassification();

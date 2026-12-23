@@ -126,15 +126,15 @@ bool TestDecisionMatrix() {
 }
 
 bool TestRuntimeOptions() {
-    // Defaults: depth ON, hudLayer Auto, sharedShadows OFF (per-eye shadows for stereo parity).
+    // Defaults: depth ON, hudLayer Auto, sharedShadows ON (directional sun CSM only).
     {
         const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"", L"", L"");
-        if (!o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || o.sharedShadowsEnabled) return false;
+        if (!o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || !o.sharedShadowsEnabled) return false;
     }
     // Env overrides.
     {
-        const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"0", L"shader", L"on");
-        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Shader || !o.sharedShadowsEnabled) return false;
+        const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"0", L"shader", L"off");
+        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Shader || o.sharedShadowsEnabled) return false;
     }
     // CLI overrides Env.
     {
@@ -153,9 +153,9 @@ bool TestRuntimeOptions() {
     // Explicit key=value CLI flags.
     {
         const auto o = ResolveVrRuntimeOptions(
-            L"DWORIGINS.exe --vr-depth=false --vr-hud-layer=auto --vr-shared-shadows=true",
-            L"", L"shader", L"off");
-        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || !o.sharedShadowsEnabled) return false;
+            L"DWORIGINS.exe --vr-depth=false --vr-hud-layer=auto --vr-shared-shadows=false",
+            L"", L"shader", L"on");
+        if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || o.sharedShadowsEnabled) return false;
     }
     return true;
 }

@@ -283,7 +283,7 @@ bool ParseHudLayerModeValue(std::wstring_view value, VrHudLayerMode& outMode) {
 
 std::atomic<bool> gDepthEnabled{true};
 std::atomic<int> gHudLayerMode{static_cast<int>(VrHudLayerMode::Auto)};
-std::atomic<bool> gSharedShadowsEnabled{false};
+std::atomic<bool> gSharedShadowsEnabled{true};
 
 }  // namespace
 

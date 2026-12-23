@@ -1,5 +1,6 @@
 #pragma once
 
+#include "katana_eye_adaptation_parity.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
 #include "katana_water_parity.hpp"
@@ -83,12 +84,9 @@ struct Recording {
     bool primaryLensFirstExec{};
     const void* leftShadowWrapper{};
     const void* leftShadowRenderer{};
-    const void* leftTertiaryShadowRenderer{};
-    const void* savedRightShadowWrapper{};
+    StereoDirectionalShadowSwap rightDirectionalShadowSwap{};
     bool rightShadowShared{};
     const void* leftSkyAmbientTexture{};
-    bool leftLocalLightShadowRendered{};
-    std::uint32_t leftLocalLightShadowFlags{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
     std::optional<float> primaryExposureScale;
