@@ -26,8 +26,11 @@ std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSsaoAsymmetricRays{};
 std::atomic<bool> loggedClusterAsymmetricFrustum{};
 std::atomic<bool> loggedCsmAsymmetricBounds{};
+std::atomic<bool> loggedMotionBlurHistory{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
+SRWLOCK motionBlurLock = SRWLOCK_INIT;
+KatanaSunProjBank motionBlurBank{};
 
 constexpr std::size_t kViewShadowWrapperOffset = 0x3d38;
 
@@ -422,6 +425,46 @@ void IsolateSunProjPosHistory(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void IsolateMotionBlurHistory(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !work.pair || !ctx.rsi || !ctx.rbp) {
+        return;
+    }
+    // 0x289BDAA is plMotionBlur's singleton temporal ViewProjection update:
+    //   [rsi+0x14] = lastFrame, [rsi+0x20..+0x5F] = prevVP, [rsi+0x60..+0x9F] = curVP,
+    //   [rbp-0x79] = renderCtx (+0x1CD0 = currentFrame), [rbp+0x67] = incoming VP*.
+    const auto frameOwner = ReadAt<std::uintptr_t>(ctx.rbp - 0x79);
+    const auto incomingVpAddr = ReadAt<std::uintptr_t>(ctx.rbp + 0x67);
+    if (!frameOwner || !incomingVpAddr) {
+        return;
+    }
+    const auto currentFrame = ReadAt<std::uint32_t>(frameOwner + 0x1cd0);
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+
+    auto liveLastFrame = ReadAt<std::uint32_t>(ctx.rsi + 0x14);
+    std::array<std::byte, 64> livePrevVp{};
+    std::array<std::byte, 64> liveCurVp{};
+    std::array<std::byte, 64> incomingVp{};
+    std::memcpy(livePrevVp.data(), reinterpret_cast<const void*>(ctx.rsi + 0x20), livePrevVp.size());
+    std::memcpy(liveCurVp.data(), reinterpret_cast<const void*>(ctx.rsi + 0x60), liveCurVp.size());
+    std::memcpy(incomingVp.data(), reinterpret_cast<const void*>(incomingVpAddr), incomingVp.size());
+
+    AcquireSRWLockExclusive(&motionBlurLock);
+    const bool switched =
+        motionBlurBank.SwitchEye(ctx.rsi, eye, currentFrame, incomingVp, liveLastFrame, livePrevVp, liveCurVp);
+    ReleaseSRWLockExclusive(&motionBlurLock);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::MotionBlurHistory, switched, !switched);
+    if (!switched) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x14), &liveLastFrame, sizeof(liveLastFrame));
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x20), livePrevVp.data(), livePrevVp.size());
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x60), liveCurVp.data(), liveCurVp.size());
+    if (!loggedMotionBlurHistory.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana isolated per-eye temporal ViewProjection history for plMotionBlur.");
+    }
+}
+
 void MaskMeshletResolveLodSlot(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !recording.context ||
         reinterpret_cast<const void*>(ctx.rdi) != recording.context) {
@@ -608,6 +651,9 @@ constexpr std::uint8_t kGlare4AspectBytes[]{
 constexpr std::uint8_t kSunProjPosEnterBytes[]{
     0x48, 0x8b, 0x44, 0x24, 0x38, 0x8b, 0x80, 0xd0, 0x1c, 0x00, 0x00, 0x39, 0x47, 0x54,
 };
+constexpr std::uint8_t kMotionBlurHistoryBytes[]{
+    0x48, 0x8b, 0x45, 0x87, 0x8b, 0x80, 0xd0, 0x1c, 0x00, 0x00, 0x39, 0x46, 0x14, 0x74, 0x26, 0x0f,
+};
 constexpr std::uint8_t kVolumetricFogHistory1Bytes[]{
     0x48, 0x83, 0x7b, 0x28, 0x00, 0x75, 0x07, 0x32, 0xc0, 0xe9, 0xa5, 0x02, 0x00, 0x00, 0x0f, 0x28,
 };
@@ -683,6 +729,7 @@ constexpr std::array kShadowFxSites{
     Site{0x28a79d7, kGlare3AspectBytes, &FixGlareHardcodedAspect},
     Site{0x28af574, kGlare4AspectBytes, &FixGlareHardcodedAspect},
     Site{0x28969d9, kSunProjPosEnterBytes, &IsolateSunProjPosHistory},
+    Site{0x289bdaa, kMotionBlurHistoryBytes, &IsolateMotionBlurHistory},
     Site{0x1cac166, kMeshletResolveLodSlotBytes, &MaskMeshletResolveLodSlot},
     Site{0x1cac6c1, kMeshletHiZSlotBytes, &MaskMeshletHiZSlot},
     Site{0x1ca0911, kCheckSkip10Bytes, &ClearCheckSkip10},
