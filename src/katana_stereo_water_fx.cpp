@@ -419,8 +419,11 @@ void PreserveOceanSimMeshProjection(SafetyHookContext& ctx) noexcept {
     if (!eye || !ctx.rbp || !ctx.r14) {
         return;
     }
-    if (ApplyKatanaAsymmetricFrustumLens({reinterpret_cast<std::byte*>(ctx.rbp + 0x100), 64},
-                                         {reinterpret_cast<const std::byte*>(ctx.r14 + 0xc0), 64})) {
+    const bool applied = ApplyKatanaAsymmetricFrustumLens(
+        {reinterpret_cast<std::byte*>(ctx.rbp + 0x100), 64},
+        {reinterpret_cast<const std::byte*>(ctx.r14 + 0xc0), 64});
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OceanSimMesh, applied, !applied);
+    if (applied) {
         static std::atomic<bool> loggedOceanMeshProj{};
         if (!loggedOceanMeshProj.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana preserved stereo VR asymmetric frustum lens in OceanSim surface projection.");
@@ -433,8 +436,11 @@ void PreserveOceanSimSecondaryProjection(SafetyHookContext& ctx) noexcept {
     if (!eye || !ctx.rbp || !ctx.r15) {
         return;
     }
-    if (ApplyKatanaAsymmetricFrustumLens({reinterpret_cast<std::byte*>(ctx.rbp + 0xd0), 64},
-                                         {reinterpret_cast<const std::byte*>(ctx.r15 + 0xc0), 64})) {
+    const bool applied = ApplyKatanaAsymmetricFrustumLens(
+        {reinterpret_cast<std::byte*>(ctx.rbp + 0xd0), 64},
+        {reinterpret_cast<const std::byte*>(ctx.r15 + 0xc0), 64});
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OceanSimSecondary, applied, !applied);
+    if (applied) {
         static std::atomic<bool> loggedOceanSecondaryProj{};
         if (!loggedOceanSecondaryProj.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana preserved stereo VR asymmetric frustum lens in OceanSim secondary projection.");

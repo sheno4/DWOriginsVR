@@ -346,11 +346,21 @@ bool BuildKatanaOverheadViewProjection(std::span<const std::byte> camera, const 
     }
     CameraFields fields{};
     std::memcpy(&fields, camera.data() + cameraFieldsOffset, sizeof(fields));
-    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields) || !SetProjection(fields, fov) ||
-        !MatchesKatanaProjectionIgnoringJitter(camera.subspan(0xc0, 64),
-            std::as_bytes(std::span{&fields.projection, 1u}))) {
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
         return false;
     }
+    CameraFields asym = fields;
+    const bool matchAsym = SetProjection(asym, fov, false) &&
+                           MatchesKatanaProjectionIgnoringJitter(
+                               camera.subspan(0xc0, 64), std::as_bytes(std::span{&asym.projection, 1u}));
+    CameraFields sym = fields;
+    const bool matchSym = !matchAsym && SetProjection(sym, fov, true) &&
+                          MatchesKatanaProjectionIgnoringJitter(
+                              camera.subspan(0xc0, 64), std::as_bytes(std::span{&sym.projection, 1u}));
+    if (!matchAsym && !matchSym) {
+        return false;
+    }
+    fields = matchAsym ? asym : sym;
     XMStoreFloat4x4(&fields.viewProjection, XMLoadFloat4x4(&fields.view) * XMLoadFloat4x4(&fields.projection));
     if (!IsFinite(fields.viewProjection)) {
         return false;

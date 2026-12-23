@@ -14,7 +14,8 @@ namespace {
 bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
                         const XrView& eye, float unitsPerMeter,
                         const KatanaCameraBasis* sharedBasis,
-                        bool preserveAuthoredProjection) noexcept {
+                        bool preserveAuthoredProjection,
+                        bool symmetricProjection) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
         return false;
@@ -59,7 +60,7 @@ bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
     if (preserveAuthoredProjection) {
         fields.projection._31 = 0.0f;
         fields.projection._32 = 0.0f;
-    } else if (!SetProjection(fields, eye.fov)) {
+    } else if (!SetProjection(fields, eye.fov, symmetricProjection)) {
         return false;
     }
 
@@ -99,8 +100,9 @@ bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
 
 bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
                     const XrView& eye, float unitsPerMeter,
-                    const KatanaCameraBasis* sharedBasis) noexcept {
-    return ApplyKatanaEyeImpl(camera, anchor, eye, unitsPerMeter, sharedBasis, false);
+                    const KatanaCameraBasis* sharedBasis,
+                    bool symmetricProjection) noexcept {
+    return ApplyKatanaEyeImpl(camera, anchor, eye, unitsPerMeter, sharedBasis, false, symmetricProjection);
 }
 
 bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept {
@@ -304,7 +306,8 @@ bool BuildZeroRollRayFrame(XMVECTOR unitRay, XMMATRIX& outFrame) noexcept {
 
 bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& leveledAnchorPose,
                                   const XrView& eye, const XrVector3f& headMidPosition,
-                                  float unitsPerMeter, const KatanaHudEffectsLayout& layout) noexcept {
+                                  float unitsPerMeter, const KatanaHudEffectsLayout& layout,
+                                  bool symmetricProjection) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
         !std::isfinite(layout.distanceMeters) || layout.distanceMeters <= 0.1f ||
@@ -392,7 +395,7 @@ bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& le
     }
     const XMMATRIX alignRot = XMMatrixTranspose(authFrame) * hudFrame;
 
-    if (!SetProjection(fields, eye.fov)) {
+    if (!SetProjection(fields, eye.fov, symmetricProjection)) {
         return false;
     }
 
@@ -570,7 +573,8 @@ void KatanaCommittedCameraHistory::Reset() noexcept {
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,
-                                                      float unitsPerMeter) noexcept {
+                                                      float unitsPerMeter,
+                                                      bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -578,7 +582,7 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byt
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, false)) {
+        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, false, symmetricProjection)) {
             return std::nullopt;
         }
     }
@@ -595,7 +599,7 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true)) {
+        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true, false)) {
             return std::nullopt;
         }
     }
@@ -605,7 +609,7 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
 std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildHudAligned(
     std::span<const std::byte> nativeCamera, const XrPosef& anchor,
     const std::array<XrView, 2>& eyes, float unitsPerMeter,
-    const KatanaHudEffectsLayout& layout) noexcept {
+    const KatanaHudEffectsLayout& layout, bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -630,7 +634,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildHudAligned(
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaHudAlignedEyeImpl(out, leveledAnchorPose, eyes[eye], headMid, unitsPerMeter, layout)) {
+        if (!ApplyKatanaHudAlignedEyeImpl(out, leveledAnchorPose, eyes[eye], headMid, unitsPerMeter, layout,
+                                         symmetricProjection)) {
             return std::nullopt;
         }
     }

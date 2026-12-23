@@ -56,12 +56,14 @@ void CommitClaimedPairLocked(const CompletedPairRecord& record) noexcept {
     }
     const auto sceneAddress = reinterpret_cast<std::uintptr_t>(record.pair.scene);
     auto* packageBytes = const_cast<std::byte*>(static_cast<const std::byte*>(record.pair.package));
+    const auto historyOrigin =
+        record.trackingOrigin ^ (record.pair.symmetricProjection ? (std::uint64_t{1} << 63) : 0ull);
     bool reset = false;
     for (std::size_t eye = 0; eye < 2; ++eye) {
         const std::uint32_t slot = eye == 0 ? 0u : kKatanaStereoRightSlot;
         const auto offset = slot * kCameraHistoryStride;
         KatanaCameraPayload previous{};
-        reset |= committedCameraHistory.CommitClaimed(eye, sceneAddress, record.trackingOrigin,
+        reset |= committedCameraHistory.CommitClaimed(eye, sceneAddress, historyOrigin,
                                                       record.eyeCameras[eye], previous);
         SeedCameraBanks(packageBytes, offset, previous);
     }
@@ -242,6 +244,8 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
         return;
     }
     const auto origin = job.request->frame.trackingOrigin;
+    const auto historyOrigin =
+        origin ^ (job.request->frame.symmetricProjection ? (std::uint64_t{1} << 63) : 0ull);
     KatanaCameraPayload current{};
     std::memcpy(current.data(), view + kCameraPayload, current.size());
     job.eyeCameraPayloads[eye] = current;
@@ -256,7 +260,7 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
     auto* package = reinterpret_cast<std::byte*>(job.package);
     KatanaCameraPayload previous{};
     AcquireSRWLockShared(&handoff);
-    committedCameraHistory.ResolvePrevious(eye, job.scene, origin, current, previous);
+    committedCameraHistory.ResolvePrevious(eye, job.scene, historyOrigin, current, previous);
     ReleaseSRWLockShared(&handoff);
 
     SeedCameraBanks(package, offset, previous);
@@ -303,7 +307,8 @@ bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_un
     if (currentRequest && stereoViewsReady) {
         const CompletedPairRecord produced{
             KatanaNativeViewPair{jobSerial, epoch, scene, framePackage, job.views,
-                                 job.request->anchor, job.request->frame.views, true},
+                                 job.request->anchor, job.request->frame.views, true,
+                                 job.request->frame.symmetricProjection},
             job.eyeTrackingOrigin,
             job.eyeCameraPayloads,
             (job.eyeCameraMask & 3u) == 3u,

@@ -1,5 +1,6 @@
 #include "native_stereo_session.hpp"
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_dlss_stereo.hpp"
 #include "katana_menu_state.hpp"
 #include "log.hpp"
@@ -176,10 +177,16 @@ std::optional<KatanaEyeTargets> NativeStereoCoordinator::EyeTargets(const Katana
 
 bool NativeStereoCoordinator::IssueRequestLocked(const StereoFrame& frame,
                                                  const std::optional<XrPosef>& anchor) noexcept {
-    if (!anchor || !nativeScene_ || !RequestKatanaNativeViews(frame, *anchor, nativeScene_)) {
+    if (!anchor || !nativeScene_) {
         return false;
     }
-    issuedRequests_[nextIssuedRequest_] = frame;
+    StereoFrame requestFrame = frame;
+    XrPosef requestAnchor = *anchor;
+    ApplyKatanaAsymmetricProbeToRequest(requestFrame, requestAnchor, nativeScene_);
+    if (!RequestKatanaNativeViews(requestFrame, requestAnchor, nativeScene_)) {
+        return false;
+    }
+    issuedRequests_[nextIssuedRequest_] = requestFrame;
     nextIssuedRequest_ = (nextIssuedRequest_ + 1) % issuedRequests_.size();
     return true;
 }
@@ -405,6 +412,7 @@ void NativeStereoCoordinator::PresentMenuFrame(const StereoFrame& frame, ID3D12R
 
 void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQueue* queue, XrSession& xr,
                                       std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin) {
+    PollKatanaAsymmetricProbe();
     const auto now = Clock::now();
     const auto presentation = InspectKatanaPresentationState(game_);
     if (!stereoReady_ || !nativeScene_ || presentation.UseMenuQuad()) {
@@ -523,6 +531,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
 }
 
 void NativeStereoCoordinator::CancelCapture() noexcept {
+    NotifyKatanaAsymmetricProbeSceneReset();
     stereoActive_ = false;
     stereoWarmup_ = true;
     consecutiveMissedStereo_ = 0;

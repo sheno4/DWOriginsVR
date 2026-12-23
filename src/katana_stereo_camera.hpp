@@ -77,7 +77,8 @@ public:
     static std::optional<KatanaEyeCameras> Build(std::span<const std::byte> nativeCamera,
                                                const XrPosef& anchor,
                                                const std::array<XrView, 2>& eyes,
-                                               float unitsPerMeter) noexcept;
+                                               float unitsPerMeter,
+                                               bool symmetricProjection = false) noexcept;
 
     // Applies only per-eye view displacement while preserving the camera's
     // authored projection (p._11/p._22/fov/aspect) with zero optical offset.
@@ -96,7 +97,8 @@ public:
                                                            const XrPosef& anchor,
                                                            const std::array<XrView, 2>& eyes,
                                                            float unitsPerMeter,
-                                                           const KatanaHudEffectsLayout& layout = {}) noexcept;
+                                                           const KatanaHudEffectsLayout& layout = {},
+                                                           bool symmetricProjection = false) noexcept;
 
     // Apply only the optical fields to the engine's own camera storage.
     bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;
@@ -110,7 +112,8 @@ private:
 // The camera is untouched if its matrices or the tracking data are unsuitable.
 bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
                     const XrView& eye, float unitsPerMeter,
-                    const KatanaCameraBasis* sharedBasis = nullptr) noexcept;
+                    const KatanaCameraBasis* sharedBasis = nullptr,
+                    bool symmetricProjection = false) noexcept;
 
 // Checks whether a camera's near/far depth range represents a 3D gameplay,
 // world-map, or close-up/cutscene perspective camera (rather than 2D UI).

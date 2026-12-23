@@ -180,6 +180,39 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
     if (!instance) {
         return;
     }
+    const auto emitProbeIfActive = [&](bool nodeExecuted) noexcept {
+        if (work.probeRole == asym_probe::CaptureRole::None || !work.pair || !work.writer) {
+            work.probeNodeFileIdx = 0;
+            work.probeNodeId = 0;
+            work.probeNodeClass = 0;
+            return;
+        }
+        const auto* headerRef = Read<const void*>(record, 0x20);
+        const auto* header = headerRef ? Read<const void*>(headerRef, 0) : nullptr;
+        if (!headerRef || !header) {
+            work.probeNodeFileIdx = 0;
+            work.probeNodeId = 0;
+            work.probeNodeClass = 0;
+            return;
+        }
+        const auto fileIdx = Read<std::uint32_t>(headerRef, 8);
+        const auto nodeId = Read<std::uint32_t>(header, 0x0c);
+        const auto classId = Read<std::uint32_t>(header, 0x10);
+        const auto bound = GetColorBinding(work.writer);
+        work.probeNodeFileIdx = 0;
+        work.probeNodeId = 0;
+        work.probeNodeClass = 0;
+        if (!bound || !bound->surface) {
+            return;
+        }
+        if (!nodeExecuted && bound->surface == work.probeLastSurface) {
+            return;
+        }
+        work.probeLastSurface = bound->surface;
+        const auto probeEye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+        OnKatanaAsymmetricProbeAfterNode(work.probeRole, *work.pair, probeEye, work.writer,
+                                         bound->surface, fileIdx, nodeId, classId, nodeExecuted);
+    };
     if (IsGraphNode(record, instance, kHdrOutputEndNode, kHdrOutputClass)) {
         // Clear [renderCtx+0xB8] once #331 HdrOutput Mode=3 pops back to entry depth
         // (even on warmup/non-world frames where work.base.surface is null) so the
@@ -190,6 +223,7 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
             constexpr std::uintptr_t kNullPtr = 0;
             std::memcpy(static_cast<std::byte*>(const_cast<void*>(work.context)) + 0xb8, &kNullPtr, sizeof(kNullPtr));
         }
+        emitProbeIfActive((ctx.rdi & 0xff) != 0);
         return;
     }
     if (!work.base.surface) {
@@ -263,6 +297,8 @@ void AfterWorldNode(SafetyHookContext& ctx) noexcept {
         return;
     }
 
+    emitProbeIfActive(executed);
+
     if (!executed || !IsGraphNode(record, instance, kWorldApply, kApplyClass)) {
         return;
     }
@@ -288,6 +324,9 @@ void LeaveWrapper(SafetyHookContext& ctx) noexcept {
                                activeColor->surface == work.base.surface;
     ReportKatanaStereoLeave(work, stateRestored);
     const bool hasColor = work.colorEyes != 0 && stateRestored;
+    if (work.pair && work.probeRole != asym_probe::CaptureRole::None) {
+        OnKatanaAsymmetricProbeLeaveFrame(work.probeRole, *work.pair, work.colorEyes == 2u && stateRestored);
+    }
     if (work.base.surface && !hasColor && FirstReport(Stage::Draw)) {
         char message[144]{};
         std::snprintf(message, sizeof(message),

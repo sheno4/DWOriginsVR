@@ -25,10 +25,12 @@ struct KatanaNativeViewPair {
     XrPosef anchor{};
     std::array<XrView, 2> eyes{};
     bool hasPose{};
+    bool symmetricProjection{};
 
     bool operator==(const KatanaNativeViewPair& other) const noexcept {
         return frameSerial == other.frameSerial && sceneEpoch == other.sceneEpoch &&
-               scene == other.scene && package == other.package && views == other.views;
+               scene == other.scene && package == other.package && views == other.views &&
+               symmetricProjection == other.symmetricProjection;
     }
 };
 

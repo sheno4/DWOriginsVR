@@ -1,5 +1,6 @@
 #pragma once
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_eye_adaptation_parity.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
@@ -151,6 +152,11 @@ struct Recording {
     std::array<unsigned, 2> hudBlurMatUploads{};
     std::array<unsigned, 2> hudCase8Composites{};
     std::array<unsigned, 2> hudWideQuads{};
+    asym_probe::CaptureRole probeRole{};
+    std::uint32_t probeNodeFileIdx{};
+    std::uint32_t probeNodeId{};
+    std::uint32_t probeNodeClass{};
+    const void* probeLastSurface{};
 };
 
 enum class Stage : std::uint64_t {

@@ -380,7 +380,8 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
             // bottom-right corner of the world-locked 4:3 curved HUD rather than
             // head-locked in front of the player's eyes.
             job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
-                camera, job.request->anchor, frame.views, kUnitsPerMeter);
+                camera, job.request->anchor, frame.views, kUnitsPerMeter, {},
+                frame.symmetricProjection);
             if (job.effectsCameras && FirstReport(Stage::MoraleHudEffectAligned)) {
                 Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
             }
@@ -442,7 +443,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         }
         job.package = ctx.rsi;
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
-                                              kUnitsPerMeter);
+                                              kUnitsPerMeter, job.request->frame.symmetricProjection);
     }
     if (slot == kKatanaStereoRightSlot && job.cameras && job.package == ctx.rsi && job.hasPrimaryCamera) {
         primaryCameraClone.owner = imageModule;

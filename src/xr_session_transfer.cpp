@@ -675,7 +675,10 @@ bool XrSession::Impl::EndStereoFrame(const StereoFrame& frame, const StereoFrame
         if (unchanged && validRendered && ValidateStereoSources(rendered, sources) && PrepareStereoSubmission()) {
             const auto commands = GetReadyCopies();
             if (!commands[1]) stereo_perf::slotsBusy.Add();
-            const std::array<XrBlitUvRect, 2> uvs{};
+            const std::array<XrBlitUvRect, 2> uvs{
+                rendered.symmetricProjection ? ComputeSymmetricFovUvRect(rendered.views[0].fov) : XrBlitUvRect{},
+                rendered.symmetricProjection ? ComputeSymmetricFovUvRect(rendered.views[1].fov) : XrBlitUvRect{},
+            };
             const bool useHud = ValidateHudOverlay(hudOverlay);
             std::array<HudDrawArgs, 2> hudDraws{};
             bool useCylinderHud = false;

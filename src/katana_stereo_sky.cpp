@@ -355,16 +355,22 @@ void FixHorizonClipAAsymmetricY(SafetyHookContext& ctx) noexcept {
     const float copiedAspect = ReadAt<float>(ctx.rbp + 0x9c);
     const float eyeVfov = Read<float>(view, 0x148);
     const float eyeAspect = Read<float>(view, 0x14c);
-    if (!std::isfinite(copiedVfov) || !std::isfinite(copiedAspect) ||
-        std::fabs(copiedVfov - eyeVfov) > 1.0e-4f || std::fabs(copiedAspect - eyeAspect) > 1.0e-4f) {
-        return;
-    }
     const float p32 = Read<float>(view, 0xc0 + 9 * sizeof(float));
     const float p34 = Read<float>(view, 0xc0 + 11 * sizeof(float));
+    if (!work.pair->symmetricProjection) {
+        RecordKatanaAsymHorizonDiagnostic(copiedVfov, eyeVfov, copiedAspect, eyeAspect, p32, p34);
+    }
+    if (!std::isfinite(copiedVfov) || !std::isfinite(copiedAspect) ||
+        std::fabs(copiedVfov - eyeVfov) > 1.0e-4f || std::fabs(copiedAspect - eyeAspect) > 1.0e-4f) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::HorizonClipA, false, true);
+        return;
+    }
     if (!std::isfinite(p32) || !std::isfinite(p34) || p34 >= -1.0e-4f || std::fabs(p32) <= 1.0e-5f) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::HorizonClipA, false, true);
         return;
     }
     ctx.xmm6.f32[0] -= p32 / (-p34);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::HorizonClipA, true, false);
     static std::atomic<bool> loggedHorizonClipAsym{};
     if (!loggedHorizonClipAsym.exchange(true, std::memory_order_acq_rel)) {
         Log("Katana applied asymmetric vertical frustum offset to HorizonClipA.");
@@ -407,9 +413,10 @@ void PreserveStaticNatureFlag4Projection(SafetyHookContext& ctx) noexcept {
     if (!sourceCamera) {
         return;
     }
-    if (ApplyKatanaAsymmetricFrustumLens({reinterpret_cast<std::byte*>(ctx.rbp + 0x550), 64},
-                                         {sourceCamera + 0xc0, 64}) &&
-        FirstReport(Stage::StaticNatureFlag4Optics)) {
+    const bool applied = ApplyKatanaAsymmetricFrustumLens(
+        {reinterpret_cast<std::byte*>(ctx.rbp + 0x550), 64}, {sourceCamera + 0xc0, 64});
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::StaticNatureFlag4, applied, !applied);
+    if (applied && FirstReport(Stage::StaticNatureFlag4Optics)) {
         Log("Katana preserved stereo VR frustum lens in StaticNature Flag4 pass.");
     }
 }

@@ -106,6 +106,14 @@ add_executable(katana_eye_adaptation_parity_test
 )
 dwvr_configure_test(katana_eye_adaptation_parity_test)
 
+add_executable(katana_asymmetric_probe_test
+    katana_asymmetric_probe_test.cpp
+    ${DWVR_STEREO_MATH_SOURCES}
+    ../src/xr_blit.cpp
+)
+dwvr_configure_test(katana_asymmetric_probe_test)
+target_link_libraries(katana_asymmetric_probe_test PRIVATE d3d12 d3dcompiler)
+
 enable_testing()
 foreach(test_suite
     xr_stereo_pair
@@ -117,6 +125,7 @@ foreach(test_suite
     katana_stereo_runtime
     vr_launch_mode
     katana_eye_adaptation_parity
+    katana_asymmetric_probe
 )
     add_test(NAME ${test_suite} COMMAND ${test_suite}_test)
     set_tests_properties(${test_suite} PROPERTIES TIMEOUT 30)

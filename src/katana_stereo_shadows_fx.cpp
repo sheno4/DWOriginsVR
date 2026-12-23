@@ -483,7 +483,9 @@ void FixSsaoRayParam1(SafetyHookContext& ctx) noexcept {
     }
     const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
     std::array<float, 4> ray{};
-    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+    const bool applied = ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::SsaoRay1, applied, !applied);
+    if (applied) {
         std::memcpy(reinterpret_cast<void*>(ctx.r8), ray.data(), sizeof(ray));
         if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
@@ -497,7 +499,9 @@ void FixSsaoRayParam2(SafetyHookContext& ctx) noexcept {
     }
     const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
     std::array<float, 4> ray{};
-    if (ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray)) {
+    const bool applied = ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::SsaoRay2, applied, !applied);
+    if (applied) {
         std::memcpy(ctx.xmm9.f32, ray.data(), sizeof(ray));
         if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
@@ -505,15 +509,17 @@ void FixSsaoRayParam2(SafetyHookContext& ctx) noexcept {
     }
 }
 
+template <asym_probe::AsymHookId HookId>
 void FixClusterLightFrustum(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.rdi || !ctx.rbp || ctx.rdx != ctx.rbp - 0x29) {
         return;
     }
     auto* tempProjection = reinterpret_cast<std::byte*>(ctx.rdx);
     const auto* sourceProjection = reinterpret_cast<const std::byte*>(ctx.rdi + 0xb0);
-    if (ApplyKatanaAsymmetricFrustumLens({tempProjection, 16 * sizeof(float)},
-                                         {sourceProjection, 16 * sizeof(float)}) &&
-        !loggedClusterAsymmetricFrustum.exchange(true, std::memory_order_acq_rel)) {
+    const bool applied = ApplyKatanaAsymmetricFrustumLens({tempProjection, 16 * sizeof(float)},
+                                                          {sourceProjection, 16 * sizeof(float)});
+    RecordKatanaAsymHookEvent(HookId, applied, !applied);
+    if (applied && !loggedClusterAsymmetricFrustum.exchange(true, std::memory_order_acq_rel)) {
         Log("Katana preserved asymmetric VR frustum offsets for clustered light culling.");
     }
 }
@@ -523,13 +529,20 @@ void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto* projection = reinterpret_cast<const std::byte*>(ctx.r14 + 0xb0);
-    float maxTanX = 0.0f;
-    float maxTanY = 0.0f;
-    if (!ComputeKatanaAsymmetricMaxTan({projection, 16 * sizeof(float)}, maxTanX, maxTanY)) {
-        return;
-    }
     const auto tanX = ReadAt<float>(ctx.rsp + 0x38);
     const auto tanY = ReadAt<float>(ctx.rsp + 0x40);
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    const bool validMaxTan = ComputeKatanaAsymmetricMaxTan({projection, 16 * sizeof(float)}, maxTanX, maxTanY);
+    if (recording.pair && !recording.pair->symmetricProjection) {
+        RecordKatanaAsymCsmDiagnostic(
+            Read<float>(projection, 8 * sizeof(float)), Read<float>(projection, 9 * sizeof(float)),
+            Read<float>(projection, 11 * sizeof(float)), tanX, tanY, maxTanX, maxTanY, validMaxTan);
+    }
+    if (!validMaxTan) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::CsmWiden, false, true);
+        return;
+    }
     bool widened = false;
     if (maxTanX > tanX) {
         std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x38), &maxTanX, sizeof(maxTanX));
@@ -539,6 +552,7 @@ void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
         std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x40), &maxTanY, sizeof(maxTanY));
         widened = true;
     }
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::CsmWiden, widened, !widened);
     if (widened && !loggedCsmAsymmetricBounds.exchange(true, std::memory_order_acq_rel)) {
         Log("Katana widened CSM shadow frustum tangents for asymmetric VR eye lenses.");
     }
@@ -654,8 +668,8 @@ constexpr std::array kShadowFxSites{
     Site{0x1cb7103, kHelperPointShadowGateBytes, &EnableHelperRightPointShadow},
     Site{0x1cf5ad8, kSsaoRayParam1Bytes, &FixSsaoRayParam1},
     Site{0x1cf6f96, kSsaoRayParam2Bytes, &FixSsaoRayParam2},
-    Site{0x2372df4, kClusterCullFrustum1Bytes, &FixClusterLightFrustum},
-    Site{0x2373286, kClusterCullFrustum2Bytes, &FixClusterLightFrustum},
+    Site{0x2372df4, kClusterCullFrustum1Bytes, &FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum1>},
+    Site{0x2373286, kClusterCullFrustum2Bytes, &FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum2>},
     Site{0x23a9612, kCsmShadowFrustumTanBytes, &WidenCsmShadowFrustum},
     Site{0x1ed182d, kVolFogSkyLightBytes, &SupplyVolFogRightSkyLight},
     Site{0x1cab78b, kVolFogHelperSlotBytes, &EnableVolFogRightPointShadow},

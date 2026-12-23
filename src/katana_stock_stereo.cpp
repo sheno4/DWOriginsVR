@@ -279,6 +279,7 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             pair->views[1] == View(package, kKatanaStereoRightSlot) &&
             IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
             recording.pair = pair;
+            recording.probeRole = OnKatanaAsymmetricProbeEnterFrame(*recording.pair);
         }
         return;
     }
@@ -299,6 +300,10 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             recording.worldDepthStackIndex = -1;
             recording.worldDepthColorSurface = nullptr;
             recording.worldDepthSurface = nullptr;
+            recording.probeLastSurface = nullptr;
+            recording.probeNodeFileIdx = 0;
+            recording.probeNodeId = 0;
+            recording.probeNodeClass = 0;
             TryActivateRightSharedShadowWrapper(recording);
         }
     }
@@ -518,6 +523,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         if (!InstallKatanaStereoUiInlineHooks(game)) {
             Log("Katana did not install dual-background 2D HUD matting hook.");
         }
+        InstallKatanaAsymmetricProbe(game);
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;
