@@ -2,7 +2,7 @@
 
 适用版本为 Steam 应用 `2384580`、构建 `21711288`、文件版本 `1.0.1.2`。`DWORIGINS.exe` 的 SHA-256 为 `5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9`。下文代码地址均为相对模块基址的 RVA，字段偏移相对于对应对象起始处。
 
-本文汇总 Katana Engine 的相机结构体偏移、矩阵约定、DXGI/Present 捕获入口以及解包渲染图与对象库的基础静态证据；完整挂接点清单见 [Katana 逆向手册与 268 处 Hook 全景清单](reverse-engineering-catalog.md)，渲染图与原生双视图入口见 [原生渲染入口](native-render-entry.md) 与 [Katana 原版渲染管线逆向记录](katana-render-pipeline.md)。
+本文汇总 Katana Engine 的相机结构体偏移、矩阵约定、DXGI/Present 捕获入口以及解包渲染图与对象库的基础静态证据；完整挂接点清单见 [Katana 逆向手册与 263 处 Hook 全景清单](reverse-engineering-catalog.md)，渲染图与原生双视图入口见 [原生渲染入口](native-render-entry.md) 与 [Katana 原版渲染管线逆向记录](katana-render-pipeline.md)。
 
 ## 渲染视图与矩阵
 

@@ -47,12 +47,12 @@
 
 ---
 
-## 2. 268 处二进制挂接点按子系统分布总览
+## 2. 263 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与旧特效合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 32 | 双眼共享主方向太阳/子光/三级阴影图（`0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`）与 `#28 LightPass` 局部点/聚光灯阴影图（DX12 分支 `0x1FAA3BA`/`0x1FAD9A2` 与旧分支 `0x1FA629D`）并恢复跨帧静态阴影缓存、静态阴影与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
+| `src/katana_stereo_shadows_fx.cpp` | 27 | 仅共享太阳定向光 CSM 阴影图（`0x1EF10B1` + 精准替换 `ShadowWrapper +0x08/+0x20`）以保持世界空间跨帧 `Freeze` 静态阴影缓存热命中、消除细栅栏闪烁，同时保持子光/三级/局部点聚光灯阴影逐眼独立；静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、全部 6 处点/聚光阴影槽位门控、`CheckSkip10/12` 解锁、体积雾、OldEffect、Glare/LensFlare 宽高比、太阳投影历史与 Meshlet |
 | `src/katana_stereo_sky.cpp` | 25 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪、天空穹顶偏移、体积云采样相位（模 16）、28 组风速累加器与 `VCLOUD` UV 坐标同步（`0x2617FBE`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动序列与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 深度测试禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
@@ -69,7 +69,7 @@
 | `src/katana_eye_bindings.cpp` | 4 | 右眼几何/离屏/反射槽位绑定记录与替换（`0x4DAB0F`/`0x4DAB99`/`0x9185F0`/`0x1922F9F`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **268** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **263** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 
 > 专项深度逆向文档：
 > - 渲染图节点与资源绑定：[docs/katana-render-pipeline.md](katana-render-pipeline.md)、[docs/native-render-entry.md](native-render-entry.md)
@@ -152,7 +152,7 @@ python tools/audit_stereo_hooks.py `
 
 ---
 
-## 6. 附录：全部 268 处静态审计挂接点完整 RVA 清单（Build 21711288）
+## 6. 附录：全部 263 处静态审计挂接点完整 RVA 清单（Build 21711288）
 
 下表由源码与 `tools/audit_stereo_hooks.py` 直接提取，按源文件和 RVA 升序排列，供后续游戏补丁迁移时逐项核对。
 
@@ -325,7 +325,7 @@ python tools/audit_stereo_hooks.py `
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（32 处）
+### `katana_stereo_shadows_fx.cpp`（27 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -344,13 +344,8 @@ python tools/audit_stereo_hooks.py `
 | `0x1ED182D` | `kVolFogSkyLightBytes` | `SupplyVolFogRightSkyLight` | 16 |
 | `0x1EF10B1` | `kWorldShadowMainGateBytes` | `ShareStereoDirectionalShadow` | 16 |
 | `0x1EF1433` | `kShadowCascadeCacheOob` | `FixRightShadowCascadeCache` | 14 |
-| `0x1EF1BC3` | `kWorldShadowSubLightGateBytes` | `SkipRightSharedSubLightShadows` | 16 |
-| `0x1EF2A47` | `kWorldShadowTertiaryGateBytes` | `ShareStereoTertiaryShadow` | 16 |
 | `0x1F90706` | `kDeferredPointShadowGateBytes` | `EnableDeferredRightPointShadow` | 16 |
 | `0x1F9C415` | `kOldEffectSlot0Bytes` | `EnableRightOldEffectPass` | 15 |
-| `0x1FA629D` | `kLocalLightShadowGateBytes` | `ShareStereoLocalLightShadows` | 16 |
-| `0x1FAA3BA` | `kLocalLightShadowDx12GateBytes` | `ShareStereoLocalLightShadowsDx12` | 16 |
-| `0x1FAD9A2` | `kLocalLightShadowDx12TailBytes` | `RecordLeftLocalLightShadowFlagsDx12` | 16 |
 | `0x1FD2757` | `kApplyAspectBytes` | `FixApplyAspect` | 14 |
 | `0x2190F0A` | `kVfxSlotOpacityABytes` | `MirrorVfxSlotOpacityA` | 16 |
 | `0x2191463` | `kVfxSlotOpacityBBytes` | `MirrorVfxSlotOpacityB` | 16 |

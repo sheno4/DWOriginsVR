@@ -126,7 +126,7 @@ bool TestDecisionMatrix() {
 }
 
 bool TestRuntimeOptions() {
-    // Defaults: depth ON, hudLayer Auto, sharedShadows ON.
+    // Defaults: depth ON, hudLayer Auto, sharedShadows ON (directional sun CSM only).
     {
         const auto o = ResolveVrRuntimeOptions(L"DWORIGINS.exe", L"", L"", L"");
         if (!o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || !o.sharedShadowsEnabled) return false;
@@ -154,7 +154,7 @@ bool TestRuntimeOptions() {
     {
         const auto o = ResolveVrRuntimeOptions(
             L"DWORIGINS.exe --vr-depth=false --vr-hud-layer=auto --vr-shared-shadows=false",
-            L"", L"shader", L"");
+            L"", L"shader", L"on");
         if (o.depthEnabled || o.hudLayerMode != VrHudLayerMode::Auto || o.sharedShadowsEnabled) return false;
     }
     return true;

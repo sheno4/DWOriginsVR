@@ -66,8 +66,8 @@
 | **命令行** | `--vr-auto` / `--vr-mode=auto` | 自动探测头显（默认） |
 | **环境变量** | `DWORIGINSVR_MODE=auto\|on\|off` | 与命令行对应 |
 | **性能 / 兼容开关** | `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` | 关闭 OpenXR 深度层采集与提交（不需要 SSW/ASW 时可减负） |
-| **性能 / 兼容开关** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 关闭原生圆柱 HUD 层，回退至逐眼着色器合成 |
-| **性能 / 兼容开关** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 关闭双眼共享方向/局部光源阴影与静态缓存，回退逐眼重绘阴影 |
+| **性能 / 兼容开关** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 强制使用逐眼着色器合成曲面 HUD（默认在运行时支持 `XR_KHR_composition_layer_cylinder` 时优先原生圆柱 HUD 层，不支持时回退着色器） |
+| **性能 / 兼容开关** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 禁用太阳定向光 CSM 阴影共享，回退为逐眼重建（默认仅共享太阳光 CSM 以保持静态阴影缓存并消除细栅栏阴影闪烁，子光与局部点/聚光灯阴影始终逐眼渲染） |
 
 ---
 
@@ -87,7 +87,7 @@ cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 静态审计全部 268 处 Hook（签名、间距、内部分支）
+# 3. 静态审计全部 263 处 Hook（签名、间距、内部分支）
 python tools/audit_stereo_hooks.py "<游戏目录>\DWORIGINS.exe" "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 打包直接分发的 ZIP
@@ -104,13 +104,13 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [项目架构与开发文档](docs/project-overview.md) | 架构图、模块地图、构建与环境变量说明 |
 | [维护与故障排查指南](docs/maintenance-guide.md) | 现象定位矩阵、日志指标解读与发版流程 |
-| [Katana 逆向手册与 268 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 268 处 RVA 表与版本迁移手册 |
+| [Katana 逆向手册与 263 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 263 处 RVA 表与版本迁移手册 |
 | 专项记录 | [双目 DLSS 与视口对齐](docs/stereo-dlss-21711288.md) · [天空与头顶 UI](docs/katana-sky-overhead.md) · [相机分析](docs/katana-camera.md) · [渲染管线](docs/katana-render-pipeline.md) · [原生渲染入口](docs/native-render-entry.md) |
 
 ---
 
 <div align="center">
 
-[贡献规范](CONTRIBUTING.md) · [第三方开源许可声明](THIRD-PARTY-NOTICES.md)
+[第三方开源许可声明](THIRD-PARTY-NOTICES.md)
 
 </div>

@@ -66,8 +66,8 @@
 | **コマンドライン** | `--vr-auto` / `--vr-mode=auto` | HMD 自動検出（デフォルト） |
 | **環境変数** | `DWORIGINSVR_MODE=auto\|on\|off` | コマンドラインと同一 |
 | **性能・互換オプション** | `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` | OpenXR 深度層の取得・提出を無効化 |
-| **性能・互換オプション** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | ネイティブ円筒 HUD 層を無効化し片眼シェーダー合成へフォールバック |
-| **性能・互換オプション** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 両眼シャドウ共有を無効化し片眼ごとのシャドウ描画へフォールバック |
+| **性能・互換オプション** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 片眼シェーダー合成曲面 HUD を強制使用（既定では対応ランタイムでネイティブ OpenXR 円筒層を優先し、非対応時はシェーダー合成へフォールバック） |
+| **性能・互換オプション** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 太陽平行光 CSM シャドウ共有を無効化し片眼ごとに再構築（既定では太陽 CSM のみ共有して静的シャドウキャッシュを維持・細い柵のちらつきを解消し、サブライトや局所ポイント/スポットライトのシャドウは常に片眼ごとに描画） |
 
 ---
 
@@ -87,7 +87,7 @@ cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 全 268 箇所のフックを静的監査（署名・間隔・内部分岐）
+# 3. 全 263 箇所のフックを静的監査（署名・間隔・内部分岐）
 python tools/audit_stereo_hooks.py "<ゲームフォルダ>\DWORIGINS.exe" "<MSVCパス>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 配布用 ZIP を作成
@@ -106,13 +106,13 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [アーキテクチャ・開発ガイド](docs/project-overview.md) | 全体構成・モジュール一覧・ビルドと環境変数 |
 | [保守・トラブルシューティング](docs/maintenance-guide.md) | 症状別調査表・ログ指標の読み方・リリース手順 |
-| [Katana 解析カタログ（全 268 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 268 RVA 一覧・移行ガイド |
+| [Katana 解析カタログ（全 263 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 263 RVA 一覧・移行ガイド |
 | 個別解析ノート | [両眼 DLSS とビューポート](docs/stereo-dlss-21711288.md) · [空と頭上 UI](docs/katana-sky-overhead.md) · [カメラ](docs/katana-camera.md) · [描画パイプライン](docs/katana-render-pipeline.md) · [ネイティブ入口](docs/native-render-entry.md) |
 
 ---
 
 <div align="center">
 
-[コントリビューション規約](CONTRIBUTING.md) · [サードパーティライセンス](THIRD-PARTY-NOTICES.md)
+[サードパーティライセンス](THIRD-PARTY-NOTICES.md)
 
 </div>

@@ -273,7 +273,7 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
               "dlss=%llu/%llu dlssgOff=%u tokenFix=%llu extentFix=%llu resets=%llu/%llu jitterReuse=%llu "
               "published=%llu superseded=%llu accepted=%llu alloc/acquire=%llu/%llu signals=%llu "
               "sampleDirect/staged=%llu/%llu depthDirect/staged=%llu/%llu hud(cyl/shader)=%llu/%llu "
-              "shadow(shared/perEye/local)=%llu/%llu/%llu skyAmb=%llu oceanFft=%llu uiCache=%llu xrBatch=%llu "
+              "shadow(shared/perEye)=%llu/%llu skyAmb=%llu oceanFft=%llu uiCache=%llu xrBatch=%llu "
               "slotsBusy=%llu timeoutColor/depth=%llu/%llu xrUs(waitFrame/waitImage/endFrame)=%llu/%llu/%llu.",
               nativeSubmitted_, nativeDepthSubmitted_, nativeMissedHandoff_, nativeMissedColor_, nativeHudHeld_,
               stereoFallbacksToMenu_, viewStats.pairsReady, viewStats.pairsUnculled,
@@ -287,7 +287,7 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
               stereo_perf::depthDirectSamples.Read(), stereo_perf::depthStagedSamples.Read(),
               stereo_perf::hudCylinderFrames.Read(), stereo_perf::hudShaderFrames.Read(),
               stereo_perf::shadowsShared.Read(), stereo_perf::shadowsPerEye.Read(),
-              stereo_perf::localLightShadowsShared.Read(), stereo_perf::skyAmbientShared.Read(),
+              stereo_perf::skyAmbientShared.Read(),
               stereo_perf::oceanFftShared.Read(), stereo_perf::uiPacketCacheHits.Read(),
               stereo_perf::xrBatchedSubmits.Read(), stereo_perf::slotsBusy.Read(),
               stereo_perf::colorTimeouts.Read(), stereo_perf::depthTimeouts.Read(),
