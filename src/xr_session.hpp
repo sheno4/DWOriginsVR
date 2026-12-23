@@ -53,6 +53,7 @@ struct EyeDepthSource {
 struct XrSessionOptions {
     bool depthEnabled{true};
     bool preferCylinderHud{true};
+    bool forceCylinderHud{false};
 };
 
 // Serialize calls on the render path. A new source size or format can use the

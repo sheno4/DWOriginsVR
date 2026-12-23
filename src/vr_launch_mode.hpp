@@ -47,7 +47,7 @@ enum class VrHudLayerMode {
 struct VrRuntimeOptions {
     bool depthEnabled{true};
     VrHudLayerMode hudLayerMode{VrHudLayerMode::Auto};
-    bool sharedShadowsEnabled{true};
+    bool sharedShadowsEnabled{false};
 };
 
 // Pure helpers (unit-tested without touching Windows registry or OpenXR runtimes).

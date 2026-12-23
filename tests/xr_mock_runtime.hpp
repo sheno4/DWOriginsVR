@@ -218,6 +218,7 @@ struct Runtime {
     bool depthExtensionEnabled{};
     bool offerCylinderExtension{false};
     bool cylinderExtensionEnabled{};
+    std::string runtimeName{"stereo test fixture"};
     std::array<UINT, 2> eyeWidth{sourceWidth, sourceWidth};
     std::array<UINT, 2> eyeHeight{sourceHeight, sourceHeight};
     bool pendingReady{true};

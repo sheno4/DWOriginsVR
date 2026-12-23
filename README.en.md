@@ -66,8 +66,8 @@ No config file required. Precedence: **CLI arguments > `DWORIGINSVR_MODE` env va
 | **CLI** | `--vr-auto` / `--vr-mode=auto` | Auto-detect HMD (default) |
 | **Env Var** | `DWORIGINSVR_MODE=auto\|on\|off` | Same as CLI |
 | **Perf / Compat** | `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` | Disable OpenXR depth layer capture & submission |
-| **Perf / Compat** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | Fallback from native cylinder HUD layer to per-eye shader composite |
-| **Perf / Compat** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | Fallback from shared directional/local shadows to per-eye shadow rendering |
+| **Perf / Compat** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | Force per-eye shader curved HUD composite (SteamVR automatically falls back to shader HUD for alpha parity; VirtualDesktopXR uses native cylinder layer) |
+| **Perf / Compat** | `--vr-shared-shadows` / `DWORIGINSVR_SHARED_SHADOWS=on` | Experimental shared directional/local stereo shadows (off by default to render exact per-eye shadows without character shimmer) |
 
 ---
 

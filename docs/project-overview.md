@@ -102,7 +102,7 @@ flowchart TD
 
 ### 3.6 阴影、光照、曝光/泛光与水面一致性
 
-- **阴影、体积雾与特效**（`katana_stereo_shadows_fx.cpp`）：默认将左眼 `slot 0` 渲染的方向太阳级联阴影（含 `Freeze` 静态与 `Normal` 动态）、子光阴影、三级阴影图（`0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`）及 `#28 LightPass` 局部点/聚光灯阴影数组（DX12 分支 `0x1FAA3BA`/`0x1FAD9A2` 与旧分支 `0x1FA629D`）共享给右眼 `slot 6`，同时停止逐帧强清 `WorldShadowRenderer` 静态阴影脏标记以恢复引擎原生跨帧静态阴影缓存（可通过 `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` 回退逐眼阴影并自动重同步缓存）；修复大地图阴影级联缓存表（`0x3C171A0`）`slot 6` 越界、按眼隔离静态阴影失效 Key（`0x3C42744`），打通引擎内全部 6 处 `(slot - 1) <= 0xE` 点/聚光灯阴影门控（含 `DeferredLighting 0x1F90706` 与 `0x1CB7103`）；补齐右眼 VolumetricFog 方向光并阻止体积雾历史串眼；解锁右眼 `OldEffect`、镜像槽位 VFX 透明度、补齐道路/贴花回退；修正 `Apply` 及 4 处 Glare/LensFlare 宽高比并按眼隔离太阳光晕投影历史（`KatanaSunProjBank`）。
+- **阴影、体积雾与特效**（`katana_stereo_shadows_fx.cpp`）：默认按眼分别渲染方向太阳级联阴影（含 `Freeze` 静态与 `Normal` 动态）、子光阴影（`subMask=0x1`）、三级阴影及 `#28 LightPass` 局部点/聚光灯阴影，同时按眼刷新全局静态阴影缓存脏标记（`0xCB7450`）与失效 Key（`0x3C42744`），避免右眼近景角色穿过左眼 Cascade 0 / `subMask=0x1` 边界及左右眼聚光灯剔除分歧导致的人物斜向发白闪烁（仍保留 `--vr-shared-shadows` / `DWORIGINSVR_SHARED_SHADOWS=on` 供实验性开启 `0x1EF10B1`/`0x1EF1BC3`/`0x1EF2A47`/`0x1FAA3BA`/`0x1FA629D` 双眼阴影共享）；修复大地图阴影级联缓存表（`0x3C171A0`）`slot 6` 越界，打通引擎内全部 6 处 `(slot - 1) <= 0xE` 点/聚光灯阴影门控（含 `DeferredLighting 0x1F90706` 与 `0x1CB7103`）；补齐右眼 VolumetricFog 方向光并阻止体积雾历史串眼；解锁右眼 `OldEffect`、镜像槽位 VFX 透明度、补齐道路/贴花回退；修正 `Apply` 及 4 处 Glare/LensFlare 宽高比并按眼隔离太阳光晕投影历史（`KatanaSunProjBank`）。
 - **曝光、泛光与切场重置一致性**（`katana_stereo_exposure_fx.cpp`、`katana_eye_adaptation_parity.hpp`）：左眼完成后校验 `ID3D12Resource` 含 `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` 并缓存原生 `2x1` `EA2OutputExposureScale` UAV 纹理，右眼 `Apply (0x1FD2F4D)` 只读复用并在 `plEyeAdaptation2::IsPassEnabled (0x28A34A0)` 跳过 4 个直方图/曝光写入 Pass（保留完整 Bloom 链）；同步 `Apply` `dt`、`4KCB` 全局标记 `[0x143C2A2E4]`、`LensSimulate::Exec` 模式全局量 `[0x143C2A080]` 及加载跳帧后的右眼 `IsFirstExec` 重置（`0x1DE0208`）；切场后右眼 `Apply::ClearResetPlanes` 禁清主眼共享平面（`0x1FD4E04`），并在 `ScenePackage::UpdateViewsPreExposure` 将右眼预曝光对齐主眼（`0x1EC27F4`），根除加载后右眼单帧闪白/黑眼；保护主眼时序反射历史。
 - **实时水面与海洋模拟一致性**（`katana_stereo_water_fx.cpp`、`katana_water_parity.hpp`）：保持左/右眼各自的 `StaticNature` `OceanSim`（`[env+0x1300]`）及私有 2 槽 VB/围栏环形缓冲完全隔离（避免跨眼共享导致的同帧映射覆写与多水域串图），同步全部随机/时序分叉源——在 `FFT::Create (0x26B9119)` 统一确定性频谱种子并清除 Box-Muller 缓存字节（`0x3C2A1E4`）、同步左右眼 `StaticNature` `dt`（`0x1FC6DAC`）、在 `OceanSim::Update` 入口（`0x26662B0`）按序号将右眼双生体对齐至左眼更新前时钟/`dt`/FFT 平滑风速参数、在尾点（`0x26664CC`）镜像 UV 滚动/波浪包围盒/泡沫环/计时器与 CPU 涟漪池（配合 `0x1EDAFA6` 保持全局涟漪冷却单次递减）；在 CPU FFT 模式下于 `0x2665EF2 -> 0x2665FE0` 与 `0x2666456 -> 0x2666488` 跳过右眼双生体重复的贴图锁/等待/上传与后台 CPU FFT 线程唤醒，在 GPU FFT/WaveRT 模式下于 `0x266746F -> 0x26676AE` 跳过右眼双生体重复的 `WaveRT` 与 3 次 GPU FFT 计算，于 `OceanSim::Draw`（`0x2668610`/`0x26697A4`）只读绑定左眼已完成的 FFT/`WaveRT` 贴图，在网格投影（`0x2668B13`）保留 VR 非对称视锥（同时兼容 `WaterObjA` 路径）。
 
@@ -110,7 +110,7 @@ flowchart TD
 
 1. **常驻 HUD（`#334` 节点）——黑/灰双底差值抠图 + 4:3 弧面悬浮圆柱**（`katana_stereo_ui.cpp`、`xr_curved_hud.cpp`）：
    - 在 `SSL_Dispatch (0x1EEE600)` 将 `#334` 分别渲染到纯黑（`0xFF000000`）与中灰（`0xFF808080`）两张底图上，通过数学差值精确还原预乘 RGB 与 Alpha 通道（并将全屏淡入淡出自动提升至整眼全 FOV，避免暗框接缝），采集后立即将灰底清回纯黑。
-   - `XrCurvedHud` 默认在 OpenXR 运行时支持 `XR_KHR_composition_layer_cylinder` 时每帧单次解析透明 HUD 至独立圆柱交换链并以原生 `XrCompositionLayerCylinderKHR` 层提交（非淡出期间全视场淡出三角形在顶点阶段裁剪实现零眼像素着色，且左右眼与 HUD 传输合批为单次 `ExecuteCommandLists(2)` + 单次 GPU Fence 信号）；运行时不支持或显式开启 `--vr-hud-shader` 时无缝回退至 64 列 4:3 弧面圆柱着色器合成 + 深度盖章。
+   - `XrCurvedHud` 默认在兼容的 OpenXR 运行时（如 VirtualDesktopXR）支持 `XR_KHR_composition_layer_cylinder` 时每帧单次解析透明 HUD 至独立圆柱交换链并以原生 `XrCompositionLayerCylinderKHR` 层提交（非淡出期间全视场淡出三角形在顶点阶段裁剪实现零眼像素着色，且左右眼与 HUD 传输合批为单次 `ExecuteCommandLists(2)` + 单次 GPU Fence 信号）；在 SteamVR 运行时（其圆柱合成层存在预乘/加法透明通道异常）、运行时不支持或显式开启 `--vr-hud-shader` 时自动回退至 64 列 4:3 弧面圆柱着色器合成 + 深度盖章。
 2. **单位头顶与目标世界 UI（`#328` 节点：血条、外功盾、武将名、锁定准星、LT 战区/武将标）**（`katana_stereo_ui_overhead.cpp`、`katana_stereo_ui_packets.cpp`、`katana_stereo_ui_ssl.cpp`、`katana_stereo_ui_math.cpp`）：
    - 追踪游戏原生布局树、工作线程绘制包克隆与世界投影归属（`KatanaUiPacketMap` + 附着外功盾枢轴），使同一单位的血条、底槽、外功盾、文字与锁定指示器共用同一 3D 世界空间锚点与恒定角尺寸，朝向双眼中点且歪头直立，彻底消除抖动与错位。
 
@@ -280,8 +280,8 @@ python tools/package_release.py --version 1.0.0 `
 | --- | --- | --- |
 | `DWORIGINSVR_MODE` | `auto` / `on` / `off` | 覆盖默认的 `auto` VR 启动模式 |
 | `DWORIGINSVR_DEPTH` | `on` / `off` | 是否采集并提交 OpenXR 深度层（默认 `on`，命令行 `--vr-no-depth` 可关闭） |
-| `DWORIGINSVR_HUD_LAYER` | `auto` / `cylinder` / `shader` | 4:3 弧面 HUD 提交方式（默认 `auto` 优先原生 OpenXR 圆柱层，命令行 `--vr-hud-shader` 强制着色器合成） |
-| `DWORIGINSVR_SHARED_SHADOWS` | `on` / `off` | 双眼共享方向太阳/子光/三级阴影图并保留跨帧静态阴影缓存（默认 `on`，命令行 `--vr-per-eye-shadows` 回退逐眼阴影） |
+| `DWORIGINSVR_HUD_LAYER` | `auto` / `cylinder` / `shader` | 4:3 弧面 HUD 提交方式（默认 `auto` 在 VD 等兼容运行时使用原生 OpenXR 圆柱层，在 SteamVR 自动使用着色器合成以保证透明通道完整；`--vr-hud-shader` / `--vr-hud-cylinder` 可强制指定） |
+| `DWORIGINSVR_SHARED_SHADOWS` | `on` / `off` | 实验性双眼阴影共享（默认 `off` 逐眼精确渲染阴影避免人物闪烁，命令行 `--vr-shared-shadows` 可显式开启） |
 | `DWORIGINSVR_STEREO_TRACE` | `1` | 逐帧输出 `Katana stereo passes` 详细诊断（默认仅在场景变化、首次事件、异常或每 600 帧记录） |
 
 ### 6.2 关键日志排查关键字

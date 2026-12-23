@@ -41,8 +41,8 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 | `published`、`superseded`、`submitted`、`accepted` | 分别统计发布的完整眼图对、被更新帧替换的眼图对、提交尝试和成功结束的新双眼帧。头显实际显示帧率需另测。 |
 | `alloc/acquire`、`signals` | 前两项统计新建采集纹理和成功取得纹理的次数。稳定场景预热后应以复用为主。正常队列上同一命令列表的多个采集标记共用一次栅栏信号。 |
 | `sampleDirect/staged`、`depthDirect/staged` | 颜色与深度着色器直接采样与经暂存纹理采样的次数。深度采集纹理为 `TYPELESS`，正常场景下 `depthStaged` 应保持为 0。 |
-| `hud(cyl/shader)` | 通过 OpenXR 原生圆柱合成层（`XR_KHR_composition_layer_cylinder`）单次提交的 HUD 帧数与回退至逐眼着色器合成的帧数；可用 `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` 强制回退。 |
-| `shadow(shared/perEye/local)` | 右眼复用左眼方向太阳/子光/三级阴影图、逐眼回退阴影，以及复用的 `#28 LightPass` 局部点/聚光灯阴影图计数；可用 `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` 关闭共享。 |
+| `hud(cyl/shader)` | 通过 OpenXR 原生圆柱合成层（`XR_KHR_composition_layer_cylinder`）单次提交的 HUD 帧数与逐眼着色器合成帧数；SteamVR 运行时默认自动回退着色器以保证透明通道与加法发光一致，亦可用 `--vr-hud-shader` / `--vr-hud-cylinder` 显式指定。 |
+| `shadow(shared/perEye/local)` | 右眼复用左眼方向太阳/子光/三级阴影图、逐眼阴影，以及复用的 `#28 LightPass` 局部点/聚光灯阴影图计数；默认关闭共享以逐眼精确渲染阴影（避免右眼人物斜向阴影边界闪烁与聚光灯列表分歧），可用 `--vr-shared-shadows` / `DWORIGINSVR_SHARED_SHADOWS=on` 实验性开启。 |
 | `skyAmb`、`oceanFft`、`uiCache` | 分别统计右眼复用左眼 `#8 SkyAmbient` 预计算贴图、只读复用左眼 `OceanSim` GPU FFT/`WaveRT` 贴图，以及 `#328` 头顶 UI 帧内无锁绘制包缓存命中次数。 |
 | `xrBatch` | 将左右眼 OpenXR 传输命令列表（含单次 HUD 抠图）合并为单次 `ExecuteCommandLists(2)` + 单次 GPU Fence 信号的批次计数。 |
 | `slotsBusy`、`timeoutColor/depth` | 分别检查可用传输槽不足两个，以及颜色、深度交换链图像等待超时；需要极限帧率且不依赖 SSW/ASW 时可用 `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` 关闭深度层采集与提交。 |

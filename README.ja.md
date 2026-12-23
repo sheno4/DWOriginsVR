@@ -66,8 +66,8 @@
 | **コマンドライン** | `--vr-auto` / `--vr-mode=auto` | HMD 自動検出（デフォルト） |
 | **環境変数** | `DWORIGINSVR_MODE=auto\|on\|off` | コマンドラインと同一 |
 | **性能・互換オプション** | `--vr-no-depth` / `DWORIGINSVR_DEPTH=off` | OpenXR 深度層の取得・提出を無効化 |
-| **性能・互換オプション** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | ネイティブ円筒 HUD 層を無効化し片眼シェーダー合成へフォールバック |
-| **性能・互換オプション** | `--vr-per-eye-shadows` / `DWORIGINSVR_SHARED_SHADOWS=off` | 両眼シャドウ共有を無効化し片眼ごとのシャドウ描画へフォールバック |
+| **性能・互換オプション** | `--vr-hud-shader` / `DWORIGINSVR_HUD_LAYER=shader` | 片眼シェーダー合成曲面 HUD を強制使用（SteamVR は透過互換のため自動でシェーダー合成に切替、VirtualDesktopXR 等はネイティブ円筒層を使用） |
+| **性能・互換オプション** | `--vr-shared-shadows` / `DWORIGINSVR_SHARED_SHADOWS=on` | 実験的な両眼シャドウ共有を有効化（既定は無効で片眼ごとに正確なシャドウを描画） |
 
 ---
 
