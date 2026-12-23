@@ -52,6 +52,7 @@ add_library(DWOriginsVR MODULE
     src/katana_present_source.cpp
     src/katana_right_slot.cpp
     src/katana_scene_registration.cpp
+    src/katana_stereo_asymmetric_fx.cpp
     src/katana_stereo_camera.cpp
     src/katana_stereo_exposure_fx.cpp
     src/katana_stereo_shadows_fx.cpp

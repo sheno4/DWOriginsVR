@@ -24,7 +24,7 @@ namespace asym_probe {
 inline constexpr std::uint32_t kProbeRows = 32;
 inline constexpr std::uint32_t kProbeCols = 128;
 inline constexpr std::uint32_t kStableFramesBeforeProbe = 120;
-inline constexpr std::uint32_t kWarmupFramesPerMode = 2;
+inline constexpr std::uint32_t kWarmupFramesPerMode = 6;
 inline constexpr std::uint32_t kMaxProbedScenes = 4;
 inline constexpr std::uint64_t kBurstTimeoutMs = 2000;
 
@@ -46,24 +46,56 @@ enum class BurstPhase : std::uint8_t {
 enum class AsymHookId : std::uint8_t {
     SsaoRay1 = 0,
     SsaoRay2 = 1,
-    ClusterFrustum1 = 2,
-    ClusterFrustum2 = 3,
-    CsmWiden = 4,
-    StaticNatureFlag4 = 5,
-    HorizonClipA = 6,
-    OceanSimMesh = 7,
-    OceanSimSecondary = 8,
-    Count = 9,
+    SsaoRadiusScale = 2,
+    Ssao2RayParam = 3,
+    ClusterFrustum1 = 4,
+    ClusterFrustum2 = 5,
+    ClusterLightV2 = 6,
+    OldEffectProj1 = 7,
+    OldEffectProj2 = 8,
+    CsmProjRestore = 9,
+    CsmTanWiden = 10,
+    CsmWiden = 11,
+    FrustumCornerTwins = 12,
+    HdrOutputInvView = 13,
+    AtmosRampInvView = 14,
+    VolFogInvView = 15,
+    HeightFogInvView = 16,
+    VolScatterInvView = 17,
+    PostInvView = 18,
+    ApplySubInvView = 19,
+    StaticNatureFlag4 = 20,
+    StaticNature264Proj = 21,
+    HorizonClipA = 22,
+    OceanSimMesh = 23,
+    OceanSimSecondary = 24,
+    Count = 25,
 };
 
 inline constexpr const char* AsymHookName(AsymHookId id) noexcept {
     switch (id) {
     case AsymHookId::SsaoRay1: return "SsaoRay1(1cf5ad8)";
     case AsymHookId::SsaoRay2: return "SsaoRay2(1cf6f96)";
+    case AsymHookId::SsaoRadiusScale: return "SsaoRadiusScale(236ece7)";
+    case AsymHookId::Ssao2RayParam: return "Ssao2RayParam(236f85d)";
     case AsymHookId::ClusterFrustum1: return "ClusterFrustum1(2372df4)";
     case AsymHookId::ClusterFrustum2: return "ClusterFrustum2(2373286)";
+    case AsymHookId::ClusterLightV2: return "ClusterLightV2(2382a26/ee7)";
+    case AsymHookId::OldEffectProj1: return "OldEffectProj1(246a744)";
+    case AsymHookId::OldEffectProj2: return "OldEffectProj2(246a877)";
+    case AsymHookId::CsmProjRestore: return "CsmProjRestore(7 sites)";
+    case AsymHookId::CsmTanWiden: return "CsmTanWiden(6 sites)";
     case AsymHookId::CsmWiden: return "CsmWiden(23a9612)";
+    case AsymHookId::FrustumCornerTwins: return "FrustumTwins(7 sites)";
+    case AsymHookId::HdrOutputInvView: return "HdrOutputInvView(1cb2876)";
+    case AsymHookId::AtmosRampInvView: return "AtmosRampInvView(1e8c9f7)";
+    case AsymHookId::VolFogInvView: return "VolFogInvView(2661b5e/2143)";
+    case AsymHookId::HeightFogInvView: return "HeightFogInvView(236b2a0/c3aa)";
+    case AsymHookId::VolScatterInvView: return "VolScatterInvView(238327d)";
+    case AsymHookId::PostInvView: return "PostInvView(5 sites)";
+    case AsymHookId::ApplySubInvView: return "ApplySubInvView(1de3d63)";
     case AsymHookId::StaticNatureFlag4: return "StaticNatureFlag4(1ed85fc)";
+    case AsymHookId::StaticNature264Proj: return "StaticNature264(264db68)";
     case AsymHookId::HorizonClipA: return "HorizonClipA(267cb5d)";
     case AsymHookId::OceanSimMesh: return "OceanSimMesh(2668b13)";
     case AsymHookId::OceanSimSecondary: return "OceanSimSecondary(266b4b2)";

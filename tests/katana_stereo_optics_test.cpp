@@ -182,6 +182,105 @@ bool TestExplicitAsymmetricHelpers() {
         std::fprintf(stderr, "FAIL: frustum lens copy did not preserve depth terms or copy _31/_32\n");
         return false;
     }
+
+    // Verify SSAO radius scale helper (ignores symmetric, recovers -1/P._11 on asymmetric).
+    float ssaoScale = 0.0f;
+    if (ComputeKatanaAsymmetricSsaoRadiusScale(2.0f, -2.0f, -1.0f, ssaoScale)) {
+        std::fprintf(stderr, "FAIL: symmetric SSAO ray should not trigger radius fix\n");
+        return false;
+    }
+    if (!ComputeKatanaAsymmetricSsaoRadiusScale(ray[0], ray[1], ray[2], ssaoScale) ||
+        !Near(ssaoScale, -1.0f / asym._11, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricSsaoRadiusScale mismatch: got %g expected %g\n",
+                     ssaoScale, -1.0f / asym._11);
+        return false;
+    }
+
+    // Verify OldEffect far-normalized projection helper (P / far, where _34 == -1 / far).
+    constexpr float kOldEffectFar = 250000.0f;
+    XMFLOAT4X4 farProj{};
+    farProj._11 = asym._11 / kOldEffectFar;
+    farProj._22 = asym._22 / kOldEffectFar;
+    farProj._33 = -(16.0f + kOldEffectFar) / ((kOldEffectFar - 16.0f) * kOldEffectFar);
+    farProj._34 = -1.0f / kOldEffectFar;
+    farProj._43 = (2.0f * 16.0f) / (kOldEffectFar - 16.0f);
+    std::array<std::byte, sizeof(XMFLOAT4X4)> farBytes{};
+    std::memcpy(farBytes.data(), &farProj, sizeof(farProj));
+    if (!ApplyKatanaAsymmetricFarNormalizedLens(farBytes, projBytes)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaAsymmetricFarNormalizedLens failed\n");
+        return false;
+    }
+    XMFLOAT4X4 farAfter{};
+    std::memcpy(&farAfter, farBytes.data(), sizeof(farAfter));
+    for (float vx : {-120.0f, 0.0f, 85.0f}) {
+        for (float vy : {-90.0f, 0.0f, 70.0f}) {
+            const auto pt = XMVectorSet(vx, vy, -300.0f, 1.0f);
+            const auto cFull = XMVector4Transform(pt, XMLoadFloat4x4(&asym));
+            const auto cFar = XMVector4Transform(pt, XMLoadFloat4x4(&farAfter));
+            if (!Near(XMVectorGetX(cFar) / XMVectorGetW(cFar), XMVectorGetX(cFull) / XMVectorGetW(cFull), 1.0e-5f) ||
+                !Near(XMVectorGetY(cFar) / XMVectorGetW(cFar), XMVectorGetY(cFull) / XMVectorGetW(cFull), 1.0e-5f)) {
+                std::fprintf(stderr, "FAIL: far-normalized projection NDC mismatch\n");
+                return false;
+            }
+        }
+    }
+
+    // Verify View^-1 row-2 shear exact round-trip for symmetric tanX/tanY ray rebuilders:
+    //   v_sym = (ndcX * (1/P._11) * d, ndcY * (1/P._22) * d, -d, 1)
+    //   worldPos = v_sym * invView_sheared  ==>  worldPos * View * Proj recovers exact (ndcX, ndcY)!
+    const XMMATRIX worldView =
+        XMMatrixTranslation(-123.4f, 45.6f, 789.0f) * XMMatrixRotationRollPitchYaw(0.31f, -0.74f, 0.19f);
+    XMFLOAT4X4 viewMat{};
+    XMFLOAT4X4 invViewMat{};
+    XMStoreFloat4x4(&viewMat, worldView);
+    XMStoreFloat4x4(&invViewMat, XMMatrixInverse(nullptr, worldView));
+    std::array<std::byte, sizeof(XMFLOAT4X4)> invViewBytes{};
+    std::memcpy(invViewBytes.data(), &invViewMat, sizeof(invViewMat));
+    if (ApplyKatanaAsymmetricInvViewShearMatrix(invViewBytes, std::span{native}.subspan(0xc0, sizeof(XMFLOAT4X4)))) {
+        std::fprintf(stderr, "FAIL: symmetric projection should not shear invView\n");
+        return false;
+    }
+    if (!ApplyKatanaAsymmetricInvViewShearMatrix(invViewBytes, projBytes)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaAsymmetricInvViewShearMatrix failed\n");
+        return false;
+    }
+    XMFLOAT4X4 shearedInvView{};
+    std::memcpy(&shearedInvView, invViewBytes.data(), sizeof(shearedInvView));
+    // Rows 0, 1, and 3 (camera position) MUST remain bit-identical.
+    if (std::memcmp(&shearedInvView._11, &invViewMat._11, 32) != 0 ||
+        std::memcmp(&shearedInvView._41, &invViewMat._41, 16) != 0 ||
+        shearedInvView._34 != invViewMat._34) {
+        std::fprintf(stderr, "FAIL: invView shear modified R0, R1, R3, or R2.w\n");
+        return false;
+    }
+    const XMMATRIX shearedM = XMLoadFloat4x4(&shearedInvView);
+    const XMMATRIX vp = worldView * XMLoadFloat4x4(&asym);
+    const float tanX = 1.0f / asym._11;
+    const float tanY = 1.0f / asym._22;
+    for (float ndcX : {-1.0f, -0.4f, 0.0f, 0.6f, 1.0f}) {
+        for (float ndcY : {-1.0f, -0.3f, 0.0f, 0.7f, 1.0f}) {
+            const float d = 250.0f;
+            const auto vSym = XMVectorSet(ndcX * tanX * d, ndcY * tanY * d, -d, 1.0f);
+            const auto worldPos = XMVector4Transform(vSym, shearedM);
+            const auto reProj = XMVector4Transform(worldPos, vp);
+            const float rx = XMVectorGetX(reProj) / XMVectorGetW(reProj);
+            const float ry = XMVectorGetY(reProj) / XMVectorGetW(reProj);
+            if (!Near(rx, ndcX, 1.0e-4f) || !Near(ry, ndcY, 1.0e-4f)) {
+                std::fprintf(stderr, "FAIL: invView shear round-trip (%g,%g) -> (%g,%g)\n",
+                             ndcX, ndcY, rx, ry);
+                return false;
+            }
+        }
+    }
+
+    // Verify shadow-caster single-tanY widener covers both horizontal and vertical max tangents.
+    const float aspect = asym._22 / asym._11;
+    float widenedTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricWidenTanY(projBytes, aspect, tanY, widenedTanY) ||
+        widenedTanY + 1.0e-5f < maxTanY || widenedTanY * aspect + 1.0e-5f < maxTanX) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricWidenTanY did not cover both axes\n");
+        return false;
+    }
     return true;
 }
 

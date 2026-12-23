@@ -302,5 +302,6 @@ void TryActivateRightSharedShadowWrapper(Recording& work) noexcept;
 void RestoreRightShadowWrapper(Recording& work) noexcept;
 std::span<const Site> GetKatanaStereoExposureFxSites() noexcept;
 std::span<const Site> GetKatanaStereoWaterFxSites() noexcept;
+std::span<const Site> GetKatanaStereoAsymmetricFxSites() noexcept;
 
 }  // namespace dwvr::stock_stereo_detail

@@ -657,14 +657,14 @@ void RunAnalysisAndLog(const AnalysisJob& job) noexcept {
         Log(line);
     }
 
-    // 1. Existing 7 asymmetric hooks summary + CSM / HorizonClip diagnostics.
-    Log("[ASYM-PROBE] --- EXISTING ASYMMETRIC HOOKS ---");
+    // 1. Asymmetric hooks summary + CSM / HorizonClip diagnostics.
+    Log("[ASYM-PROBE] --- ASYMMETRIC HOOKS ---");
     for (std::size_t i = 0; i < static_cast<std::size_t>(AsymHookId::Count); ++i) {
         const auto id = static_cast<AsymHookId>(i);
         const auto r = g_hookCounters[i].reached.load(std::memory_order_relaxed);
         const auto a = g_hookCounters[i].applied.load(std::memory_order_relaxed);
         const auto j = g_hookCounters[i].rejected.load(std::memory_order_relaxed);
-        std::snprintf(line, sizeof(line), "[ASYM-PROBE]   %-28s reached=%llu applied=%llu rejected=%llu",
+        std::snprintf(line, sizeof(line), "[ASYM-PROBE]   %-30s reached=%llu applied=%llu rejected=%llu",
                       AsymHookName(id), r, a, j);
         Log(line);
     }
@@ -895,8 +895,8 @@ void ApplyKatanaAsymmetricProbeToRequest(StereoFrame& frame, XrPosef& anchor, co
         g_pendingConfirmCount.store(0u, std::memory_order_release);
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
-                      "[ASYM-PROBE] Triggered automatic 6-frame locked-pose A/B capture burst #%llu for scene=%p.",
-                      rt->burstId, scene);
+                      "[ASYM-PROBE] Triggered automatic %u-frame locked-pose A/B capture burst #%llu for scene=%p.",
+                      static_cast<unsigned>(2u * (kWarmupFramesPerMode + 1u)), rt->burstId, scene);
         Log(msg);
     }
 }

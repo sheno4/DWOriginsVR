@@ -278,19 +278,23 @@ bool TestBurstStateMachine() {
         return false;
     }
 
-    // 2 SymWarmup frames enter, then 3rd claims SymCapture.
-    if (sm.OnEnterWorldFrame(sceneA, 200, true, t) != CaptureRole::None ||
-        sm.OnEnterWorldFrame(sceneA, 201, true, t) != CaptureRole::None ||
-        sm.Phase() != BurstPhase::SymCapture) {
+    // kWarmupFramesPerMode SymWarmup frames enter, then next claims SymCapture.
+    for (std::uint32_t i = 0; i < kWarmupFramesPerMode; ++i) {
+        if (sm.OnEnterWorldFrame(sceneA, 200 + i, true, t) != CaptureRole::None) {
+            std::fprintf(stderr, "FAIL: SymWarmup frame %u returned non-None\n", i);
+            return false;
+        }
+    }
+    if (sm.Phase() != BurstPhase::SymCapture) {
         std::fprintf(stderr, "FAIL: SymWarmup did not advance to SymCapture\n");
         return false;
     }
-    if (sm.OnEnterWorldFrame(sceneA, 202, true, t) != CaptureRole::SymCapture ||
-        sm.OnEnterWorldFrame(sceneA, 203, true, t) != CaptureRole::None) {
+    if (sm.OnEnterWorldFrame(sceneA, 250, true, t) != CaptureRole::SymCapture ||
+        sm.OnEnterWorldFrame(sceneA, 251, true, t) != CaptureRole::None) {
         std::fprintf(stderr, "FAIL: SymCapture claim mismatch\n");
         return false;
     }
-    if (!sm.OnLeaveWorldFrame(CaptureRole::SymCapture, 202, true) ||
+    if (!sm.OnLeaveWorldFrame(CaptureRole::SymCapture, 250, true) ||
         sm.Phase() != BurstPhase::AsymWarmup) {
         std::fprintf(stderr, "FAIL: Leave SymCapture did not advance to AsymWarmup\n");
         return false;
@@ -302,15 +306,19 @@ bool TestBurstStateMachine() {
         return false;
     }
 
-    // 2 AsymWarmup frames enter, then 3rd claims AsymCapture.
-    if (sm.OnEnterWorldFrame(sceneA, 210, false, t) != CaptureRole::None ||
-        sm.OnEnterWorldFrame(sceneA, 211, false, t) != CaptureRole::None ||
-        sm.Phase() != BurstPhase::AsymCapture ||
-        sm.OnEnterWorldFrame(sceneA, 212, false, t) != CaptureRole::AsymCapture) {
+    // kWarmupFramesPerMode AsymWarmup frames enter, then next claims AsymCapture.
+    for (std::uint32_t i = 0; i < kWarmupFramesPerMode; ++i) {
+        if (sm.OnEnterWorldFrame(sceneA, 300 + i, false, t) != CaptureRole::None) {
+            std::fprintf(stderr, "FAIL: AsymWarmup frame %u returned non-None\n", i);
+            return false;
+        }
+    }
+    if (sm.Phase() != BurstPhase::AsymCapture ||
+        sm.OnEnterWorldFrame(sceneA, 350, false, t) != CaptureRole::AsymCapture) {
         std::fprintf(stderr, "FAIL: AsymCapture progression mismatch\n");
         return false;
     }
-    if (!sm.OnLeaveWorldFrame(CaptureRole::AsymCapture, 212, true) ||
+    if (!sm.OnLeaveWorldFrame(CaptureRole::AsymCapture, 350, true) ||
         sm.Phase() != BurstPhase::WaitingGpu || sm.IsPoseLocked()) {
         std::fprintf(stderr, "FAIL: Leave AsymCapture did not unlock pose and enter WaitingGpu\n");
         return false;

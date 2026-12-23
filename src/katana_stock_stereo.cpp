@@ -435,13 +435,14 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     const auto shadowFxSites = GetKatanaStereoShadowFxSites();
     const auto exposureFxSites = GetKatanaStereoExposureFxSites();
     const auto waterFxSites = GetKatanaStereoWaterFxSites();
+    const auto asymmetricFxSites = GetKatanaStereoAsymmetricFxSites();
     const auto uiSites = GetKatanaStereoUiSites();
     const auto uiOverheadSites = GetKatanaStereoUiOverheadSites();
     const auto uiPacketSites = GetKatanaStereoUiPacketSites();
     const auto uiSslSites = GetKatanaStereoUiSslSites();
-    const std::array<std::span<const Site>, 11> siteGroups{
+    const std::array<std::span<const Site>, 12> siteGroups{
         std::span{kCoreSites}, passSites, skySites, shadowFxSites, exposureFxSites, waterFxSites,
-        uiSites, uiOverheadSites, uiPacketSites, uiSslSites, std::span{kSelectSites},
+        asymmetricFxSites, uiSites, uiOverheadSites, uiPacketSites, uiSslSites, std::span{kSelectSites},
     };
     auto* image = reinterpret_cast<std::byte*>(game);
     constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
@@ -492,9 +493,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         packetTrackingActive.store(true, std::memory_order_release);
         auto hooks = std::make_unique<std::vector<SafetyHookMid>>();
         hooks->reserve(kCoreSites.size() + passSites.size() + skySites.size() + shadowFxSites.size() +
-                       exposureFxSites.size() + waterFxSites.size() + uiSites.size() +
-                       uiOverheadSites.size() + uiPacketSites.size() + uiSslSites.size() +
-                       kSelectSites.size() + kDlssSites.size());
+                       exposureFxSites.size() + waterFxSites.size() + asymmetricFxSites.size() +
+                       uiSites.size() + uiOverheadSites.size() + uiPacketSites.size() +
+                       uiSslSites.size() + kSelectSites.size() + kDlssSites.size());
         for (const auto group : siteGroups) {
             for (const auto& site : group) {
                 auto hook = safetyhook::create_mid(image + site.rva, site.callback);

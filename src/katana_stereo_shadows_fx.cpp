@@ -534,10 +534,11 @@ void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
     float maxTanX = 0.0f;
     float maxTanY = 0.0f;
     const bool validMaxTan = ComputeKatanaAsymmetricMaxTan({projection, 16 * sizeof(float)}, maxTanX, maxTanY);
-    if (recording.pair && !recording.pair->symmetricProjection) {
-        RecordKatanaAsymCsmDiagnostic(
-            Read<float>(projection, 8 * sizeof(float)), Read<float>(projection, 9 * sizeof(float)),
-            Read<float>(projection, 11 * sizeof(float)), tanX, tanY, maxTanX, maxTanY, validMaxTan);
+    const float p31 = Read<float>(projection, 8 * sizeof(float));
+    const float p32 = Read<float>(projection, 9 * sizeof(float));
+    const float p34 = Read<float>(projection, 11 * sizeof(float));
+    if (std::fabs(p31) > 1.0e-4f || std::fabs(p32) > 1.0e-4f) {
+        RecordKatanaAsymCsmDiagnostic(p31, p32, p34, tanX, tanY, maxTanX, maxTanY, validMaxTan);
     }
     if (!validMaxTan) {
         RecordKatanaAsymHookEvent(asym_probe::AsymHookId::CsmWiden, false, true);

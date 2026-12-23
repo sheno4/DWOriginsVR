@@ -155,10 +155,41 @@ bool ComputeKatanaAsymmetricUvToViewRay(std::span<const std::byte> projection,
 bool ApplyKatanaAsymmetricFrustumLens(std::span<std::byte> targetProjection,
                                       std::span<const std::byte> sourceProjection) noexcept;
 
+// Copy asymmetric lens terms scaled by (-target._34) for far-normalized
+// projection matrices (e.g. OldEffect second projection where _34 == -1/far).
+bool ApplyKatanaAsymmetricFarNormalizedLens(std::span<std::byte> targetProjection,
+                                            std::span<const std::byte> sourceProjection) noexcept;
+
+// Shear row 2 (back axis) of a row-vector View^-1 matrix so symmetric ray
+// rebuilders (ndc_x * tanX * d, ndc_y * tanY * d, -d, 1) * invView produce
+// exact asymmetric world-space positions while keeping R0, R1, and camPos (R3).
+//   R2' = R2 - (P._31 / P._11) * R0 - (P._32 / P._22) * R1
+bool ApplyKatanaAsymmetricInvViewShear(std::span<const float, 4> row0,
+                                       std::span<const float, 4> row1,
+                                       std::span<float, 4> row2,
+                                       std::span<const std::byte> sourceProjection) noexcept;
+
+// Shear row 2 in-place on a 64-byte row-vector View^-1 matrix buffer.
+bool ApplyKatanaAsymmetricInvViewShearMatrix(std::span<std::byte> invViewMatrix,
+                                             std::span<const std::byte> sourceProjection) noexcept;
+
+// Compute the symmetric SSAO screen-space radius scale (-1 / P._11) from an
+// asymmetric UV-to-view ray whose rayX == 2 / P._11, fixing L/R radius mismatch
+// when SSAO reads rayZ == (-1 + P._31) / P._11.
+bool ComputeKatanaAsymmetricSsaoRadiusScale(float rayX, float rayY, float rayZ,
+                                            float& outScale) noexcept;
+
 // Compute conservative half-tangent bounds (1 + |_31|) / _11 and
 // (1 + |_32|) / _22 so symmetric frustum consumers cover off-center VR eyes.
 bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
                                    float& outTanX, float& outTanY) noexcept;
+
+// Compute a single widened tanY = max(maxTanY, maxTanX / aspect) for shadow
+// caster culling code that derives both half-height = tanY*far and
+// half-width = aspect*tanY*far from a single tan(vfov/2) scalar.
+bool ComputeKatanaAsymmetricWidenTanY(std::span<const std::byte> projection,
+                                      float aspect, float currentTanY,
+                                      float& outTanY) noexcept;
 
 // Compare two 4x4 projection matrices while tolerating temporal subpixel
 // jitter in _31 (index 8) and _32 (index 9).
