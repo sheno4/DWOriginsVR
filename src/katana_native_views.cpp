@@ -1,5 +1,6 @@
 #include "katana_native_views_internal.hpp"
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_right_slot.hpp"
 #include "log.hpp"
 #include "mod.hpp"
@@ -36,6 +37,7 @@ constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
 constexpr std::size_t kEffectInstanceIdOffset = 0x1c8;
 constexpr std::uint32_t kEffectView1FlagBit = 0x02u;
 constexpr std::size_t kViewHdriFogMaskOffset = 0x3a7c;
+constexpr std::size_t kViewCullingFrustumOffset = 0x3980;
 constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
@@ -170,6 +172,7 @@ enum class Stage : std::uint32_t {
     RightPostBuildViewParamSynced,
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
+    BinocularCullFrustumWidened,
 };
 
 void LogUniqueView1Effect(std::uint32_t effectId, bool hudAligned) noexcept {
@@ -570,6 +573,19 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         Read<std::uint32_t>(ctx.r8 + kShadowmapType) == job.shadowmapType) {
+        if (eye == 0 && job.captureRequested && !job.request->frame.symmetricProjection) {
+            // 46+ scene/prop/terrain/tree cullers hardcode views[0]+0x3980 (Slot 0).
+            // Under native asymmetric projection, Slot 0's FOV stops at +40 deg while
+            // the right eye extends to +54 deg. Replace only the CPU culling frustum
+            // with a pulled-back binocular union covering both eyes; render matrices
+            // (+0x80/+0xC0/+0x100) stay exact asymmetric.
+            const bool widened = job.cameras->WriteBinocularCullingFrustum(
+                std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80});
+            RecordKatanaAsymHookEvent(asym_probe::AsymHookId::BinocularCullFrustum, widened, !widened);
+            if (widened && FirstReport(Stage::BinocularCullFrustumWidened)) {
+                Log("Katana widened primary view[0]+0x3980 culling frustum to binocular union for asymmetric VR right-eye coverage.");
+            }
+        }
         if (eye == 1 && IsFullViewRect(job.views[0])) {
             // Normalize the right view's viewport immediately on publish so
             // scenes that bypass occlusion culling (such as the world map)

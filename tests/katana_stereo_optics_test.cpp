@@ -1023,6 +1023,230 @@ bool TestDepthLayerMath() {
            Near(composed.vScale, 0.45f, 1.0e-5f);
 }
 
+bool ValidateKatanaCullingFrustumLayout(std::span<const std::byte, 0x80> frustum,
+                                        std::array<std::array<float, 4>, 6>& planes) noexcept {
+    std::memcpy(planes.data(), frustum.data(), sizeof(planes));
+    std::array<std::uint8_t, 24> signBytes{};
+    std::memcpy(signBytes.data(), frustum.data() + 0x60, signBytes.size());
+    for (std::size_t i = 0; i < 6; ++i) {
+        const float len = std::sqrt(planes[i][0] * planes[i][0] + planes[i][1] * planes[i][1] +
+                                    planes[i][2] * planes[i][2]);
+        if (!Near(len, 1.0f, 1.0e-4f)) return false;
+        const std::uint8_t sx = planes[i][0] < 0.0f ? 1u : 0u;
+        const std::uint8_t sy = planes[i][1] < 0.0f ? 1u : 0u;
+        const std::uint8_t sz = planes[i][2] < 0.0f ? 1u : 0u;
+        if (signBytes[i * 4 + 0] != sx || signBytes[i * 4 + 1] != sy ||
+            signBytes[i * 4 + 2] != sz || signBytes[i * 4 + 3] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+float MaxKatanaFrustumPlaneDistance(const std::array<std::array<float, 4>, 6>& planes,
+                                    const XMFLOAT3& worldPt) noexcept {
+    float maxDist = -std::numeric_limits<float>::infinity();
+    for (const auto& p : planes) {
+        const float d = p[0] * worldPt.x + p[1] * worldPt.y + p[2] * worldPt.z + p[3];
+        maxDist = std::fmax(maxDist, d);
+    }
+    return maxDist;
+}
+
+bool TestBinocularUnionCullingFrustum() {
+    auto native = MakeNativeReverseDepthCamera(16.0f, 250000.0f);
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    XMFLOAT4 q{};
+    XMStoreFloat4(&q, XMQuaternionRotationRollPitchYaw(0.25f, -0.7f, 0.15f));
+    const XrQuaternionf headRot{q.x, q.y, q.z, q.w};
+    const XrVector3f headPos{12.3f, 1.7f, -4.5f};
+
+    // Real Quest/VD asymmetric FOVs: Left=[-54,+40], Right=[-40,+54], Vert=[-55,+44].
+    const auto makeStereoPair = [&](bool canted) {
+        std::array<XrView, 2> eyes{};
+        const XrFovf fovs[2]{
+            {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+            {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+        };
+        const XMVECTOR baseQ = XMVectorSet(headRot.x, headRot.y, headRot.z, headRot.w);
+        const XMVECTOR rightAxis = XMVector3Rotate(XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f), baseQ);
+        for (std::size_t e = 0; e < 2; ++e) {
+            const float side = e ? 1.0f : -1.0f;
+            XMVECTOR eyeQ = baseQ;
+            if (canted) {
+                // Toe-out +/- 10 degrees around local Y.
+                const XMVECTOR toeQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f),
+                                                               -side * 10.0f * kDeg);
+                eyeQ = XMQuaternionNormalize(XMQuaternionMultiply(toeQ, baseQ));
+            }
+            XMFLOAT4 eq{};
+            XMStoreFloat4(&eq, eyeQ);
+            XMFLOAT3 offset{};
+            XMStoreFloat3(&offset, XMVectorScale(rightAxis, side * 0.032f));
+            eyes[e] = {XR_TYPE_VIEW, nullptr,
+                       {{eq.x, eq.y, eq.z, eq.w},
+                        {headPos.x + offset.x, headPos.y + offset.y, headPos.z + offset.z}},
+                       fovs[e]};
+        }
+        return eyes;
+    };
+
+    for (bool canted : {false, true}) {
+        const auto eyes = makeStereoPair(canted);
+        const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f, false);
+        if (!built) {
+            std::fprintf(stderr, "FAIL: KatanaEyeCameras::Build(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::byte, 0x80> unionFrustum{};
+        if (!built->WriteBinocularCullingFrustum(unionFrustum)) {
+            std::fprintf(stderr, "FAIL: WriteBinocularCullingFrustum(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::array<float, 4>, 6> unionPlanes{};
+        if (!ValidateKatanaCullingFrustumLayout(unionFrustum, unionPlanes)) {
+            std::fprintf(stderr, "FAIL: binocular frustum layout/signs invalid (canted=%d)\n", int(canted));
+            return false;
+        }
+
+        std::array<KatanaCameraBasis, 2> cams{native, native};
+        std::array<XMMATRIX, 2> invViews{};
+        std::array<XMFLOAT4X4, 2> projs{};
+        for (std::size_t e = 0; e < 2; ++e) {
+            if (!built->Write(e, cams[e])) return false;
+            XMFLOAT4X4 v{};
+            std::memcpy(&v, cams[e].data() + 0x80, sizeof(v));
+            std::memcpy(&projs[e], cams[e].data() + 0xc0, sizeof(projs[e]));
+            invViews[e] = XMMatrixInverse(nullptr, XMLoadFloat4x4(&v));
+        }
+
+        const auto unprojectToWorld = [&](std::size_t e, float ndcX, float ndcY, float depth) {
+            const float tx = (ndcX + projs[e]._31) / projs[e]._11;
+            const float ty = (ndcY + projs[e]._32) / projs[e]._22;
+            const XMVECTOR viewPt = XMVectorSet(tx * depth, ty * depth, -depth, 1.0f);
+            XMFLOAT3 worldPt{};
+            XMStoreFloat3(&worldPt, XMVector4Transform(viewPt, invViews[e]));
+            return worldPt;
+        };
+
+        // Reproduce the exact right-eye rightmost-edge culling bug on parallel eyes:
+        // Left eye's own asymmetric frustum (views[0]+0x3980 before fix) REJECTS a point at +48 deg
+        // in Right Eye, while our binocular union frustum ACCEPTS it.
+        if (!canted) {
+            std::array<std::byte, 64> leftVp{};
+            std::memcpy(leftVp.data(), cams[0].data() + 0x100, leftVp.size());
+            std::array<std::byte, 0x80> leftOnlyFrustum{};
+            std::array<std::array<float, 4>, 6> leftPlanes{};
+            if (!WriteKatanaCullingFrustumFromViewProj(leftOnlyFrustum, leftVp) ||
+                !ValidateKatanaCullingFrustumLayout(leftOnlyFrustum, leftPlanes)) {
+                return false;
+            }
+            const float tan48 = std::tan(48.0f * kDeg);
+            const XMVECTOR rightOuterView = XMVectorSet(tan48 * 500.0f, 0.0f, -500.0f, 1.0f);
+            XMFLOAT3 rightOuterWorld{};
+            XMStoreFloat3(&rightOuterWorld, XMVector4Transform(rightOuterView, invViews[1]));
+            if (MaxKatanaFrustumPlaneDistance(leftPlanes, rightOuterWorld) <= 0.0f) {
+                std::fprintf(stderr, "FAIL: expected left-only frustum to reject +48 deg right-eye point\n");
+                return false;
+            }
+            if (MaxKatanaFrustumPlaneDistance(unionPlanes, rightOuterWorld) > 0.0f) {
+                std::fprintf(stderr, "FAIL: binocular union frustum rejected +48 deg right-eye point\n");
+                return false;
+            }
+        }
+
+        // Every point across BOTH eyes' asymmetric frustums from near to far MUST test inside.
+        for (std::size_t e = 0; e < 2; ++e) {
+            for (float d : {16.2f, 25.0f, 100.0f, 500.0f, 5000.0f, 249800.0f}) {
+                const float tol = d > 10000.0f ? 0.1f : 0.0f;
+                for (float nx : {-0.995f, -0.5f, 0.0f, 0.5f, 0.995f}) {
+                    for (float ny : {-0.995f, 0.0f, 0.995f}) {
+                        const XMFLOAT3 wp = unprojectToWorld(e, nx, ny, d);
+                        const float dist = MaxKatanaFrustumPlaneDistance(unionPlanes, wp);
+                        if (dist > tol) {
+                            std::fprintf(stderr,
+                                         "FAIL: canted=%d eye=%zu d=%g ndc=(%g,%g) clipped by %g\n",
+                                         int(canted), e, d, nx, ny, dist);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exterior points (behind camera, far outside +78 deg, beyond far plane) MUST still be culled.
+        XMFLOAT3 behindWorld{};
+        XMStoreFloat3(&behindWorld, XMVector4Transform(XMVectorSet(0.0f, 0.0f, +500.0f, 1.0f), invViews[0]));
+        XMFLOAT3 farRightWorld{};
+        XMStoreFloat3(&farRightWorld,
+                      XMVector4Transform(XMVectorSet(std::tan(78.0f * kDeg) * 500.0f, 0.0f, -500.0f, 1.0f),
+                                         invViews[1]));
+        XMFLOAT3 beyondFarWorld{};
+        XMStoreFloat3(&beyondFarWorld, XMVector4Transform(XMVectorSet(0.0f, 0.0f, -320000.0f, 1.0f), invViews[0]));
+        if (MaxKatanaFrustumPlaneDistance(unionPlanes, behindWorld) <= 100.0f ||
+            MaxKatanaFrustumPlaneDistance(unionPlanes, farRightWorld) <= 10.0f ||
+            MaxKatanaFrustumPlaneDistance(unionPlanes, beyondFarWorld) <= 1000.0f) {
+            std::fprintf(stderr, "FAIL: binocular union frustum failed to cull exterior test points (canted=%d)\n",
+                         int(canted));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestAsymmetricRadialBlurCenterNdc() {
+    const std::array<XrFovf, 2> fovs{{
+        {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+        {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+    }};
+    std::array<float, 2> centerX{};
+    std::array<float, 2> centerY{};
+    for (std::size_t e = 0; e < 2; ++e) {
+        const XMFLOAT4X4 proj = MakeAsymmetricReverseDepthProj(fovs[e]);
+        std::array<std::byte, 64> projBytes{};
+        std::memcpy(projBytes.data(), &proj, sizeof(proj));
+
+        // Optical axis (0, 0, -100, 1) projected through P gives exact expected NDC center.
+        const XMVECTOR clip = XMVector4Transform(XMVectorSet(0.0f, 0.0f, -100.0f, 1.0f), XMLoadFloat4x4(&proj));
+        const float expectedX = XMVectorGetX(clip) / XMVectorGetW(clip);
+        const float expectedY = XMVectorGetY(clip) / XMVectorGetW(clip);
+
+        float outX = 0.0f;
+        float outY = 0.0f;
+        if (!ComputeKatanaAsymmetricRadialBlurCenterNdc(projBytes, 0.0f, 0.0f, outX, outY) ||
+            !Near(outX, expectedX, 1.0e-5f) || !Near(outY, expectedY, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: radial blur center eye %zu got (%g,%g) expected (%g,%g)\n",
+                         e, outX, outY, expectedX, expectedY);
+            return false;
+        }
+        centerX[e] = outX;
+        centerY[e] = outY;
+
+        // Non-zero authored NDC offset preserves relative offset from optical axis.
+        float shiftedX = 0.0f;
+        float shiftedY = 0.0f;
+        if (!ComputeKatanaAsymmetricRadialBlurCenterNdc(projBytes, 0.2f, -0.1f, shiftedX, shiftedY) ||
+            !Near(shiftedX, 0.2f + expectedX, 1.0e-5f) || !Near(shiftedY, -0.1f + expectedY, 1.0e-5f)) {
+            return false;
+        }
+    }
+    // Left eye optical center shifts right (+0.2425), Right eye shifts left (-0.2425), both shift up (+0.1932).
+    if (centerX[0] < 0.20f || centerX[1] > -0.20f || !Near(centerX[0], -centerX[1], 1.0e-5f) ||
+        centerY[0] < 0.15f || !Near(centerY[0], centerY[1], 1.0e-5f)) {
+        return false;
+    }
+
+    // Symmetric projection must return false (no-op).
+    const XMFLOAT4X4 symProj = MakeAsymmetricReverseDepthProj({-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg});
+    std::array<std::byte, 64> symBytes{};
+    std::memcpy(symBytes.data(), &symProj, sizeof(symProj));
+    float dummyX = 0.0f, dummyY = 0.0f;
+    if (ComputeKatanaAsymmetricRadialBlurCenterNdc(symBytes, 0.0f, 0.0f, dummyX, dummyY)) {
+        return false;
+    }
+    return true;
+}
+
 
 }  // namespace
 
@@ -1042,6 +1266,8 @@ int main() {
     if (!TestCloudVpLifetime()) { std::fprintf(stderr, "FAIL: TestCloudVpLifetime\n"); return 1; }
     if (!TestSkyCornerAlignment()) { std::fprintf(stderr, "FAIL: TestSkyCornerAlignment\n"); return 1; }
     if (!TestDepthLayerMath()) { std::fprintf(stderr, "FAIL: TestDepthLayerMath\n"); return 1; }
+    if (!TestBinocularUnionCullingFrustum()) { std::fprintf(stderr, "FAIL: TestBinocularUnionCullingFrustum\n"); return 1; }
+    if (!TestAsymmetricRadialBlurCenterNdc()) { std::fprintf(stderr, "FAIL: TestAsymmetricRadialBlurCenterNdc\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

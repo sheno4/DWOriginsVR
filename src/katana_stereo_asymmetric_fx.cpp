@@ -21,6 +21,11 @@ std::atomic<bool> loggedFrustumTwins{};
 std::atomic<bool> loggedInvViewShear{};
 std::atomic<bool> loggedClusterLightV2{};
 std::atomic<bool> loggedStaticNature264{};
+std::atomic<bool> loggedMotionBlurHistory{};
+std::atomic<bool> loggedRadialBlurCenter{};
+
+SRWLOCK motionBlurLock = SRWLOCK_INIT;
+KatanaSunProjBank motionBlurBank;
 
 void LogOnce(std::atomic<bool>& flag, const char* message) noexcept {
     if (!flag.exchange(true, std::memory_order_acq_rel)) {
@@ -306,6 +311,12 @@ void ShearPostInvView1ae0(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.rbx || !ctx.rsp) {
         return;
     }
+    // 0x1ae06e8 only uploads symmetric (tanX, tanY) when mode dword [rbx+0x17D0] == 1;
+    // skip InvView shear in other modes so view-space normal/lighting transforms stay orthogonal.
+    if (ReadAt<std::uint32_t>(ctx.rbx + 0x17d0) != 1u) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::PostInvView, false, true);
+        return;
+    }
     const auto holder = ReadAt<std::uintptr_t>(ctx.rbx + 0x28);
     const auto* camFields = ReadCameraFieldsFromHolder(holder);
     if (camFields) {
@@ -368,7 +379,130 @@ void PreserveStaticNature264Proj(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (40 audited sites)
+// Category 7: MotionBlur per-eye history & RadialBlur asymmetric optical center
+// ---------------------------------------------------------------------------
+
+const std::byte* ActiveStereoEyeProjection(const Recording& work) noexcept {
+    if (!work.pair) {
+        return nullptr;
+    }
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+    const auto* view = work.pair->views[eye];
+    return view ? view + 0xc0 : nullptr;
+}
+
+void IsolateMotionBlurHistory(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !work.pair || !ctx.rsi || !ctx.rbp) {
+        return;
+    }
+    const auto frameOwner = ReadAt<std::uintptr_t>(ctx.rbp - 0x79);
+    const auto incomingVpAddr = ReadAt<std::uintptr_t>(ctx.rbp + 0x67);
+    if (!frameOwner || !incomingVpAddr) {
+        return;
+    }
+    const auto currentFrame = ReadAt<std::uint32_t>(frameOwner + 0x1cd0);
+    const std::size_t eye = work.slot == kKatanaStereoRightSlot ? 1u : 0u;
+
+    auto liveLastFrame = ReadAt<std::uint32_t>(ctx.rsi + 0x14);
+    std::array<std::byte, 64> livePrevVp{};
+    std::array<std::byte, 64> liveCurVp{};
+    std::array<std::byte, 64> incomingVp{};
+    std::memcpy(livePrevVp.data(), reinterpret_cast<const void*>(ctx.rsi + 0x20), livePrevVp.size());
+    std::memcpy(liveCurVp.data(), reinterpret_cast<const void*>(ctx.rsi + 0x60), liveCurVp.size());
+    std::memcpy(incomingVp.data(), reinterpret_cast<const void*>(incomingVpAddr), incomingVp.size());
+
+    AcquireSRWLockExclusive(&motionBlurLock);
+    const bool switched =
+        motionBlurBank.SwitchEye(ctx.rsi, eye, currentFrame, incomingVp, liveLastFrame, livePrevVp, liveCurVp);
+    ReleaseSRWLockExclusive(&motionBlurLock);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::MotionBlurHistory, switched, !switched);
+    if (!switched) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x14), &liveLastFrame, sizeof(liveLastFrame));
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x20), livePrevVp.data(), livePrevVp.size());
+    std::memcpy(reinterpret_cast<void*>(ctx.rsi + 0x60), liveCurVp.data(), liveCurVp.size());
+    LogOnce(loggedMotionBlurHistory,
+            "Katana isolated per-eye temporal ViewProjection history for plMotionBlur.");
+}
+
+void FixComposite2RadialBlurCenter(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbx) {
+        return;
+    }
+    const auto* projection = ActiveStereoEyeProjection(work);
+    if (!projection) {
+        return;
+    }
+    // 0x28A633D..0x28A6359 writes (RadialBlurCenter.x, -RadialBlurCenter.y) into cbComposite2[+0x80/+0x84].
+    const float inNdcX = ReadAt<float>(ctx.rbx + 0x80);
+    const float inNdcY = -ReadAt<float>(ctx.rbx + 0x84);
+    float outNdcX = 0.0f;
+    float outNdcY = 0.0f;
+    const bool applied = ComputeKatanaAsymmetricRadialBlurCenterNdc({projection, 64}, inNdcX, inNdcY,
+                                                                    outNdcX, outNdcY);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::RadialBlurCenter, applied, !applied);
+    if (applied) {
+        const float negOutNdcY = -outNdcY;
+        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x80), &outNdcX, sizeof(outNdcX));
+        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x84), &negOutNdcY, sizeof(negOutNdcY));
+        LogOnce(loggedRadialBlurCenter,
+                "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
+    }
+}
+
+void FixLegacyRadialBlurCenter(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto* projection = ActiveStereoEyeProjection(work);
+    if (!projection) {
+        return;
+    }
+    float outNdcX = 0.0f;
+    float outNdcY = 0.0f;
+    const bool applied = ComputeKatanaAsymmetricRadialBlurCenterNdc(
+        {projection, 64}, ctx.xmm0.f32[0], ctx.xmm0.f32[1], outNdcX, outNdcY);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::RadialBlurCenter, applied, !applied);
+    if (applied) {
+        ctx.xmm0.f32[0] = outNdcX;
+        ctx.xmm0.f32[1] = outNdcY;
+        LogOnce(loggedRadialBlurCenter,
+                "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
+    }
+}
+
+void FixApplyVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !ctx.r13) {
+        return;
+    }
+    const auto* projection = ActiveStereoEyeProjection(work);
+    if (!projection) {
+        return;
+    }
+    const float inNdcX = ReadAt<float>(ctx.r13 + 0x1988);
+    const float inNdcY = ReadAt<float>(ctx.r13 + 0x198c);
+    const float scaleX = ReadAt<float>(ctx.r13 + 0x1ea4);
+    const float scaleY = ReadAt<float>(ctx.r13 + 0x1ea8);
+    float outNdcX = 0.0f;
+    float outNdcY = 0.0f;
+    const bool applied = ComputeKatanaAsymmetricRadialBlurCenterNdc({projection, 64}, inNdcX, inNdcY,
+                                                                    outNdcX, outNdcY);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::RadialBlurCenter, applied, !applied);
+    if (applied) {
+        ctx.xmm0.f32[0] = (outNdcX + 1.0f) * 0.5f * scaleX;
+        ctx.xmm6.f32[0] = (1.0f - outNdcY) * 0.5f * scaleY;
+        LogOnce(loggedRadialBlurCenter,
+                "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Build 21711288 byte signatures (44 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -491,6 +625,18 @@ constexpr std::uint8_t kClusterLightV2BBytes[]{
 constexpr std::uint8_t kStaticNature264ProjBytes[]{
     0x0f, 0x28, 0x45, 0xe0, 0x4c, 0x8b, 0xc7, 0x0f, 0x28, 0x4d, 0xf0, 0x48, 0x8b, 0xd6, 0x0f, 0x11,
 };
+constexpr std::uint8_t kMotionBlurHistoryBytes[]{
+    0x48, 0x8b, 0x45, 0x87, 0x8b, 0x80, 0xd0, 0x1c, 0x00, 0x00, 0x39, 0x46, 0x14, 0x74, 0x26, 0x0f,
+};
+constexpr std::uint8_t kComposite2RadialBlurBytes[]{
+    0xf3, 0x0f, 0x11, 0x8b, 0x88, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x11, 0x93, 0x8c, 0x00, 0x00, 0x00,
+};
+constexpr std::uint8_t kLegacyRadialBlurBytes[]{
+    0x66, 0x0f, 0x7f, 0x46, 0x10, 0x4d, 0x85, 0xe4, 0x74, 0x06, 0xf3, 0x45, 0x0f, 0x10, 0x04, 0x24,
+};
+constexpr std::uint8_t kApplyVRadialBlurBytes[]{
+    0xf3, 0x0f, 0x11, 0x45, 0x3f, 0xf3, 0x0f, 0x11, 0x75, 0x43, 0xe8, 0xb7, 0xbb, 0x62, 0x00, 0x4c,
+};
 
 constexpr std::array kAsymmetricFxSites{
     Site{0x236ece7, kSsaoRadiusScaleBytes, &FixSsaoRadiusScale},
@@ -533,6 +679,10 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x2382a26, kClusterLightV2ABytes, &FixClusterLightV2Frustum},
     Site{0x2382ee7, kClusterLightV2BBytes, &FixClusterLightV2Frustum},
     Site{0x264db68, kStaticNature264ProjBytes, &PreserveStaticNature264Proj},
+    Site{0x289bdaa, kMotionBlurHistoryBytes, &IsolateMotionBlurHistory},
+    Site{0x28a6361, kComposite2RadialBlurBytes, &FixComposite2RadialBlurCenter},
+    Site{0x289f864, kLegacyRadialBlurBytes, &FixLegacyRadialBlurCenter},
+    Site{0x1e8c62a, kApplyVRadialBlurBytes, &FixApplyVRadialBlurCenter},
 };
 
 }  // namespace

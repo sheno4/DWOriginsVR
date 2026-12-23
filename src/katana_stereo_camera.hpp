@@ -104,6 +104,14 @@ public:
     bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;
     bool MatchesView(std::size_t eye, std::span<const std::byte> view) const noexcept;
 
+    // Writes Katana's 128-byte CPU culling frustum ([View + 0x3980..0x39FF]) as a
+    // pulled-back binocular union covering BOTH eye frustums so engine cullers that
+    // hardcode views[0] never clip objects at the right eye's outer asymmetric edge.
+    bool WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
+                                      bool reverseDepth = true,
+                                      bool dxZeroToOneDepth = true,
+                                      float fovPadding = 1.04f) const noexcept;
+
 private:
     std::array<KatanaCameraBasis, 2> cameras_{};
 };
@@ -162,5 +170,22 @@ bool KatanaHeadTangents(const std::array<XrView, 2>& eyes, float padding,
 // so #328 W2S and unowned overhead UI preserve 1:1 square aspect on portrait HMDs.
 bool KatanaOverheadHeadTangents(const std::array<XrView, 2>& eyes, float padding,
                                 float canvasAspect, float& tanX, float& tanY) noexcept;
+
+// Builds a pulled-back binocular union row-vector ViewProjection matrix (reverse-Z,
+// DX [0, 1] depth) whose 6 frustum planes strictly enclose every 3D point visible
+// to either leftCamera or rightCamera across [nearPlane, farPlane].
+bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
+                                       std::span<const std::byte> rightCamera,
+                                       std::span<std::byte, 64> outViewProj,
+                                       float fovPadding = 1.04f) noexcept;
+
+// Writes Katana's 128-byte culling frustum layout at [View + 0x3980..0x39FF],
+// matching Frustum::SetFromViewProj (0x1424D2740) + 0x1424D2440 bit-for-bit:
+//   [+0x00..+0x5F]: 6 unit-normal outward planes (Left, Right, Bottom, Top, Near, Far)
+//   [+0x60..+0x77]: 6 x 4 sign-index bytes (plane[i].{x,y,z} < 0 ? 1 : 0)
+bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
+                                           std::span<const std::byte, 64> viewProj,
+                                           bool reverseDepth = true,
+                                           bool dxZeroToOneDepth = true) noexcept;
 
 }  // namespace dwvr

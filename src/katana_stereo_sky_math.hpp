@@ -191,6 +191,14 @@ bool ComputeKatanaAsymmetricWidenTanY(std::span<const std::byte> projection,
                                       float aspect, float currentTanY,
                                       float& outTanY) noexcept;
 
+// Maps a symmetric NDC [-1, +1] (+X right, +Y up) radial-blur center into the
+// active eye's asymmetric NDC [-1, +1] so the blur radiates from the same 3D
+// optical axis in both eyes (for (0, 0), maps to (-P._31, -P._32)).
+// Returns false when the projection is symmetric or invalid.
+bool ComputeKatanaAsymmetricRadialBlurCenterNdc(std::span<const std::byte> projection,
+                                                float inNdcX, float inNdcY,
+                                                float& outNdcX, float& outNdcY) noexcept;
+
 // Compare two 4x4 projection matrices while tolerating temporal subpixel
 // jitter in _31 (index 8) and _32 (index 9).
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,

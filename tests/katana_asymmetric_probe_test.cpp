@@ -325,8 +325,58 @@ bool TestBurstStateMachine() {
     }
 
     sm.CompleteWaitingGpu(true);
-    if (sm.Phase() != BurstPhase::Idle || !sm.HasProbedScene(sceneA) || sm.CompletedSceneCount() != 1) {
+    if (sm.Phase() != BurstPhase::Idle || !sm.HasProbedScene(sceneA) ||
+        sm.CompletedSceneCount() != 1 || sm.SceneEpoch() != 0) {
         std::fprintf(stderr, "FAIL: CompleteWaitingGpu did not record probed scene\n");
+        return false;
+    }
+
+    // Same sceneA pointer in the same epoch must NOT re-trigger.
+    for (std::uint32_t i = 0; i < kStableFramesBeforeProbe + 5; ++i) {
+        if (sm.ApplyToIssuedFrame(frame, anchor, sceneA, t += 16) || sm.Phase() != BurstPhase::Idle) {
+            std::fprintf(stderr, "FAIL: sceneA re-triggered within same epoch\n");
+            return false;
+        }
+    }
+
+    // Scene/loading reset after a completed burst bumps sceneEpoch once, allowing the engine's
+    // reused singleton Scene* pointer (sceneA) to be probed again in subsequent scenes.
+    sm.ResetStableCounter();
+    if (sm.SceneEpoch() != 1 || sm.HasProbedScene(sceneA)) {
+        std::fprintf(stderr, "FAIL: ResetStableCounter did not advance sceneEpoch for reused singleton Scene*\n");
+        return false;
+    }
+    // Consecutive resets before completing a burst (e.g. loading-screen churn) must not burn epochs.
+    sm.ResetStableCounter();
+    sm.ResetStableCounter();
+    if (sm.SceneEpoch() != 1) {
+        std::fprintf(stderr, "FAIL: idle ResetStableCounter burned extra sceneEpoch\n");
+        return false;
+    }
+    for (std::uint32_t i = 0; i < kStableFramesBeforeProbe; ++i) {
+        sm.ApplyToIssuedFrame(frame, anchor, sceneA, t += 16);
+    }
+    if (sm.Phase() != BurstPhase::SymWarmup || !frame.symmetricProjection) {
+        std::fprintf(stderr, "FAIL: reused singleton sceneA did not re-trigger in epoch 1\n");
+        return false;
+    }
+    for (std::uint32_t i = 0; i < kWarmupFramesPerMode; ++i) {
+        if (sm.OnEnterWorldFrame(sceneA, 400 + i, true, t) != CaptureRole::None) return false;
+    }
+    if (sm.OnEnterWorldFrame(sceneA, 450, true, t) != CaptureRole::SymCapture ||
+        !sm.OnLeaveWorldFrame(CaptureRole::SymCapture, 450, true)) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < kWarmupFramesPerMode; ++i) {
+        if (sm.OnEnterWorldFrame(sceneA, 500 + i, false, t) != CaptureRole::None) return false;
+    }
+    if (sm.OnEnterWorldFrame(sceneA, 550, false, t) != CaptureRole::AsymCapture ||
+        !sm.OnLeaveWorldFrame(CaptureRole::AsymCapture, 550, true)) {
+        return false;
+    }
+    sm.CompleteWaitingGpu(true);
+    if (sm.CompletedSceneCount() != 2 || !sm.HasProbedScene(sceneA)) {
+        std::fprintf(stderr, "FAIL: epoch 1 completion on reused sceneA was not recorded\n");
         return false;
     }
 

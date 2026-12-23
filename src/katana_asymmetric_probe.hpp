@@ -25,7 +25,7 @@ inline constexpr std::uint32_t kProbeRows = 32;
 inline constexpr std::uint32_t kProbeCols = 128;
 inline constexpr std::uint32_t kStableFramesBeforeProbe = 120;
 inline constexpr std::uint32_t kWarmupFramesPerMode = 6;
-inline constexpr std::uint32_t kMaxProbedScenes = 4;
+inline constexpr std::uint32_t kMaxProbedScenes = 6;
 inline constexpr std::uint64_t kBurstTimeoutMs = 2000;
 
 enum class CaptureRole : std::uint8_t {
@@ -69,7 +69,10 @@ enum class AsymHookId : std::uint8_t {
     HorizonClipA = 22,
     OceanSimMesh = 23,
     OceanSimSecondary = 24,
-    Count = 25,
+    BinocularCullFrustum = 25,
+    MotionBlurHistory = 26,
+    RadialBlurCenter = 27,
+    Count = 28,
 };
 
 inline constexpr const char* AsymHookName(AsymHookId id) noexcept {
@@ -99,6 +102,9 @@ inline constexpr const char* AsymHookName(AsymHookId id) noexcept {
     case AsymHookId::HorizonClipA: return "HorizonClipA(267cb5d)";
     case AsymHookId::OceanSimMesh: return "OceanSimMesh(2668b13)";
     case AsymHookId::OceanSimSecondary: return "OceanSimSecondary(266b4b2)";
+    case AsymHookId::BinocularCullFrustum: return "BinocularCullFrustum(view0+3980)";
+    case AsymHookId::MotionBlurHistory: return "MotionBlurHistory(289bdaa)";
+    case AsymHookId::RadialBlurCenter: return "RadialBlurCenter(3 sites)";
     default: return "Unknown";
     }
 }
@@ -553,6 +559,7 @@ public:
                phase_ == BurstPhase::AsymWarmup || phase_ == BurstPhase::AsymCapture;
     }
     std::uint32_t CompletedSceneCount() const noexcept { return probedSceneCount_; }
+    std::uint32_t SceneEpoch() const noexcept { return sceneEpoch_; }
     const void* ActiveBurstScene() const noexcept { return burstScene_; }
     const std::array<XrView, 2>& LockedViews() const noexcept { return lockedViews_; }
     const XrPosef& LockedAnchor() const noexcept { return lockedAnchor_; }
@@ -560,7 +567,7 @@ public:
     bool HasProbedScene(const void* scene) const noexcept {
         if (!scene) return true;
         for (std::uint32_t i = 0; i < probedSceneCount_; ++i) {
-            if (probedScenes_[i] == scene) return true;
+            if (probedScenes_[i].scene == scene && probedScenes_[i].epoch == sceneEpoch_) return true;
         }
         return false;
     }
@@ -690,7 +697,8 @@ public:
         if (phase_ != BurstPhase::WaitingGpu) return;
         if (recordSceneCompleted && burstScene_ && !HasProbedScene(burstScene_) &&
             probedSceneCount_ < kMaxProbedScenes) {
-            probedScenes_[probedSceneCount_++] = burstScene_;
+            probedScenes_[probedSceneCount_++] = {burstScene_, sceneEpoch_};
+            completedCurrentEpoch_ = true;
         }
         phase_ = BurstPhase::Idle;
         burstScene_ = nullptr;
@@ -716,12 +724,23 @@ public:
         if (IsPoseLocked()) {
             Abort();
         }
+        if (completedCurrentEpoch_) {
+            ++sceneEpoch_;
+            completedCurrentEpoch_ = false;
+        }
     }
 
 private:
+    struct ProbedSceneKey {
+        const void* scene{};
+        std::uint32_t epoch{};
+    };
+
     BurstPhase phase_{BurstPhase::Idle};
     const void* stableScene_{};
     std::uint32_t stableFrames_{};
+    std::uint32_t sceneEpoch_{};
+    bool completedCurrentEpoch_{};
     const void* burstScene_{};
     std::uint64_t burstStartMs_{};
     XrPosef lockedHead_{};
@@ -731,7 +750,7 @@ private:
     std::uint32_t asymWarmupClaimed_{};
     std::uint64_t symCaptureSerial_{};
     std::uint64_t asymCaptureSerial_{};
-    std::array<const void*, kMaxProbedScenes> probedScenes_{};
+    std::array<ProbedSceneKey, kMaxProbedScenes> probedScenes_{};
     std::uint32_t probedSceneCount_{};
 };
 
