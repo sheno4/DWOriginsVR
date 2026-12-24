@@ -80,14 +80,15 @@ public:
                                                float unitsPerMeter,
                                                bool symmetricProjection = false) noexcept;
 
-    // Applies only per-eye view displacement while preserving the camera's
-    // authored projection (p._11/p._22/fov/aspect) with zero optical offset.
-    // Used for screen-edge VFX cameras (views[1]/views[7]) so border effects
-    // stay on the perimeter of the VR FOV instead of shrinking into the center.
+    // Applies per-eye view displacement while preserving the camera's authored
+    // framing. In asymmetric mode (symmetricProjection == false), applies the
+    // crop-equivalent scale and optical-axis shift so screen-edge VFX (views[1]/views[7])
+    // stay aligned across both eyes instead of diverging across the optical axis.
     static std::optional<KatanaEyeCameras> BuildPreservingProjection(std::span<const std::byte> nativeCamera,
                                                                      const XrPosef& anchor,
                                                                      const std::array<XrView, 2>& eyes,
-                                                                     float unitsPerMeter) noexcept;
+                                                                     float unitsPerMeter,
+                                                                     bool symmetricProjection = false) noexcept;
 
     // Anchors View 1 (views[1]/views[7]) onto the world-locked yaw-only 4:3 curved
     // HUD cylinder using each eye's OpenXR symmetric bounding frustum so HUD-bound

@@ -31,6 +31,9 @@ constexpr std::size_t kGlobalSceneUpdateRva = 0x1cff699;
 constexpr std::size_t kGlobalSceneSkipTargetRva = 0x1cff92a;
 constexpr std::size_t kViewParamReadRva = 0x1cffdae;
 constexpr std::size_t kPostBuildViewParamRva = 0x1d00e01;
+constexpr std::size_t kPostBuildLightCameraRva = 0x1ea47f9;
+constexpr std::size_t kPostBuildLightMutateRva = 0x1ea4ada;
+constexpr std::size_t kPostBuildLightMutateSkipTargetRva = 0x1ea4c0e;
 constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
 constexpr std::size_t kEffectSubmitViewSelectRva = 0x42b57c;
 constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
@@ -56,6 +59,15 @@ constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kWrite3A7CAfterBytes[]{0x48, 0x8b, 0x95, 0x78, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b};
 constexpr std::uint8_t kPostBuildViewParamBytes[]{0x48, 0x8b, 0x48, 0x20, 0x32, 0xc0, 0x8b, 0x51, 0x08};
+constexpr std::uint8_t kPostBuildLightCameraBytes[]{
+    0x8b, 0x8d, 0x4c, 0x0d, 0x00, 0x00, 0x33, 0xf6, 0x89, 0x74, 0x24, 0x40, 0x85, 0xc9, 0x7e, 0x0d,
+};
+constexpr std::uint8_t kPostBuildLightMutateBytes[]{
+    0xf3, 0x44, 0x0f, 0x10, 0x85, 0x78, 0x01, 0x00, 0x00, 0x8b, 0xfe, 0xf3, 0x44, 0x0f, 0x10, 0x8d,
+};
+constexpr std::uint8_t kPostBuildLightMutateSkipTargetBytes[]{
+    0x41, 0x8b, 0xfc, 0x44, 0x8b, 0x74, 0x24, 0x30, 0x4d, 0x8d, 0xa5, 0x90, 0x3a, 0x00, 0x00,
+};
 constexpr std::uint8_t kCullMaskBytes[]{0x4c, 0x89, 0xa4, 0x24, 0xf0, 0x00, 0x00, 0x00, 0x45, 0x33, 0xe4};
 constexpr std::uint8_t kCulledBytes[]{
     0x48, 0x8b, 0x5c, 0x24, 0x48, 0x4b, 0x8b, 0x74, 0xe5, 0x00, 0x48, 0x85, 0xdb, 0x74, 0x20,
@@ -173,6 +185,8 @@ enum class Stage : std::uint32_t {
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
     BinocularCullFrustumWidened,
+    PostBuildLightCameraStabilized,
+    PostBuildLightDeduped,
 };
 
 void LogUniqueView1Effect(std::uint32_t effectId, bool hudAligned) noexcept {
@@ -392,10 +406,10 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
         if (!job.effectsCameras) {
             // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
             // fixed 56.1 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
-            // authored projection and apply only head-relative IPD displacement so
-            // screen-edge VFX stay on the VR perimeter instead of shrinking to center.
+            // authored framing while applying the crop-equivalent asymmetric scale/offset
+            // in asymmetric mode so edge speed lines stay centered on each eye's optical axis.
             job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
-                camera, frame.head, frame.views, kUnitsPerMeter);
+                camera, frame.head, frame.views, kUnitsPerMeter, frame.symmetricProjection);
         }
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
@@ -445,6 +459,8 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
             return;
         }
         job.package = ctx.rsi;
+        std::memcpy(job.gameplayEyeAtUp.data(), camera + kCameraPayload, job.gameplayEyeAtUp.size());
+        job.hasGameplayEyeAtUp = true;
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
                                               kUnitsPerMeter, job.request->frame.symmetricProjection);
     }
@@ -513,6 +529,41 @@ void SyncRightPostBuildViewParam(SafetyHookContext& ctx) noexcept {
         ctx.rax = leftViewParam;
         if (FirstReport(Stage::RightPostBuildViewParamSynced)) {
             Log("Katana synced post-build ViewParam settings to the native right view.");
+        }
+    }
+}
+
+void StabilizePostBuildLightCamera(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r13 || !ctx.rbp) {
+        return;
+    }
+    // 0x1EA46F0 copied view[slot] (r13, holding HMD pose) into stack camera
+    // [rbp-0x80] and next computes camera pitch/yaw from [rbp-0x70] (eye) and
+    // [rbp-0x60] (at) and passes [rbp-0x50] (up) to rotate camera-relative
+    // directional lights (including shadow light [r13+0x3D38]). Restore the
+    // original 2D gameplay (eye, at, up) so HMD head pitch/yaw never swings
+    // world lighting or shadows.
+    std::array<std::byte, 48> gameplayEyeAtUp{};
+    if (!TryGetPostBuildLightCamera(ctx.r13, gameplayEyeAtUp)) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x70), gameplayEyeAtUp.data(), gameplayEyeAtUp.size());
+    if (FirstReport(Stage::PostBuildLightCameraStabilized)) {
+        Log("Katana stabilized camera-relative directional lights and shadows to the gameplay camera.");
+    }
+}
+
+void DeduplicatePostBuildLightMutation(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r13 || !ctx.rbx || !imageModule) {
+        return;
+    }
+    // PostBuild_1EA46F0 runs for both slot 0 and slot 6 and mutates shared
+    // directional-light payloads (rbx = [r15+8]) in place. Skip duplicate
+    // rotation when another eye already updated rbx for this frame package.
+    if (!TryClaimPostBuildLightUpdate(ctx.r13, ctx.rbx)) {
+        ctx.rip = reinterpret_cast<std::uintptr_t>(imageModule) + kPostBuildLightMutateSkipTargetRva;
+        if (FirstReport(Stage::PostBuildLightDeduped)) {
+            Log("Katana prevented duplicate stereo in-place rotation of shared directional lights.");
         }
     }
 }
@@ -594,6 +645,9 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
             std::memcpy(reinterpret_cast<std::byte*>(ctx.r8) + kViewRect, fullView.data(), sizeof(fullView));
         }
         StoreRenderedCameraHistory(slot, eye, view);
+        if (job.hasGameplayEyeAtUp) {
+            RecordPostBuildLightCamera(view, job.package, eye == 0, job.gameplayEyeAtUp);
+        }
         job.views[eye] = view;
     }
 }
@@ -708,6 +762,8 @@ constexpr std::array kViewJobSites{
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{kWrite3A7CAfterRva, kWrite3A7CAfterBytes, &SyncRightViewHdriFogMask},
     Site{kPostBuildViewParamRva, kPostBuildViewParamBytes, &SyncRightPostBuildViewParam},
+    Site{kPostBuildLightCameraRva, kPostBuildLightCameraBytes, &StabilizePostBuildLightCamera},
+    Site{kPostBuildLightMutateRva, kPostBuildLightMutateBytes, &DeduplicatePostBuildLightMutation},
     Site{0x1ad85a7, kCullMaskBytes, &IncludeRightInCull},
     Site{0x1ad862c, kCulledBytes, &ObserveCulledView},
     Site{0x1ad8682, kFinishBytes, &FinishJob},
@@ -745,6 +801,8 @@ bool InstallKatanaNativeViewProducer(HMODULE game) noexcept {
         std::memcmp(image + kStackCameraDtorRva, kStackCameraDtorBytes, sizeof(kStackCameraDtorBytes)) != 0 ||
         std::memcmp(image + kGlobalSceneSkipTargetRva, kGlobalSceneSkipTargetBytes,
                     sizeof(kGlobalSceneSkipTargetBytes)) != 0 ||
+        std::memcmp(image + kPostBuildLightMutateSkipTargetRva, kPostBuildLightMutateSkipTargetBytes,
+                    sizeof(kPostBuildLightMutateSkipTargetBytes)) != 0 ||
         std::memcmp(image + kViewParamReadRva, kViewParamReadBytes, sizeof(kViewParamReadBytes)) != 0) {
         Log("Native stereo view producer skipped due to different camera visual parameters.");
         return false;

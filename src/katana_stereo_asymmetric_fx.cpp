@@ -284,7 +284,13 @@ void ShearCameraFieldsRsiInvView(SafetyHookContext& ctx) noexcept {
 }
 
 void ShearPostInvView1adc(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || !ctx.rsi || !ctx.rsp) {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbx || !ctx.rsi || !ctx.rsp) {
+        return;
+    }
+    // 0x1adc751 only uploads symmetric (tanX, tanY) when byte [rbx+0x16C8] != 0;
+    // skip InvView shear otherwise so non-ray view transforms stay orthogonal.
+    if (ReadAt<std::uint8_t>(ctx.rbx + 0x16c8) == 0u) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::PostInvView, false, true);
         return;
     }
     const auto* camFields = ReadCameraFieldsFromHolder(ctx.rsi);
@@ -436,14 +442,10 @@ void FixLegacyRadialBlurCenter(SafetyHookContext& ctx) noexcept {
 }
 
 void FixApplyVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
-    const auto& work = recording;
     if (!ready.load(std::memory_order_acquire) || !ctx.r13) {
         return;
     }
-    const auto* projection = ActiveStereoEyeProjection(work);
-    if (!projection) {
-        return;
-    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.r13 + 0xc0);
     const float inNdcX = ReadAt<float>(ctx.r13 + 0x1988);
     const float inNdcY = ReadAt<float>(ctx.r13 + 0x198c);
     const float scaleX = ReadAt<float>(ctx.r13 + 0x1ea4);
@@ -461,8 +463,32 @@ void FixApplyVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void FixHdrVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.r13) {
+        return;
+    }
+    // Main HDR pass (0x1CB2160) uploads vRadialBlurCenter from View r13 (+0x1988/+0x198C)
+    // scaled by ViewRect (+0x1EA4/+0x1EA8) via xmm0 (U) and xmm10 (V).
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.r13 + 0xc0);
+    const float inNdcX = ReadAt<float>(ctx.r13 + 0x1988);
+    const float inNdcY = ReadAt<float>(ctx.r13 + 0x198c);
+    const float scaleX = ReadAt<float>(ctx.r13 + 0x1ea4);
+    const float scaleY = ReadAt<float>(ctx.r13 + 0x1ea8);
+    float outNdcX = 0.0f;
+    float outNdcY = 0.0f;
+    const bool applied = ComputeKatanaAsymmetricRadialBlurCenterNdc({projection, 64}, inNdcX, inNdcY,
+                                                                    outNdcX, outNdcY);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::RadialBlurCenter, applied, !applied);
+    if (applied) {
+        ctx.xmm0.f32[0] = (outNdcX + 1.0f) * 0.5f * scaleX;
+        ctx.xmm10.f32[0] = (1.0f - outNdcY) * 0.5f * scaleY;
+        LogOnce(loggedRadialBlurCenter,
+                "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (43 audited sites)
+// Build 21711288 byte signatures (44 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -594,6 +620,9 @@ constexpr std::uint8_t kLegacyRadialBlurBytes[]{
 constexpr std::uint8_t kApplyVRadialBlurBytes[]{
     0xf3, 0x0f, 0x11, 0x45, 0x3f, 0xf3, 0x0f, 0x11, 0x75, 0x43, 0xe8, 0xb7, 0xbb, 0x62, 0x00, 0x4c,
 };
+constexpr std::uint8_t kHdrVRadialBlurBytes[]{
+    0xf3, 0x0f, 0x11, 0x44, 0x24, 0x68, 0xf3, 0x44, 0x0f, 0x11, 0x54, 0x24, 0x6c, 0xe8, 0xb5, 0x5f,
+};
 
 constexpr std::array kAsymmetricFxSites{
     Site{0x236ece7, kSsaoRadiusScaleBytes, &FixSsaoRadiusScale},
@@ -639,6 +668,7 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x28a6361, kComposite2RadialBlurBytes, &FixComposite2RadialBlurCenter},
     Site{0x289f864, kLegacyRadialBlurBytes, &FixLegacyRadialBlurCenter},
     Site{0x1e8c62a, kApplyVRadialBlurBytes, &FixApplyVRadialBlurCenter},
+    Site{0x1cb2229, kHdrVRadialBlurBytes, &FixHdrVRadialBlurCenter},
 };
 
 }  // namespace

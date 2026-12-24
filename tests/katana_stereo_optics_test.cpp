@@ -1247,6 +1247,91 @@ bool TestAsymmetricRadialBlurCenterNdc() {
     return true;
 }
 
+bool TestPreservedProjectionAsymmetricEquivalence() {
+    auto native = MakeNativeReverseDepthCamera(16.0f, 250000.0f, 56.1f);
+    XMFLOAT4X4 authProj{};
+    std::memcpy(&authProj, native.data() + 0xc0, sizeof(authProj));
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+
+    const auto asymPair = KatanaEyeCameras::BuildPreservingProjection(native, anchor, eyes, 100.0f, false);
+    const auto symPair = KatanaEyeCameras::BuildPreservingProjection(native, anchor, eyes, 100.0f, true);
+    if (!asymPair || !symPair) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection failed\n");
+        return false;
+    }
+
+    for (std::size_t e = 0; e < 2; ++e) {
+        auto asymCam = native;
+        auto symCam = native;
+        if (!asymPair->Write(e, asymCam) || !symPair->Write(e, symCam)) {
+            return false;
+        }
+        XMFLOAT4X4 pAsym{}, pSym{};
+        std::memcpy(&pAsym, asymCam.data() + 0xc0, sizeof(pAsym));
+        std::memcpy(&pSym, symCam.data() + 0xc0, sizeof(pSym));
+
+        // Symmetric mode preserves authored _11/_22 and keeps _31 == _32 == 0.
+        if (pSym._11 != authProj._11 || pSym._22 != authProj._22 ||
+            pSym._31 != 0.0f || pSym._32 != 0.0f) {
+            std::fprintf(stderr, "FAIL: symmetric BuildPreservingProjection modified authored lens\n");
+            return false;
+        }
+
+        // Asymmetric mode must match symmetric render + OpenXR UV crop pixel-for-pixel.
+        const auto crop = ComputeSymmetricFovUvRect(eyes[e].fov);
+        const XMFLOAT4X4 fullAsym = MakeAsymmetricReverseDepthProj(eyes[e].fov);
+        if (!Near(pAsym._31, fullAsym._31, 1.0e-5f) || !Near(pAsym._32, fullAsym._32, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: preserved projection optical axis shift mismatch\n");
+            return false;
+        }
+
+        for (float vx : {-120.0f, -45.0f, 0.0f, 45.0f, 120.0f}) {
+            for (float vy : {-80.0f, -25.0f, 0.0f, 25.0f, 80.0f}) {
+                const auto pt = XMVectorSet(vx, vy, -200.0f, 1.0f);
+                const auto cSym = XMVector4Transform(pt, XMLoadFloat4x4(&pSym));
+                const float uSym = 0.5f + 0.5f * (XMVectorGetX(cSym) / XMVectorGetW(cSym));
+                const float vSym = 0.5f - 0.5f * (XMVectorGetY(cSym) / XMVectorGetW(cSym));
+                const float uMainSwap = (uSym - crop.uOffset) / crop.uScale;
+                const float vMainSwap = (vSym - crop.vOffset) / crop.vScale;
+
+                const auto cAsym = XMVector4Transform(pt, XMLoadFloat4x4(&pAsym));
+                const float uAsymSwap = 0.5f + 0.5f * (XMVectorGetX(cAsym) / XMVectorGetW(cAsym));
+                const float vAsymSwap = 0.5f - 0.5f * (XMVectorGetY(cAsym) / XMVectorGetW(cAsym));
+
+                if (!Near(uAsymSwap, uMainSwap, 1.0e-5f) || !Near(vAsymSwap, vMainSwap, 1.0e-5f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: View 1 crop equivalence eye %zu (%g,%g): asym=(%g,%g) main=(%g,%g)\n",
+                                 e, vx, vy, uAsymSwap, vAsymSwap, uMainSwap, vMainSwap);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Symmetric FOV produces identical projection in asymmetric and symmetric modes.
+    const std::array<XrView, 2> symFovEyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+    }};
+    const auto symFovAsym = KatanaEyeCameras::BuildPreservingProjection(native, anchor, symFovEyes, 100.0f, false);
+    if (!symFovAsym) return false;
+    auto symFovCam = native;
+    if (!symFovAsym->Write(0, symFovCam)) return false;
+    XMFLOAT4X4 pSymFov{};
+    std::memcpy(&pSymFov, symFovCam.data() + 0xc0, sizeof(pSymFov));
+    return Near(pSymFov._11, authProj._11, 1.0e-5f) && Near(pSymFov._22, authProj._22, 1.0e-5f) &&
+           Near(pSymFov._31, 0.0f, 1.0e-5f) && Near(pSymFov._32, 0.0f, 1.0e-5f);
+}
+
 
 }  // namespace
 
@@ -1268,6 +1353,7 @@ int main() {
     if (!TestDepthLayerMath()) { std::fprintf(stderr, "FAIL: TestDepthLayerMath\n"); return 1; }
     if (!TestBinocularUnionCullingFrustum()) { std::fprintf(stderr, "FAIL: TestBinocularUnionCullingFrustum\n"); return 1; }
     if (!TestAsymmetricRadialBlurCenterNdc()) { std::fprintf(stderr, "FAIL: TestAsymmetricRadialBlurCenterNdc\n"); return 1; }
+    if (!TestPreservedProjectionAsymmetricEquivalence()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionAsymmetricEquivalence\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

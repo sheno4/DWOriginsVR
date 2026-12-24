@@ -1017,6 +1017,60 @@ bool TestStereoHotpathCaches() {
         std::fprintf(stderr, "FAIL: PacketAnchorFrameCache Clear() did not reset entries\n");
         return false;
     }
+
+    // 4. KatanaPostBuildLightCameraCache: gameplay (eye, at, up) restoration,
+    // cross-eye shared-light deduplication, order independence, and package-ring reuse.
+    KatanaPostBuildLightCameraCache pbCache{};
+    std::array<std::byte, 48> camFrame1{};
+    std::array<std::byte, 48> camFrame2{};
+    std::array<std::byte, 48> outCam{};
+    const float vals1[12]{1.0f, 2.0f, 3.0f, 1.0f, 4.0f, 5.0f, 6.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    const float vals2[12]{7.0f, 8.0f, 9.0f, 1.0f, 10.0f, 11.0f, 12.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    std::memcpy(camFrame1.data(), vals1, sizeof(vals1));
+    std::memcpy(camFrame2.data(), vals2, sizeof(vals2));
+
+    constexpr std::uintptr_t kViewL = 0x60001000u;
+    constexpr std::uintptr_t kViewR = 0x60002000u;
+    constexpr std::uintptr_t kPkgRing0 = 0x70001000u;
+    constexpr std::uintptr_t kLightSun = 0x80001000u;
+    constexpr std::uintptr_t kLightRim = 0x80002000u;
+
+    if (pbCache.TryLookupView(kViewL, outCam) || !pbCache.TryClaimLightUpdate(kViewL, kLightSun)) {
+        std::fprintf(stderr, "FAIL: unregistered view should miss lookup and allow light update\n");
+        return false;
+    }
+    pbCache.RecordView(kViewL, kPkgRing0, true, camFrame1);
+    pbCache.RecordView(kViewR, kPkgRing0, false, camFrame1);
+    if (!pbCache.TryLookupView(kViewL, outCam) || outCam != camFrame1 ||
+        !pbCache.TryLookupView(kViewR, outCam) || outCam != camFrame1) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache eye lookup mismatch\n");
+        return false;
+    }
+    if (!pbCache.TryClaimLightUpdate(kViewL, kLightSun) ||
+        pbCache.TryClaimLightUpdate(kViewR, kLightSun)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache failed to deduplicate shared sun light\n");
+        return false;
+    }
+    // Worker-thread arrival order independence: right eye claims rim light first, left skips.
+    if (!pbCache.TryClaimLightUpdate(kViewR, kLightRim) ||
+        pbCache.TryClaimLightUpdate(kViewL, kLightRim)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache order-independent claim failed\n");
+        return false;
+    }
+    // Next frame reuses the exact same package pointer from Katana's ring buffer.
+    pbCache.RecordView(kViewL, kPkgRing0, true, camFrame2);
+    pbCache.RecordView(kViewR, kPkgRing0, false, camFrame2);
+    if (!pbCache.TryLookupView(kViewL, outCam) || outCam != camFrame2 ||
+        !pbCache.TryClaimLightUpdate(kViewL, kLightSun) ||
+        pbCache.TryClaimLightUpdate(kViewR, kLightSun)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache did not reset claims on reused package\n");
+        return false;
+    }
+    pbCache.Clear();
+    if (pbCache.TryLookupView(kViewL, outCam)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache Clear() did not reset entries\n");
+        return false;
+    }
     return true;
 }
 

@@ -58,8 +58,9 @@ bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
         return false;
     }
     if (preserveAuthoredProjection) {
-        fields.projection._31 = 0.0f;
-        fields.projection._32 = 0.0f;
+        if (!SetPreservedProjection(fields, eye.fov, symmetricProjection)) {
+            return false;
+        }
     } else if (!SetProjection(fields, eye.fov, symmetricProjection)) {
         return false;
     }
@@ -591,7 +592,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byt
 
 std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
     std::span<const std::byte> nativeCamera, const XrPosef& anchor,
-    const std::array<XrView, 2>& eyes, float unitsPerMeter) noexcept {
+    const std::array<XrView, 2>& eyes, float unitsPerMeter,
+    bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -599,7 +601,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true, false)) {
+        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true,
+                                symmetricProjection)) {
             return std::nullopt;
         }
     }

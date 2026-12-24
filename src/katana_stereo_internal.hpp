@@ -185,6 +185,50 @@ inline bool SetProjection(CameraFields& camera, const XrFovf& fov, bool symmetri
            std::isfinite(camera.aspect) && camera.aspect > 0.0f;
 }
 
+inline bool SetPreservedProjection(CameraFields& camera, const XrFovf& fov, bool symmetric) noexcept {
+    auto& p = camera.projection;
+    if (symmetric) {
+        p._31 = 0.0f;
+        p._32 = 0.0f;
+        return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f;
+    }
+    constexpr float rightAngle = std::numbers::pi_v<float> / 2.0f;
+    const auto validAngle = [](float value) {
+        return std::isfinite(value) && std::fabs(value) < rightAngle;
+    };
+    if (!validAngle(fov.angleLeft) || !validAngle(fov.angleRight) ||
+        !validAngle(fov.angleDown) || !validAngle(fov.angleUp)) {
+        return false;
+    }
+    const float left = std::tan(fov.angleLeft);
+    const float right = std::tan(fov.angleRight);
+    const float bottom = std::tan(fov.angleDown);
+    const float top = std::tan(fov.angleUp);
+    const float horizontalSpan = right - left;
+    const float verticalSpan = top - bottom;
+    const float maxTanX = std::fmax(std::fabs(left), std::fabs(right));
+    const float maxTanY = std::fmax(std::fabs(bottom), std::fabs(top));
+    if (!std::isfinite(horizontalSpan) || !std::isfinite(verticalSpan) ||
+        horizontalSpan <= 0.0f || verticalSpan <= 0.0f ||
+        !std::isfinite(maxTanX) || !std::isfinite(maxTanY) ||
+        maxTanX <= 0.0f || maxTanY <= 0.0f) {
+        return false;
+    }
+    // Crop-equivalent asymmetric adjustment for preserved-projection VFX cameras
+    // (View 1): matches main's symmetric render + OpenXR UV crop pixel-for-pixel
+    // so screen-edge speed lines / dash VFX stay centered on each eye's optical axis.
+    const float clipWScale = -p._34;
+    p._11 *= (2.0f * maxTanX) / horizontalSpan;
+    p._22 *= (2.0f * maxTanY) / verticalSpan;
+    p._31 = clipWScale * (right + left) / horizontalSpan;
+    p._32 = clipWScale * (top + bottom) / verticalSpan;
+    camera.verticalFov = 2.0f * std::atan(clipWScale / p._22);
+    camera.aspect = p._22 / p._11;
+    return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f &&
+           std::isfinite(camera.verticalFov) && camera.verticalFov > 0.0f &&
+           std::isfinite(camera.aspect) && camera.aspect > 0.0f;
+}
+
 inline void StoreXyz(XMFLOAT4& target, FXMVECTOR value) noexcept {
     XMStoreFloat4(&target, XMVectorSetW(value, target.w));
 }

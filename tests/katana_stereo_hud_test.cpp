@@ -613,6 +613,34 @@ bool TestScreenEdgeVfxCameraAndOverheadConstantAngularSize() {
         };
     }
 
+    // Symmetric mode keeps authored 45 deg 16:9 projection intact (zero optical shift).
+    const auto builtSym = KatanaEyeCameras::BuildPreservingProjection(vfxCam, anchor, wideEyes, kUnitsPerMeter, true);
+    if (!builtSym) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection(symmetric) failed for views[1] VFX camera\n");
+        return false;
+    }
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        KatanaCameraBasis symOut = vfxCam;
+        if (!builtSym->Write(eye, symOut)) {
+            std::fprintf(stderr, "FAIL: BuildPreservingProjection(symmetric)::Write failed for eye %zu\n", eye);
+            return false;
+        }
+        XMFLOAT4X4 p{};
+        std::memcpy(&p, symOut.data() + 0xc0, sizeof(p));
+        float fov{};
+        float aspect{};
+        std::memcpy(&fov, symOut.data() + 0x148, sizeof(fov));
+        std::memcpy(&aspect, symOut.data() + 0x14c, sizeof(aspect));
+        if (!Near(p._11, origProj._11, 1.0e-5f) || !Near(p._22, origProj._22, 1.0e-5f) ||
+            !Near(p._31, 0.0f, 1.0e-5f) || !Near(p._32, 0.0f, 1.0e-5f) ||
+            !Near(fov, origFov, 1.0e-5f) || !Near(aspect, origAspect, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: BuildPreservingProjection(symmetric) altered authored projection on eye %zu\n", eye);
+            return false;
+        }
+    }
+
+    // Asymmetric mode (default) applies the crop-equivalent scale and optical-axis shift
+    // so screen-edge VFX align with each eye's asymmetric optical center.
     const auto built = KatanaEyeCameras::BuildPreservingProjection(vfxCam, anchor, wideEyes, kUnitsPerMeter);
     if (!built) {
         std::fprintf(stderr, "FAIL: BuildPreservingProjection failed for views[1] VFX camera\n");
@@ -626,14 +654,10 @@ bool TestScreenEdgeVfxCameraAndOverheadConstantAngularSize() {
         }
         XMFLOAT4X4 p{};
         std::memcpy(&p, outVfx[eye].data() + 0xc0, sizeof(p));
-        float fov{};
-        float aspect{};
-        std::memcpy(&fov, outVfx[eye].data() + 0x148, sizeof(fov));
-        std::memcpy(&aspect, outVfx[eye].data() + 0x14c, sizeof(aspect));
-        if (!Near(p._11, origProj._11, 1.0e-5f) || !Near(p._22, origProj._22, 1.0e-5f) ||
-            !Near(p._31, 0.0f, 1.0e-5f) || !Near(p._32, 0.0f, 1.0e-5f) ||
-            !Near(fov, origFov, 1.0e-5f) || !Near(aspect, origAspect, 1.0e-5f)) {
-            std::fprintf(stderr, "FAIL: BuildPreservingProjection altered authored projection on eye %zu\n", eye);
+        const XMFLOAT4X4 asymFull = MakeAsymmetricReverseDepthProj(wideEyes[eye].fov);
+        if (!Near(p._31, asymFull._31, 1.0e-5f) || !Near(p._32, asymFull._32, 1.0e-5f) ||
+            !(p._11 > origProj._11)) {
+            std::fprintf(stderr, "FAIL: BuildPreservingProjection(asymmetric) optical alignment mismatch on eye %zu\n", eye);
             return false;
         }
     }
