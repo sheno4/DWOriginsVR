@@ -42,6 +42,8 @@ std::atomic<std::uint64_t> statPackagesMissing{};
 std::uint64_t nextSceneEpoch{};
 PreparedStereoFastCache preparedFastCache{};
 HeadTrackingFastSnapshot trackingFastSnapshot{};
+SRWLOCK postBuildLightLock = SRWLOCK_INIT;
+KatanaPostBuildLightCameraCache postBuildLightCache{};
 
 void SeedCameraBanks(std::byte* package, std::size_t offset, const KatanaCameraPayload& previous) noexcept {
     // 0x18A25B0 and 0x189FE99 compensate for dropped simulation jobs via
@@ -268,6 +270,36 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
     }
 }
 
+void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
+                                std::span<const std::byte, 48> gameplayEyeAtUp) noexcept {
+    if (!view || !package) {
+        return;
+    }
+    AcquireSRWLockExclusive(&postBuildLightLock);
+    postBuildLightCache.RecordView(reinterpret_cast<std::uintptr_t>(view), package, isPrimaryEye, gameplayEyeAtUp);
+    ReleaseSRWLockExclusive(&postBuildLightLock);
+}
+
+bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
+    if (!view) {
+        return false;
+    }
+    AcquireSRWLockShared(&postBuildLightLock);
+    const bool found = postBuildLightCache.TryLookupView(view, outGameplayEyeAtUp);
+    ReleaseSRWLockShared(&postBuildLightLock);
+    return found;
+}
+
+bool TryClaimPostBuildLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept {
+    if (!view || !lightPayload) {
+        return true;
+    }
+    AcquireSRWLockExclusive(&postBuildLightLock);
+    const bool claimed = postBuildLightCache.TryClaimLightUpdate(view, lightPayload);
+    ReleaseSRWLockExclusive(&postBuildLightLock);
+    return claimed;
+}
+
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_unused]] bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept {
     bool publishedPair = false;
@@ -372,6 +404,9 @@ void FinishKatanaNativeFrame(bool clearTracking) noexcept {
         tracking.reset();
         trackingFastSnapshot.Clear();
         preparedFastCache.Clear();
+        AcquireSRWLockExclusive(&postBuildLightLock);
+        postBuildLightCache.Clear();
+        ReleaseSRWLockExclusive(&postBuildLightLock);
         // A menu or loading interval can retain both the scene address and
         // tracking origin. Seed the next pair from its own poses and let the
         // first claim notify DLSS once. A skipped job alone is not a cut.

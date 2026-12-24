@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 
 namespace dwvr {
 
@@ -275,6 +277,125 @@ private:
 
     std::array<Entry, Capacity> slots_{};
     std::size_t count_{};
+};
+
+// Cross-thread per-frame cache mapping constructed Katana View* pointers to
+// the original 2D gameplay camera's (eye, at, up) vectors and deduplicating
+// in-place directional-light rotations in PostBuild_1EA46F0 across stereo eyes.
+// Callers synchronize access with an external lock.
+class KatanaPostBuildLightCameraCache {
+public:
+    static constexpr std::size_t kEyeAtUpBytes = 48u;
+    static constexpr std::size_t kViewCapacity = 16u;
+    static constexpr std::size_t kLightCapacity = 32u;
+
+    void Clear() noexcept {
+        views_ = {};
+        lights_ = {};
+        nextView_ = 0u;
+        nextLight_ = 0u;
+    }
+
+    void RecordView(std::uintptr_t view, std::uintptr_t package, bool isPrimaryEye,
+                    std::span<const std::byte, kEyeAtUpBytes> gameplayEyeAtUp) noexcept {
+        if (!view || !package) {
+            return;
+        }
+        std::uint64_t generation = 0u;
+        if (isPrimaryEye) {
+            generation = ++nextGeneration_;
+            for (auto& light : lights_) {
+                if (light.package == package) {
+                    light = {};
+                }
+            }
+        } else {
+            for (const auto& entry : views_) {
+                if (entry.valid && entry.package == package && entry.generation > generation) {
+                    generation = entry.generation;
+                }
+            }
+            if (generation == 0u) {
+                generation = ++nextGeneration_;
+            }
+        }
+        ViewEntry record{};
+        record.view = view;
+        record.package = package;
+        record.generation = generation;
+        std::memcpy(record.gameplayEyeAtUp.data(), gameplayEyeAtUp.data(), kEyeAtUpBytes);
+        record.valid = true;
+        for (auto& entry : views_) {
+            if (entry.valid && entry.view == view) {
+                entry = record;
+                return;
+            }
+        }
+        views_[nextView_] = record;
+        nextView_ = (nextView_ + 1u) % kViewCapacity;
+    }
+
+    bool TryLookupView(std::uintptr_t view,
+                       std::array<std::byte, kEyeAtUpBytes>& outGameplayEyeAtUp) const noexcept {
+        if (!view) {
+            return false;
+        }
+        for (const auto& entry : views_) {
+            if (entry.valid && entry.view == view) {
+                outGameplayEyeAtUp = entry.gameplayEyeAtUp;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true if this directional light payload should be rotated now, or
+    // false if another eye in the same stereo (package, generation) already did.
+    bool TryClaimLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept {
+        if (!view || !lightPayload) {
+            return true;
+        }
+        const ViewEntry* matched = nullptr;
+        for (const auto& entry : views_) {
+            if (entry.valid && entry.view == view) {
+                matched = &entry;
+                break;
+            }
+        }
+        if (!matched) {
+            return true;
+        }
+        for (const auto& light : lights_) {
+            if (light.package == matched->package && light.generation == matched->generation &&
+                light.lightPayload == lightPayload) {
+                return false;
+            }
+        }
+        lights_[nextLight_] = LightEntry{matched->package, matched->generation, lightPayload};
+        nextLight_ = (nextLight_ + 1u) % kLightCapacity;
+        return true;
+    }
+
+private:
+    struct ViewEntry {
+        std::uintptr_t view{};
+        std::uintptr_t package{};
+        std::uint64_t generation{};
+        std::array<std::byte, kEyeAtUpBytes> gameplayEyeAtUp{};
+        bool valid{};
+    };
+
+    struct LightEntry {
+        std::uintptr_t package{};
+        std::uint64_t generation{};
+        std::uintptr_t lightPayload{};
+    };
+
+    std::array<ViewEntry, kViewCapacity> views_{};
+    std::array<LightEntry, kLightCapacity> lights_{};
+    std::size_t nextView_{};
+    std::size_t nextLight_{};
+    std::uint64_t nextGeneration_{};
 };
 
 }  // namespace dwvr

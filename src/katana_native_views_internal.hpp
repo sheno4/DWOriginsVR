@@ -64,6 +64,8 @@ struct Job {
     std::uint32_t cameraMask{};
     std::uint32_t historyWrites{};
     std::uint32_t cullMask{};
+    std::array<std::byte, 48> gameplayEyeAtUp{};
+    bool hasGameplayEyeAtUp{};
     bool hasPrimaryCamera{};
     bool cullEntered{};
     bool rightOwnerReady{};
@@ -134,6 +136,10 @@ bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes
                               std::uintptr_t* outScene = nullptr) noexcept;
 bool FirstRegistrationReport(RegistrationStage stage) noexcept;
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept;
+void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
+                                std::span<const std::byte, 48> gameplayEyeAtUp) noexcept;
+bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryClaimPostBuildLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept;
 std::span<const Site> GetKatanaSceneRegistrationSites() noexcept;
