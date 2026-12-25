@@ -2,11 +2,13 @@
 
 #include "katana_asymmetric_probe.hpp"
 #include "katana_right_slot.hpp"
+#include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -195,6 +197,7 @@ enum class Stage : std::uint32_t {
     OcclUpdateAllBinocularWidened,
     PostBuildLightCameraStabilized,
     PostBuildLightDeduped,
+    Flat2dAspectNormalized,
 };
 
 void LogUniqueView1Effect(std::uint32_t effectId, bool hudAligned) noexcept {
@@ -271,11 +274,13 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
     if (selectedScene.load(std::memory_order_acquire) != ctx.rcx) {
         return;
     }
-    AcquireSRWLockShared(&handoff);
-    if (tracking && tracking->scene == job.scene && TrackingClock::now() - tracking->sampledAt <= kMaxTrackingAge) {
-        job.request = tracking;
+    if (!IsKatanaFlat2dPresentation()) {
+        AcquireSRWLockShared(&handoff);
+        if (tracking && tracking->scene == job.scene && TrackingClock::now() - tracking->sampledAt <= kMaxTrackingAge) {
+            job.request = tracking;
+        }
+        ReleaseSRWLockShared(&handoff);
     }
-    ReleaseSRWLockShared(&handoff);
     if (FirstReport(Stage::RightOwnerAttempt)) {
         char message[144]{};
         std::snprintf(message, sizeof(message), "Katana view job matched the selected battle scene (active package=%p).",
@@ -457,11 +462,36 @@ void SkipRightGlobalSceneUpdate(SafetyHookContext& ctx) noexcept {
 }
 
 void PrepareView(SafetyHookContext& ctx) noexcept {
-    if (!job.request || ctx.r14 != job.request->scene || ctx.rsi == 0 ||
+    if (!ready.load(std::memory_order_acquire) || !ctx.r14 || ctx.rsi == 0 ||
         Read<std::uintptr_t>(ctx.r14 + kActivePackage) != ctx.rsi) {
         return;
     }
     const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
+    const bool stereoJob =
+        job.request && ctx.r14 == job.request->scene &&
+        (job.captureRequested || !IsKatanaFlat2dPresentation());
+    if (!stereoJob) {
+        // 2D flat-screen mode (Title, Briefing, Pause, Result, Camp/HomeCommand,
+        // Loading, Movie, stalled-stereo transitions): Katana builds mono 3D cameras
+        // with the portrait XR render extent (e.g. 3072x3264), which HdrOutput Mode=3
+        // then blits fullscreen onto the 16:9 desktop backbuffer. Normalize slot 0
+        // and slot 1 symmetric 3D cameras to 16:9 for exact 1:1 square proportions.
+        if (IsKatanaFlat2dPresentation() && (slot == 0 || slot == kKatanaEffectsLeftSlot)) {
+            const auto xr = GetKatanaXrRenderExtent();
+            if (xr.width != 0u && xr.height != 0u) {
+                const float xrAspect = static_cast<float>(xr.width) / static_cast<float>(xr.height);
+                constexpr float kFlat2dTargetAspect = 16.0f / 9.0f;
+                if (std::fabs(xrAspect - kFlat2dTargetAspect) > 0.02f) {
+                    auto* camera = reinterpret_cast<std::byte*>(ctx.rbp + 0xd0);
+                    if (NormalizeKatanaFlat2dAspect({camera, 0x162}, kFlat2dTargetAspect, xrAspect) &&
+                        FirstReport(Stage::Flat2dAspectNormalized)) {
+                        Log("Katana normalized 2D flat-screen 3D camera aspect from XR render target to 16:9.");
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (slot != 0 && (slot != kKatanaStereoRightSlot || !job.captureRequested)) {
         return;
     }

@@ -91,6 +91,7 @@ bool FirstHandoffReport(HandoffStage stage) noexcept {
 namespace native_views_detail {
 
 std::atomic<bool> ready{false};
+std::atomic<bool> flat2dPresentation{true};
 std::atomic<std::uintptr_t> selectedScene{};
 std::atomic<std::uintptr_t> inFlightStereoScene{};
 std::atomic<std::uintptr_t> inFlightStereoPackage{};
@@ -194,7 +195,7 @@ bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept {
 
 bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene) noexcept {
-    if (!ready.load(std::memory_order_acquire)) {
+    if (!ready.load(std::memory_order_acquire) || flat2dPresentation.load(std::memory_order_acquire)) {
         return false;
     }
     const auto activeScene = selectedScene.load(std::memory_order_acquire);
@@ -431,6 +432,14 @@ void FinishKatanaNativeFrame(bool clearTracking) noexcept {
         committedCameraHistory.Reset();
     }
     ReleaseSRWLockExclusive(&handoff);
+}
+
+void SetKatanaFlat2dPresentation(bool flat2d) noexcept {
+    flat2dPresentation.store(flat2d, std::memory_order_release);
+}
+
+bool IsKatanaFlat2dPresentation() noexcept {
+    return flat2dPresentation.load(std::memory_order_acquire);
 }
 
 std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager, const void* package) noexcept {

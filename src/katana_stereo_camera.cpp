@@ -111,6 +111,57 @@ bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept {
            farPlane >= 1000.0f && farPlane > nearPlane;
 }
 
+bool NormalizeKatanaFlat2dAspect(std::span<std::byte> camera, float targetAspect,
+                                 float expectedSourceAspect) noexcept {
+    if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        !std::isfinite(targetAspect) || targetAspect < 0.5f || targetAspect > 4.0f ||
+        !std::isfinite(expectedSourceAspect) || expectedSourceAspect < 0.0f) {
+        return false;
+    }
+
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields) ||
+        !(fields.nearPlane > 0.0f && fields.farPlane >= 500.0f && fields.farPlane > fields.nearPlane)) {
+        return false;
+    }
+    if (std::fabs(fields.projection._31) > 0.05f || std::fabs(fields.projection._32) > 0.05f) {
+        return false;
+    }
+
+    const float currentAspect = fields.projection._22 / fields.projection._11;
+    if (!std::isfinite(currentAspect) || currentAspect <= 0.1f || currentAspect > 10.0f) {
+        return false;
+    }
+    if (expectedSourceAspect > 0.0f && std::fabs(currentAspect - expectedSourceAspect) > 0.025f) {
+        return false;
+    }
+    if (std::fabs(currentAspect - targetAspect) <= 0.01f) {
+        return false;
+    }
+
+    fields.projection._11 = fields.projection._22 / targetAspect;
+    fields.aspect = targetAspect;
+    XMStoreFloat4x4(&fields.viewProjection,
+                    XMLoadFloat4x4(&fields.view) * XMLoadFloat4x4(&fields.projection));
+    if (!IsFinite(fields.projection) || !IsFinite(fields.viewProjection) ||
+        !std::isfinite(fields.aspect)) {
+        return false;
+    }
+
+    std::memcpy(bytes + offsetof(CameraFields, projection), &fields.projection,
+                sizeof(fields.projection) + sizeof(fields.viewProjection));
+    std::memcpy(bytes + offsetof(CameraFields, aspect), &fields.aspect, sizeof(fields.aspect));
+    // Clear view/proj dirty flags without wiping any intentional 2D cutscene roll at +0x150.
+    constexpr std::size_t kCameraDirtyFlagOffset = 0x160;
+    if (camera.size() >= kCameraDirtyFlagOffset + 2) {
+        camera[kCameraDirtyFlagOffset] = std::byte{0};
+        camera[kCameraDirtyFlagOffset + 1] = std::byte{0};
+    }
+    return true;
+}
+
 bool KatanaHeadTangents(const std::array<XrView, 2>& eyes, float fovPadding,
                         float& tanHalfX, float& tanHalfY) noexcept {
     if (!std::isfinite(fovPadding) || fovPadding < 1.0f || fovPadding > 3.0f) {

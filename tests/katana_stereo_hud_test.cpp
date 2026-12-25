@@ -1246,6 +1246,88 @@ bool TestMoraleHudAlignedView1Camera() {
     return true;
 }
 
+bool TestFlat2dAspectNormalization() {
+    // 1) Portrait XR render target (3072x3264 -> 0.9412) normalized to 16:9 for
+    //    2D flat-screen presentation produces exact 1:1 square pixels when blitted
+    //    fullscreen onto a 3840x2160 (16:9) desktop backbuffer / OpenXR 2D quad.
+    constexpr float kXrAspect = 3072.0f / 3264.0f;
+    constexpr float kTargetAspect = 16.0f / 9.0f;
+    const auto basePortrait = MakeNativeReverseDepthCamera(10.0f, 250000.0f, 55.0f, kXrAspect);
+    std::array<std::byte, 0x162> cam{};
+    std::memcpy(cam.data(), basePortrait.data(), basePortrait.size());
+    constexpr float kCutsceneRoll = 0.17f;
+    std::memcpy(cam.data() + 0x150, &kCutsceneRoll, sizeof(kCutsceneRoll));
+    cam[0x160] = std::byte{1};
+    cam[0x161] = std::byte{1};
+
+    if (!NormalizeKatanaFlat2dAspect(cam, kTargetAspect, kXrAspect)) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect rejected portrait XR camera\n");
+        return false;
+    }
+    XMFLOAT4X4 origProj{}, newProj{}, newVp{};
+    std::memcpy(&origProj, basePortrait.data() + 0xc0, sizeof(origProj));
+    std::memcpy(&newProj, cam.data() + 0xc0, sizeof(newProj));
+    std::memcpy(&newVp, cam.data() + 0x100, sizeof(newVp));
+    float newAspect{};
+    float keptRoll{};
+    std::memcpy(&newAspect, cam.data() + 0x14c, sizeof(newAspect));
+    std::memcpy(&keptRoll, cam.data() + 0x150, sizeof(keptRoll));
+    if (!Near(newProj._22, origProj._22, 1.0e-5f) ||
+        !Near(newProj._11, origProj._22 / kTargetAspect, 1.0e-5f) ||
+        !Near(newAspect, kTargetAspect, 1.0e-5f) ||
+        !Near(keptRoll, kCutsceneRoll, 1.0e-6f) ||
+        cam[0x160] != std::byte{0} || cam[0x161] != std::byte{0}) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect matrix/aspect/flag mismatch\n");
+        return false;
+    }
+    // Project a 1:1 world square (200x200 units at z=-1000) and verify 1:1 pixels on 3840x2160.
+    const std::span<const std::byte, 64> vpSpan{cam.data() + 0x100, 64};
+    float nx0{}, ny0{}, nx1{}, ny1{};
+    if (!ProjectKatanaWorldToNdc({0.0f, 0.0f, -1000.0f}, vpSpan, nx0, ny0) ||
+        !ProjectKatanaWorldToNdc({100.0f, 100.0f, -1000.0f}, vpSpan, nx1, ny1)) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect projection failed\n");
+        return false;
+    }
+    const float pxW = (nx1 - nx0) * (3840.0f * 0.5f);
+    const float pxH = (ny1 - ny0) * (2160.0f * 0.5f);
+    if (!Near(pxW, pxH, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: Normalized 2D flat-screen square stretched (%g vs %g px)\n", pxW, pxH);
+        return false;
+    }
+
+    // 2) Second call is a clean no-op (already 16:9).
+    if (NormalizeKatanaFlat2dAspect(cam, kTargetAspect, kXrAspect) ||
+        NormalizeKatanaFlat2dAspect(cam, kTargetAspect, 0.0f)) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect modified an already-16:9 camera\n");
+        return false;
+    }
+
+    // 3) Rejects unrelated 1:1 square sub-RT camera when expectedSourceAspect is portrait XR,
+    //    and rejects asymmetric VR eye projections.
+    auto squareSubRt = MakeNativeReverseDepthCamera(10.0f, 10000.0f, 60.0f, 1.0f);
+    if (NormalizeKatanaFlat2dAspect(squareSubRt, kTargetAspect, kXrAspect)) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect modified unrelated 1:1 sub-RT camera\n");
+        return false;
+    }
+    auto asymEye = basePortrait;
+    XMFLOAT4X4 asymProj{};
+    std::memcpy(&asymProj, asymEye.data() + 0xc0, sizeof(asymProj));
+    asymProj._31 = 0.14f;
+    std::memcpy(asymEye.data() + 0xc0, &asymProj, sizeof(asymProj));
+    if (NormalizeKatanaFlat2dAspect(asymEye, kTargetAspect, kXrAspect)) {
+        std::fprintf(stderr, "FAIL: NormalizeKatanaFlat2dAspect modified asymmetric VR camera\n");
+        return false;
+    }
+
+    // 4) In-game curved HUD must remain untouched at exact 4:3 (3.36m x 2.52m).
+    const CurvedHudParams hudDefaults{};
+    if (!Near(hudDefaults.arcWidthMeters / hudDefaults.heightMeters, 4.0f / 3.0f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: In-game curved HUD default aspect changed from 4:3\n");
+        return false;
+    }
+    return true;
+}
+
 
 }  // namespace
 
@@ -1255,6 +1337,7 @@ int main() {
     if (!TestScreenEdgeVfxCameraAndOverheadConstantAngularSize()) { std::fprintf(stderr, "FAIL: TestScreenEdgeVfxCameraAndOverheadConstantAngularSize\n"); return 1; }
     if (!TestLockOnAndLtWorldSpaceUi()) { std::fprintf(stderr, "FAIL: TestLockOnAndLtWorldSpaceUi\n"); return 1; }
     if (!TestMoraleHudAlignedView1Camera()) { std::fprintf(stderr, "FAIL: TestMoraleHudAlignedView1Camera\n"); return 1; }
+    if (!TestFlat2dAspectNormalization()) { std::fprintf(stderr, "FAIL: TestFlat2dAspectNormalization\n"); return 1; }
     std::printf("katana_stereo_hud_test: all assertions passed\n");
     return 0;
 }

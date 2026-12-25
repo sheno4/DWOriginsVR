@@ -40,6 +40,83 @@ bool IsKatanaUiCanvas(std::span<const std::byte, 64> vpBytes) noexcept {
     return IsValidKatanaUiViewProj(vp);
 }
 
+float ComputeKatanaPlanAOverheadTiltRad(float elevationRad) noexcept {
+    if (!std::isfinite(elevationRad)) {
+        return 0.0f;
+    }
+    constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+    constexpr float kStartRad = kKatanaOverheadTiltStartDeg * kDegToRad;
+    constexpr float kFullRad = kKatanaOverheadTiltFullDeg * kDegToRad;
+    constexpr float kMaxTiltRad = kKatanaOverheadMaxTiltDeg * kDegToRad;
+    if (elevationRad <= kStartRad) {
+        return 0.0f;
+    }
+    if (elevationRad >= kFullRad) {
+        return kMaxTiltRad;
+    }
+    const float t = (elevationRad - kStartRad) / (kFullRad - kStartRad);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return kMaxTiltRad * smooth;
+}
+
+const KatanaOverheadAnchor* KatanaUnownedSortZAnchorCache::ResolveOrCreate(
+    float sortZ, float ndcX, float ndcY, float depth,
+    std::span<const std::byte, 64> headToWorldBytes, float tanX, float tanY) noexcept {
+    if (!std::isfinite(sortZ) || !std::isfinite(ndcX) || !std::isfinite(ndcY) ||
+        !std::isfinite(depth) || depth <= 0.0f ||
+        !std::isfinite(tanX) || tanX <= 0.0f || !std::isfinite(tanY) || tanY <= 0.0f) {
+        return nullptr;
+    }
+    std::size_t bestIndex = kCapacity;
+    float bestDistSq = 1.0e30f;
+    for (std::size_t i = 0; i < count_; ++i) {
+        const auto& entry = entries_[i];
+        if (!entry.sortZ || std::fabs(*entry.sortZ - sortZ) > kSortZTolerance) {
+            continue;
+        }
+        const float dx = ndcX - entry.x;
+        const float dy = ndcY - entry.y;
+        if (std::fabs(dx) > kMaxNdcDeltaX || std::fabs(dy) > kMaxNdcDeltaY) {
+            continue;
+        }
+        const float distSq = dx * dx + dy * dy;
+        if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < count_) {
+        return &entries_[bestIndex];
+    }
+    if (count_ >= kCapacity) {
+        return nullptr;
+    }
+    XMFLOAT4X4 h{};
+    std::memcpy(&h, headToWorldBytes.data(), sizeof(h));
+    const XMMATRIX head = XMLoadFloat4x4(&h);
+    if (!IsRigid(h, head)) {
+        return nullptr;
+    }
+    // Reconstruct the exact 3D world point that projected to (ndcX, ndcY) at
+    // forward depth under the head-tracked W2S camera:
+    //   P_world = headPos + depth * (ndcX*tanX*headRight + ndcY*tanY*headUp - headBack).
+    const XMVECTOR rayOffset = XMVectorAdd(
+        XMVectorAdd(XMVectorScale(head.r[0], ndcX * tanX * depth),
+                    XMVectorScale(head.r[1], ndcY * tanY * depth)),
+        XMVectorScale(head.r[2], -depth));
+    const XMVECTOR worldVec = XMVectorAdd(head.r[3], rayOffset);
+    XMFLOAT3 worldF{};
+    XMStoreFloat3(&worldF, worldVec);
+    if (!std::isfinite(worldF.x) || !std::isfinite(worldF.y) || !std::isfinite(worldF.z)) {
+        return nullptr;
+    }
+    auto& slot = entries_[count_++];
+    slot = KatanaOverheadAnchor{
+        ndcX, ndcY, depth, sortZ, {worldF.x, worldF.y, worldF.z}, false, false, {},
+    };
+    return &slot;
+}
+
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<const std::byte, 64> anchorViewBytes,
                                     std::span<const std::byte, 64> headToWorldBytes,
@@ -649,11 +726,22 @@ bool BuildKatanaOverheadRayElement(std::span<const std::byte, 64> elem,
         const auto toHead = XMVectorSubtract(head.r[3], pivot);
         const float distance = XMVectorGetX(XMVector3Length(toHead));
         if (!(distance > 1.e-4f && XMVectorGetX(XMVector3Dot(toHead, head.r[2])) > 0)) return false;
-        const auto back = XMVector3Normalize(toHead);
-        const auto horizontal = XMVector3Cross(XMVectorSet(0, 1, 0, 0), back);
-        if (XMVectorGetX(XMVector3LengthSq(horizontal)) >= 1.e-6f) {
-            right = XMVector3Normalize(horizontal);
-            up = XMVector3Normalize(XMVector3Cross(back, right));
+        const float hx = XMVectorGetX(toHead);
+        const float hy = XMVectorGetY(toHead);
+        const float hz = XMVectorGetZ(toHead);
+        const float horizDist = std::hypot(hx, hz);
+        if (std::isfinite(horizDist) && horizDist >= 1.e-3f * distance) {
+            // Plan-A world-locked axes: rotate strictly around world +Y to face the
+            // viewer's horizontal position (0% HMD yaw/pitch/roll coupling). Keep
+            // up == (0, 1, 0) strictly vertical for all battlefield elevations <= 30 deg
+            // (so vertical objective beacons never lean toward the camera), and apply a
+            // smooth world-space 22 deg cap only at steep top-down World Map angles.
+            const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+            const XMVECTOR backHoriz = XMVectorSet(hx / horizDist, 0.0f, hz / horizDist, 0.0f);
+            right = XMVector3Normalize(XMVector3Cross(worldUp, backHoriz));
+            const float tiltRad = ComputeKatanaPlanAOverheadTiltRad(std::atan2(hy, horizDist));
+            up = XMVectorSubtract(XMVectorScale(worldUp, std::cos(tiltRad)),
+                                  XMVectorScale(backHoriz, std::sin(tiltRad)));
         } else {
             UprightOverheadAxes(head, right, up);
         }

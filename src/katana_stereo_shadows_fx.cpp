@@ -1,7 +1,9 @@
 #include "katana_stereo_state.hpp"
 
 #include "katana_eye_adaptation_parity.hpp"
+#include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
+#include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "stereo_perf.hpp"
 #include "vr_launch_mode.hpp"
@@ -428,8 +430,34 @@ void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
 
 void FixApplyAspect(SafetyHookContext& ctx) noexcept {
     const auto& work = recording;
-    if (!work.pair || work.applyEyes == 0 || !ctx.rbp ||
-        ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
+    constexpr float kSixteenByNine = 16.0f / 9.0f;
+    if (!ctx.rbp) {
+        return;
+    }
+    if (!work.pair) {
+        if (!IsKatanaFlat2dPresentation()) {
+            return;
+        }
+        const auto xr = GetKatanaXrRenderExtent();
+        if (xr.width == 0u || xr.height == 0u) {
+            return;
+        }
+        const auto rtWidth = ReadAt<std::uint32_t>(ctx.rbp + 0x1f88);
+        const auto rtHeight = ReadAt<std::uint32_t>(ctx.rbp + 0x1f8c);
+        if (rtWidth != xr.width || rtHeight != xr.height) {
+            return;
+        }
+        const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
+        if (std::fabs(rtAspect - kSixteenByNine) <= 0.02f) {
+            return;
+        }
+        const float current = ReadAt<float>(ctx.rbp - 0x0c);
+        if (std::fabs(current - rtAspect) <= 1.0e-4f) {
+            std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x0c), &kSixteenByNine, sizeof(kSixteenByNine));
+        }
+        return;
+    }
+    if (work.applyEyes == 0 || ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
         return;
     }
     const auto aspect = ActiveStereoEyeAspect();
@@ -442,7 +470,6 @@ void FixApplyAspect(SafetyHookContext& ctx) noexcept {
         return;
     }
     const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
-    constexpr float kSixteenByNine = 16.0f / 9.0f;
     const float current = ReadAt<float>(ctx.rbp - 0x0c);
     // Replace both RT_w/RT_h and hardcoded 16:9 viewport-aspect modes with the
     // true VR eye aspect, leaving constant modes (1.0f / 3.333f) intact.

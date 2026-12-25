@@ -417,6 +417,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
     const auto now = Clock::now();
     const auto presentation = InspectKatanaPresentationState(game_);
     if (!stereoReady_ || !nativeScene_ || presentation.UseMenuQuad()) {
+        SetKatanaFlat2dPresentation(true);
         lastValidHud_ = {};
         consecutiveMissedStereo_ = 0;
         stereoWarmup_ = true;
@@ -459,6 +460,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
             ready->frame.trackingOrigin == frame->trackingOrigin;
         if (usableReady && xr.PrepareStereoSubmission()) {
             if (SubmitReadyStereoFrame(*frame, *ready, queue, xr, anchor)) {
+                SetKatanaFlat2dPresentation(false);
                 stereoWarmup_ = false;
                 consecutiveMissedStereo_ = 0;
                 lastStereoReadyAt_ = now;
@@ -485,6 +487,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
             return;
         }
         if (ready) {
+            SetKatanaFlat2dPresentation(false);
             consecutiveMissedStereo_ = 0;
             lastStereoReadyAt_ = now;
             SubmitReadyStereoFrame(*nativeFrame_, *ready, queue, xr, anchor);
@@ -517,6 +520,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
                 }
                 const auto frame = *nativeFrame_;
                 nativeFrame_.reset();
+                SetKatanaFlat2dPresentation(true);
                 lastValidHud_ = {};
                 stereoWarmup_ = true;
                 PresentMenuFrame(frame, backbuffer, xr, anchor, anchorOrigin, presentation);
@@ -532,6 +536,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
 }
 
 void NativeStereoCoordinator::CancelCapture() noexcept {
+    SetKatanaFlat2dPresentation(true);
     NotifyKatanaAsymmetricProbeSceneReset();
     stereoActive_ = false;
     stereoWarmup_ = true;

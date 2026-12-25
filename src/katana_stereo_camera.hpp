@@ -153,6 +153,15 @@ bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
 // world-map, or close-up/cutscene perspective camera (rather than 2D UI).
 bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept;
 
+// Normalizes a symmetric reverse-depth 3D perspective camera (Title, Menus,
+// Briefing, Pause, Camp, Cutscene/Loading 2D backdrop) from a non-16:9 XR
+// render-target aspect (e.g. portrait 3072x3264) back to targetAspect (16:9)
+// so fullscreen HdrOutput blits onto the 16:9 desktop backbuffer / OpenXR 2D
+// quad with exact 1:1 square proportions and zero buffer reallocation.
+bool NormalizeKatanaFlat2dAspect(std::span<std::byte> camera,
+                                 float targetAspect = 16.0f / 9.0f,
+                                 float expectedSourceAspect = 0.0f) noexcept;
+
 // Updates a visual culling camera copy to follow the cyclopean VR head pose
 // with a conservative wide symmetric union FOV covering both eyes.
 bool ApplyKatanaHeadCullingCamera(std::span<std::byte> camera, const XrPosef& anchor,

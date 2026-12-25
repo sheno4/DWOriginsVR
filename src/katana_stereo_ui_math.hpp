@@ -29,6 +29,18 @@ inline constexpr float kKatanaOverheadTanHalfY = 0.42f;
 inline constexpr float kKatanaOverheadCanvasAspect = 16.0f / 9.0f;
 inline constexpr float kOverheadFallbackDistanceMeters = 2.5f;
 
+// Plan-A upright overhead billboard tilt schedule:
+// - elevation <= 30 deg (battlefield units & vertical objective beacons):
+//   tilt == 0 deg -> strictly vertical up == (0, 1, 0), never leaning toward the viewer.
+// - elevation >= 45 deg (steep top-down World Map):
+//   fixed world-space tilt == 22 deg -> readable without HMD pitch/roll wobble.
+// - 30 deg < elevation < 45 deg: smooth C1 Hermite transition.
+inline constexpr float kKatanaOverheadTiltStartDeg = 30.0f;
+inline constexpr float kKatanaOverheadTiltFullDeg = 45.0f;
+inline constexpr float kKatanaOverheadMaxTiltDeg = 22.0f;
+
+float ComputeKatanaPlanAOverheadTiltRad(float elevationRad) noexcept;
+
 
 bool IsKatanaUiCanvas(std::span<const std::byte, 64> vpBytes) noexcept;
 
@@ -123,6 +135,30 @@ struct KatanaUiDepthMap {
 KatanaOverheadPlacement ResolveKatanaOverheadDepth(std::span<const KatanaOverheadAnchor> markers,
                                                    float x, float y, float sortZ, float fallback,
                                                    const KatanaUiDepthMap& map = {}) noexcept;
+
+// Per-frame synthetic world-anchor cache for unowned #328 elements whose true
+// forward depth was decoded from SSL sortZ (e.g. World Map town/unit icons and
+// unowned battlefield objective beacons). Reconstructs the exact world position
+// from (x, y, depth, headToWorld, tanX, tanY) and shares one anchor per
+// (sortZ, spatial cluster) across all sub-parts and across both VR eyes so every
+// icon, label, and beacon renders with rock-steady Plan-A world-locked axes.
+class KatanaUnownedSortZAnchorCache {
+public:
+    static constexpr std::size_t kCapacity = 128;
+    static constexpr float kSortZTolerance = 0.003f;
+    static constexpr float kMaxNdcDeltaX = 0.14f;
+    static constexpr float kMaxNdcDeltaY = 0.20f;
+
+    void Clear() noexcept { count_ = 0; }
+    std::size_t Count() const noexcept { return count_; }
+    const KatanaOverheadAnchor* ResolveOrCreate(float sortZ, float ndcX, float ndcY, float depth,
+                                                std::span<const std::byte, 64> headToWorldBytes,
+                                                float tanX, float tanY) noexcept;
+
+private:
+    std::array<KatanaOverheadAnchor, kCapacity> entries_{};
+    std::size_t count_{};
+};
 
 // Project the complete native element through one layout plane. Unowned
 // parts retain the native NDC of every vertex, independent of draw order.

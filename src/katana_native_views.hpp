@@ -55,6 +55,11 @@ bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor,
 bool HasPendingKatanaNativeViews() noexcept;
 // Keep the last optical pose across game frames between OpenXR captures.
 void FinishKatanaNativeFrame(bool clearTracking) noexcept;
+// Marks whether the OpenXR presentation layer is currently showing the 2D flat-screen
+// desktop quad (menus, Title, Loading, Movie, stalled-stereo 2D transitions) rather
+// than live 3D stereo eyes.
+void SetKatanaFlat2dPresentation(bool flat2d) noexcept;
+bool IsKatanaFlat2dPresentation() noexcept;
 
 // Call while the main native graph is consuming this exact live package.
 // A returned identity is one completed native camera job, not a game tick.
