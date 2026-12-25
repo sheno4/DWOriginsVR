@@ -175,11 +175,11 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 - **`OldEffect` 模块内所有读取 `CameraFields.aspect (+0x13C)` 的位置（全模块 0x2400000..0x24A5000 仅 2 处）**：
   1. `0x246A7CA`（`OldEffect::SetCamera`，已 Hook）
   2. `0x24166C7`（`OldEffectFrustum 0x2416590`，共 **10 处调用者**：`0x24066FC`、`0x240741A`、`0x240752A`、`0x24076A1`、`0x2407851`、`0x240CD86`、`0x240E71E`、`0x240E84E`、`0x240E9E0`、`0x240EB80`）。该函数从 `rbx`（`CameraFields*`）读 `vfov (+0x138)` 与 `aspect (+0x13C)` 计算 `xmm8 = tan(vfov/2)`、`xmm6 = |aspect| * xmm8`，忽略 `P._31/_32`；在 `0x24166F1` 由 `WidenOldEffectFrustum` 扩宽至 `ComputeKatanaAsymmetricMaxTan`。
-- **View 1 已知 Effect ID（通过 `EffectManager::SubmitEffects 0x42B57C` 记录）**：
-  - `0x1B77`：冬雪场景屏幕边缘冰霜特效（`hudAligned=0`，头显前景 View 1）
-  - `0x280` / `0x281`：士气上升 / 下降特效（`hudAligned=1`，路由到世界锁定 4:3 弧面 HUD 右下角）
-  - `0x2CC` / `0x2CD` / `0x2DB`：骑马/冲刺速度线（`hudAligned=0`）
-  - `0x1F40` / `0x1F41`：战场前景特效（`hudAligned=0`）
+- **View 1 已知 Effect ID（通过 `EffectManager::SubmitEffects 0x42B57C` 记录，现已统一经 `BuildHudAligned` 路由至世界锁定 4:3 弧面 HUD）**：
+  - `0x1B77`：冬雪场景屏幕边缘冰霜特效（居中 `(0.5, 0.5)` 对齐 4:3 弧面 HUD）
+  - `0x280` / `0x281`：士气上升 / 下降特效（单独触发时右下角 `(0.85, 0.85)` 精确贴合士气条；与全屏边缘特效并发时维持居中 `(0.5, 0.5)` 避免边框跳动）
+  - `0x2CC` / `0x2CD` / `0x2DB`：骑马/冲刺速度线（居中 `(0.5, 0.5)` 对齐 4:3 弧面 HUD）
+  - `0x1F40` / `0x1F41`：战场前景/眩晕状态边缘特效（居中 `(0.5, 0.5)` 对齐 4:3 弧面 HUD）
 
 ### 3.4 `#319 Apply` 与 `Composite2` 逆向档案
 

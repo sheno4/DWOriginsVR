@@ -1169,6 +1169,80 @@ bool TestMoraleHudAlignedView1Camera() {
         std::fprintf(stderr, "FAIL: BuildHudAligned accepted out-of-range refU\n");
         return false;
     }
+
+    // 2) Verify SelectKatanaView1HudEffectsLayout and centered (0.5, 0.5) full-edge
+    //    View 1 HUD alignment (frost 0x1B77, dizzy/status borders, speed lines).
+    const auto soloMorale = SelectKatanaView1HudEffectsLayout(true, false);
+    const auto edgeOnly = SelectKatanaView1HudEffectsLayout(false, true);
+    const auto mixedMoraleEdge = SelectKatanaView1HudEffectsLayout(true, true);
+    const auto idleLayout = SelectKatanaView1HudEffectsLayout(false, false);
+    if (!Near(soloMorale.refU, 0.85f) || !Near(soloMorale.refV, 0.85f) ||
+        !Near(edgeOnly.refU, 0.5f) || !Near(edgeOnly.refV, 0.5f) ||
+        !Near(mixedMoraleEdge.refU, 0.5f) || !Near(mixedMoraleEdge.refV, 0.5f) ||
+        !Near(idleLayout.refU, 0.5f) || !Near(idleLayout.refV, 0.5f)) {
+        std::fprintf(stderr, "FAIL: SelectKatanaView1HudEffectsLayout returned unexpected anchor\n");
+        return false;
+    }
+
+    for (const auto& hc : headCases) {
+        const auto headQ = XMQuaternionNormalize(
+            XMQuaternionRotationRollPitchYaw(hc.pitchDeg * kDeg, hc.yawDeg * kDeg, hc.rollDeg * kDeg));
+        XMFLOAT4 hq{};
+        XMStoreFloat4(&hq, headQ);
+        const XrQuaternionf headOri{hq.x, hq.y, hq.z, hq.w};
+        const auto eyeRightVec = XMVector3Rotate(XMVectorSet(0.032f, 0.0f, 0.0f, 0.0f), headQ);
+        XMFLOAT3 er{};
+        XMStoreFloat3(&er, eyeRightVec);
+        const XrVector3f headPos{0.40f, 1.62f, -0.10f};
+        const std::array<XrView, 2> eyes{{
+            {XR_TYPE_VIEW, nullptr, {headOri, {headPos.x - er.x, headPos.y - er.y, headPos.z - er.z}},
+             {-50.0f * kDeg, 42.0f * kDeg, 46.0f * kDeg, -48.0f * kDeg}},
+            {XR_TYPE_VIEW, nullptr, {headOri, {headPos.x + er.x, headPos.y + er.y, headPos.z + er.z}},
+             {-42.0f * kDeg, 50.0f * kDeg, 46.0f * kDeg, -48.0f * kDeg}},
+        }};
+        const auto centeredCams = KatanaEyeCameras::BuildHudAligned(
+            nativeView1, anchor, eyes, kUnitsPerMeter, edgeOnly);
+        if (!centeredCams) {
+            std::fprintf(stderr, "FAIL: centered BuildHudAligned failed for %s\n", hc.label);
+            return false;
+        }
+        std::array<float, 2> centerXrNdcX{};
+        std::array<float, 2> centerHudNdcX{};
+        for (std::uint32_t eyeIdx = 0; eyeIdx < 2; ++eyeIdx) {
+            auto eyeCam = nativeView1;
+            if (!centeredCams->Write(eyeIdx, eyeCam)) {
+                return false;
+            }
+            CurvedHudConstants hudConst{};
+            std::array<float, 3> hudWorld{};
+            std::array<float, 3> hudNdc{};
+            if (!BuildCurvedHudConstants(anchor, eyes, eyeIdx, hudParams, true, true, hudConst) ||
+                !EvaluateCurvedHudPoint(hudConst, 0.5f, 0.5f, hudWorld, hudNdc)) {
+                return false;
+            }
+            const std::span<const std::byte, 64> eyeVp{eyeCam.data() + 0x100, 64};
+            for (const float zAsset : kAssetDepths) {
+                const XMVECTOR pWorld = XMVector4Transform(XMVectorSet(0.0f, 0.0f, -zAsset, 1.0f),
+                                                           nativeCamToWorld);
+                XMFLOAT3 pw{};
+                XMStoreFloat3(&pw, pWorld);
+                float xrNdcX{}, xrNdcY{};
+                if (!ProjectKatanaWorldToNdc({pw.x, pw.y, pw.z}, eyeVp, xrNdcX, xrNdcY) ||
+                    !Near(xrNdcX, hudNdc[0], 1.0e-3f) || !Near(xrNdcY, hudNdc[1], 1.0e-3f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: centered View1 %s eye %u z=%g NDC (%g,%g) != HUD center (%g,%g)\n",
+                                 hc.label, eyeIdx, zAsset, xrNdcX, xrNdcY, hudNdc[0], hudNdc[1]);
+                    return false;
+                }
+                centerXrNdcX[eyeIdx] = xrNdcX;
+                centerHudNdcX[eyeIdx] = hudNdc[0];
+            }
+        }
+        if (!Near(centerXrNdcX[0] - centerXrNdcX[1], centerHudNdcX[0] - centerHudNdcX[1], 1.0e-3f)) {
+            std::fprintf(stderr, "FAIL: centered View1 %s stereo disparity mismatch vs HUD\n", hc.label);
+            return false;
+        }
+    }
     return true;
 }
 

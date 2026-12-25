@@ -64,10 +64,28 @@ constexpr bool IsKatanaMoraleHudEffectId(std::uint32_t effectId) noexcept {
     return effectId == 0x280u || effectId == 0x281u;
 }
 
-// Returns true while a recently submitted morale HUD effect is within its active window.
+// Returns true while a recently submitted View 1 HUD effect is within its active window.
 constexpr bool IsKatanaMoraleHudEffectActive(std::uint64_t nowMs, std::uint64_t lastSeenMs,
                                              std::uint64_t graceMs = 150u) noexcept {
     return lastSeenMs != 0u && nowMs >= lastSeenMs && (nowMs - lastSeenMs) <= graceMs;
+}
+
+// Selects the curved-HUD alignment anchor for View 1 (#322 OldEffect) effects:
+// - When morale-change VFX (0x280/0x281) is active on its own, aligns to the
+//   bottom-right morale corner (0.85, 0.85).
+// - Otherwise (screen-edge frost 0x1B77, dizzy/status borders, speed lines
+//   0x2CC/0x2CD/0x2DB, foreground battle VFX 0x1F40/0x1F41, or concurrent
+//   morale + border VFX), aligns symmetrically to the curved HUD center
+//   (0.50, 0.50) so full-border effects sit on the world-locked 4:3 curved HUD
+//   and never jump vertically when morale triggers concurrently.
+constexpr KatanaHudEffectsLayout SelectKatanaView1HudEffectsLayout(
+    bool moraleActive, bool nonMoraleEdgeActive) noexcept {
+    KatanaHudEffectsLayout layout{};
+    if (!moraleActive || nonMoraleEdgeActive) {
+        layout.refU = 0.5f;
+        layout.refV = 0.5f;
+    }
+    return layout;
 }
 
 class KatanaEyeCameras {

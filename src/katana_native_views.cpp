@@ -163,6 +163,7 @@ struct PrimaryCameraClone {
 
 std::atomic<std::uint32_t> reportedStages{};
 std::atomic<std::uint64_t> moraleHudEffectLastTickMs{};
+std::atomic<std::uint64_t> edgeHudEffectLastTickMs{};
 constexpr std::uint32_t kEmptyEffectLogSlot = 0xffffffffu;
 std::array<std::atomic<std::uint32_t>, 16> loggedView1EffectIds{
     kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
@@ -188,6 +189,7 @@ enum class Stage : std::uint32_t {
     RightPostBuildViewParamSynced,
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
+    EdgeHudEffectAligned,
     BinocularCullFrustumWidened,
     BinocularEffectsFrustumWidened,
     OcclUpdateAllBinocularWidened,
@@ -224,11 +226,13 @@ void ObserveEffectViewSubmit(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto effectId = Read<std::uint32_t>(ctx.rsi + kEffectInstanceIdOffset);
-    const bool hudAligned = IsKatanaMoraleHudEffectId(effectId);
-    if (hudAligned) {
-        moraleHudEffectLastTickMs.store(GetTickCount64(), std::memory_order_release);
+    const auto nowMs = GetTickCount64();
+    if (IsKatanaMoraleHudEffectId(effectId)) {
+        moraleHudEffectLastTickMs.store(nowMs, std::memory_order_release);
+    } else {
+        edgeHudEffectLastTickMs.store(nowMs, std::memory_order_release);
     }
-    LogUniqueView1Effect(effectId, hudAligned);
+    LogUniqueView1Effect(effectId, true);
 }
 
 bool FirstReport(Stage stage) noexcept {
@@ -397,23 +401,29 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
     const auto& frame = job.request->frame;
     if (slot == kKatanaEffectsLeftSlot) {
         const auto nowMs = GetTickCount64();
-        const auto lastMoraleMs = moraleHudEffectLastTickMs.load(std::memory_order_acquire);
-        if (IsKatanaMoraleHudEffectActive(nowMs, lastMoraleMs)) {
-            // Morale-change VFX (0x280/0x281) live on View 1 and belong on the
-            // bottom-right corner of the world-locked 4:3 curved HUD rather than
-            // head-locked in front of the player's eyes.
-            job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
-                camera, job.request->anchor, frame.views, kUnitsPerMeter, {},
-                frame.symmetricProjection);
-            if (job.effectsCameras && FirstReport(Stage::MoraleHudEffectAligned)) {
-                Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
+        const bool moraleActive = IsKatanaMoraleHudEffectActive(
+            nowMs, moraleHudEffectLastTickMs.load(std::memory_order_acquire));
+        const bool edgeActive = IsKatanaMoraleHudEffectActive(
+            nowMs, edgeHudEffectLastTickMs.load(std::memory_order_acquire));
+        const auto layout = SelectKatanaView1HudEffectsLayout(moraleActive, edgeActive);
+        // Route ALL View 1 (#322 OldEffect) screen-edge VFX (winter frost 0x1B77,
+        // dizzy/status borders, speed lines 0x2CC/0x2CD/0x2DB, foreground VFX
+        // 0x1F40/0x1F41, and morale 0x280/0x281) onto the world-locked 4:3 curved
+        // HUD instead of head-locked eye space.
+        job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
+            camera, job.request->anchor, frame.views, kUnitsPerMeter, layout,
+            frame.symmetricProjection);
+        if (job.effectsCameras) {
+            if (moraleActive && !edgeActive) {
+                if (FirstReport(Stage::MoraleHudEffectAligned)) {
+                    Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
+                }
+            } else if (FirstReport(Stage::EdgeHudEffectAligned)) {
+                Log("Katana aligned View 1 screen-edge VFX onto the world-locked 4:3 curved HUD (centered).");
             }
         }
         if (!job.effectsCameras) {
-            // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
-            // fixed 56.1 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
-            // authored framing while applying the crop-equivalent asymmetric scale/offset
-            // in asymmetric mode so edge speed lines stay centered on each eye's optical axis.
+            // Defensive fallback if anchor orientation is temporarily invalid.
             job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
                 camera, frame.head, frame.views, kUnitsPerMeter, frame.symmetricProjection);
         }
