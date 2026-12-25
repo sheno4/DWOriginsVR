@@ -308,4 +308,62 @@ struct StereoDirectionalShadowSwap {
     }
 };
 
+// Swaps Right Eye's world-space local-light list pointers on View
+// (+0x3C78 point list, +0x3C80 spot list, +0x3D50 shadow-caster linked list,
+// +0x3D58 special/volumetric linked list) to point to Left Eye's binocular-culled
+// lists while Right Eye executes its render graph, then restores Right's original
+// pointers on LeaveWrapper before any view destruction.
+inline constexpr std::size_t kViewPointLightListOffset = 0x3c78;
+inline constexpr std::size_t kViewSpotLightListOffset = 0x3c80;
+inline constexpr std::size_t kViewShadowLightListOffset = 0x3d50;
+inline constexpr std::size_t kViewSpecialLightListOffset = 0x3d58;
+
+struct StereoLocalLightListSwap {
+    void* rightView{};
+    std::array<const void*, 4> saved{};
+    bool active{};
+
+    static constexpr std::array<std::size_t, 4> kOffsets{
+        kViewPointLightListOffset,
+        kViewSpotLightListOffset,
+        kViewShadowLightListOffset,
+        kViewSpecialLightListOffset,
+    };
+
+    bool Activate(const void* leftView, void* candidateRightView) noexcept {
+        Restore();
+        if (!leftView || !candidateRightView || leftView == candidateRightView) {
+            return false;
+        }
+        const auto* leftBytes = static_cast<const std::byte*>(leftView);
+        std::array<const void*, 4> leftPtrs{};
+        for (std::size_t i = 0; i < kOffsets.size(); ++i) {
+            std::memcpy(&leftPtrs[i], leftBytes + kOffsets[i], sizeof(const void*));
+        }
+        if (!leftPtrs[0] && !leftPtrs[1]) {
+            return false;
+        }
+        auto* rightBytes = static_cast<std::byte*>(candidateRightView);
+        for (std::size_t i = 0; i < kOffsets.size(); ++i) {
+            std::memcpy(&saved[i], rightBytes + kOffsets[i], sizeof(const void*));
+            std::memcpy(rightBytes + kOffsets[i], &leftPtrs[i], sizeof(const void*));
+        }
+        rightView = candidateRightView;
+        active = true;
+        return true;
+    }
+
+    void Restore() noexcept {
+        if (active && rightView) {
+            auto* rightBytes = static_cast<std::byte*>(rightView);
+            for (std::size_t i = 0; i < kOffsets.size(); ++i) {
+                std::memcpy(rightBytes + kOffsets[i], &saved[i], sizeof(const void*));
+            }
+        }
+        active = false;
+        rightView = nullptr;
+        saved = {};
+    }
+};
+
 }  // namespace dwvr

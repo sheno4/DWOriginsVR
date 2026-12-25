@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 276 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 279 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`main`（`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 276 处挂接点 / 0 项异常**；原生非对称分支 `asymmetric-rendering` 在此基础上增量扩展非对称投影与探针挂接点）
+> - 静态审计结论：当前分支：`main`（`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 279 处挂接点 / 0 项异常**；原生非对称分支 `asymmetric-rendering` 在此基础上增量扩展非对称投影与探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -102,12 +102,12 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 276 处二进制挂接点按子系统分布总览
+## 2. 全部 279 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与 OldEffect 合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 37 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
+| `src/katana_stereo_shadows_fx.cpp` | 40 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
 | `src/katana_stereo_sky.cpp` | 25 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 硬件深度禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
@@ -124,7 +124,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **276** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **279** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -209,7 +209,9 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 1. **`#328 StaticScreenLayout` 在整个雪地战斗中 `fallback=0/0`**：没有任何未绑定世界坐标的屏幕边 UI 走 `#328`；`#334 StaticScreenLayout` 永远在世界锁定 4:3 弧面柱面层上且 `asym=0`。任何“跟着头显在眼前的屏幕边缘特效”都在 `#319 Apply` 或 `#322 OldEffect (View 1)`，不要再查 `#328`/`#334`。
 2. **`SetPreservedProjection` 数学已逐像素验算等价**：对通过 `views[1]/views[7]` 的 `viewProj` 投影的任意 3D 顶点，非对称下 `SetPreservedProjection` 落点与 `main` 的“对称投影 + OpenXR UV 裁剪”逐像素一致；若 `#322` 仍有异常，优先检查裁剪（如 `OldEffectFrustum`）或 2D/屏幕 UV 特效，不必怀疑投影符号。
 3. **禁止按运行时（如 SteamVR vs VirtualDesktop）分叉 HUD 或渲染策略**：统一走标准 OpenXR 柱面层与共享投影逻辑。
-4. **主太阳 CSM 共享是静态阴影缓存热命中的前提**：只能共享主方向光 `ShadowWrapper +0x08/+0x20`，不能共享局部点/聚光灯阴影，否则细栅栏闪烁和局部光源错位会回归。
+4. **主太阳 CSM + `#28 LightPass` 局部灯阴影安全共享规则**：
+   - 主方向光 CSM 仅共享 `ShadowWrapper +0x08/+0x20`，**绝不跳过**右眼 `SubLightShadow (+0x30..+0x48)` 与 `TertiaryShadow (+0x50)`；
+   - `#28 LightPass`（`0x1FA629D` / `0x1FAA3BA` / `0x1FAD9A2`）在 `0x1EA3435 -> 0x1EFEE30/0x1EF9C70/0x1EFA680` 中生成的 `view+0x3C78/+0x3C80/+0x3D50/+0x3D58` 均为纯世界空间列表；右眼先由 `StereoLocalLightListSwap` 临时指向左眼 4 份列表确保下标与共享图集 slice、`renderContext+0xB0` 阴影矩阵 100% 一一对应，再安全跳过右眼重复绘制，离开封装图时无条件还原。
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
 6. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
 7. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）纯当帧哨兵**：两条路径分别在 `0x2661DD6` 与 `0x26623BB` 将 `xmm12` 写入 `[rbx+0x1e4]`（即 `[r13+0xb4]`）；`-1.0f` 是引擎原生忽略历史 froxel 的哨兵，VR 立体下无条件写入 `-1.0f`。
@@ -253,7 +255,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 276 处静态审计挂接点完整 RVA 清单（Build 21711288 / `main`）
+## 6. 附录：全部 279 处静态审计挂接点完整 RVA 清单（Build 21711288 / `main`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -429,7 +431,7 @@ python tools/sync_re_catalog.py --check
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（37 处）
+### `katana_stereo_shadows_fx.cpp`（40 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -459,6 +461,9 @@ python tools/sync_re_catalog.py --check
 | `0x1F267B2` | `kShadowBuilderCsm2aCopyBytes` | `StabilizeShadowBuilderCamera<-0x30` | 16 |
 | `0x1F90706` | `kDeferredPointShadowGateBytes` | `EnableDeferredRightPointShadow` | 16 |
 | `0x1F9C415` | `kOldEffectSlot0Bytes` | `EnableRightOldEffectPass` | 15 |
+| `0x1FA629D` | `kLocalLightShadowGateBytes` | `ShareStereoLocalLightShadows` | 16 |
+| `0x1FAA3BA` | `kLocalLightShadowDx12GateBytes` | `ShareStereoLocalLightShadowsDx12` | 16 |
+| `0x1FAD9A2` | `kLocalLightShadowDx12TailBytes` | `RecordLeftLocalLightShadowFlagsDx12` | 16 |
 | `0x1FD2757` | `kApplyAspectBytes` | `FixApplyAspect` | 14 |
 | `0x2190F0A` | `kVfxSlotOpacityABytes` | `MirrorVfxSlotOpacityA` | 16 |
 | `0x2191463` | `kVfxSlotOpacityBBytes` | `MirrorVfxSlotOpacityB` | 16 |
