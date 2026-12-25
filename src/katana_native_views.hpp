@@ -77,5 +77,7 @@ struct KatanaNativeViewStats {
 KatanaNativeViewStats GetKatanaNativeViewStats() noexcept;
 bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene = nullptr) noexcept;
+bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
+                                 std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 
 }  // namespace dwvr

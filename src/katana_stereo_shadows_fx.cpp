@@ -24,6 +24,7 @@ thread_local StereoStaticShadowCacheState staticShadowCacheState{};
 thread_local std::array<const void*, 2> lastVolFogStates{};
 std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedMotionBlurHistory{};
+std::atomic<bool> loggedShadowCameraStabilized{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
 SRWLOCK motionBlurLock = SRWLOCK_INIT;
@@ -516,6 +517,28 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
     }
 }
 
+enum class ShadowSrcCamReg : std::uint8_t { Rdi, Rsi };
+
+template <std::ptrdiff_t DstOffset, ShadowSrcCamReg SrcReg>
+void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    const std::uintptr_t srcView = SrcReg == ShadowSrcCamReg::Rdi ? ctx.rdi : ctx.rsi;
+    if (!srcView) {
+        return;
+    }
+    std::array<std::byte, 48> gameplayEyeAtUp{};
+    if (!TryGetKatanaGameplayEyeAtUp(srcView, gameplayEyeAtUp)) {
+        return;
+    }
+    auto* dstCam = reinterpret_cast<std::byte*>(ctx.rbp + DstOffset);
+    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp) &&
+        !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana stabilized CSM shadow-builder cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+    }
+}
+
 
 constexpr std::uint8_t kWorldShadowMainGateBytes[]{
     0x48, 0x85, 0xc0, 0x0f, 0x84, 0x02, 0x0b, 0x00, 0x00, 0x48, 0x05, 0x50, 0x02, 0x00, 0x00,
@@ -601,6 +624,18 @@ constexpr std::uint8_t kDeferredPointShadowGateBytes[]{
 constexpr std::uint8_t kHelperPointShadowGateBytes[]{
     0x8d, 0x42, 0xff, 0x83, 0xf8, 0x0e, 0x76, 0x14, 0x48, 0x8b, 0x05, 0x3e, 0x49, 0xf0, 0x01, 0x48,
 };
+constexpr std::uint8_t kShadowBuilderCsm1CopyBytes[]{
+    0x83, 0xa5, 0x08, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x97, 0x40, 0x01, 0x00, 0x00, 0xf3,
+};
+constexpr std::uint8_t kShadowBuilderRegBCopyBytes[]{
+    0x83, 0xa5, 0x88, 0x00, 0x00, 0x00, 0xfd, 0x80, 0xbd, 0x90, 0x00, 0x00, 0x00, 0x00, 0xf3, 0x0f,
+};
+constexpr std::uint8_t kShadowBuilderCsm2aCopyBytes[]{
+    0x83, 0xa5, 0x28, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x96, 0x40, 0x01, 0x00, 0x00, 0xf3,
+};
+constexpr std::uint8_t kShadowBuilderCsm2cCopyBytes[]{
+    0x83, 0xa5, 0x08, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x96, 0x40, 0x01, 0x00, 0x00, 0xf3,
+};
 
 constexpr std::array kShadowFxSites{
     Site{0x1ef10b1, kWorldShadowMainGateBytes, &ShareStereoDirectionalShadow},
@@ -608,6 +643,13 @@ constexpr std::array kShadowFxSites{
     Site{0xcb7450, kWorldShadowUpdateBytes, &InvalidateSharedStaticShadowCache},
     Site{0xcbb5c0, kShadowGlobalObjBytes, &RearmShadowGlobalReset},
     Site{0xcb752c, kWorldShadowKeyBytes, &IsolateWorldShadowKey},
+    Site{0x1ebb827, kShadowBuilderCsm1CopyBytes, &StabilizeShadowBuilderCamera<-0x50, ShadowSrcCamReg::Rdi>},
+    Site{0x1efec24, kShadowBuilderRegBCopyBytes, &StabilizeShadowBuilderCamera<-0xd0, ShadowSrcCamReg::Rdi>},
+    Site{0x1f09ec0, kShadowBuilderCsm2aCopyBytes, &StabilizeShadowBuilderCamera<-0x30, ShadowSrcCamReg::Rsi>},
+    Site{0x1f0a41c, kShadowBuilderCsm2aCopyBytes, &StabilizeShadowBuilderCamera<-0x30, ShadowSrcCamReg::Rsi>},
+    Site{0x1f0a986, kShadowBuilderCsm2cCopyBytes, &StabilizeShadowBuilderCamera<-0x50, ShadowSrcCamReg::Rsi>},
+    Site{0x1f0b162, kShadowBuilderCsm2aCopyBytes, &StabilizeShadowBuilderCamera<-0x30, ShadowSrcCamReg::Rsi>},
+    Site{0x1f267b2, kShadowBuilderCsm2aCopyBytes, &StabilizeShadowBuilderCamera<-0x30, ShadowSrcCamReg::Rsi>},
     Site{0x1a6ac70, kPointShadowSlot, &EnableRightSubLightShadow},
     Site{0x1a6acd0, kSpotShadowSlot, &EnableRightSubLightShadow},
     Site{0x1f90706, kDeferredPointShadowGateBytes, &EnableDeferredRightPointShadow},

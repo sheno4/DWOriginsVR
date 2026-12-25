@@ -913,6 +913,149 @@ bool TestDepthLayerMath() {
            Near(composed.vScale, 0.45f, 1.0e-5f);
 }
 
+bool TestStabilizeKatanaShadowCamera() {
+    auto native = MakeNativeReverseDepthCamera();
+    std::array<std::byte, 48> gameplayEyeAtUp{};
+    std::memcpy(gameplayEyeAtUp.data(), native.data() + 0x10, 48);
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const XrFovf asymFov{-52.0f * kDeg, 38.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg};
+
+    auto makeExtendedEyeCam = [&](float pitchDeg, float yawDeg, float rollDeg,
+                                  XrVector3f posMeters, bool asymmetricProj) {
+        std::array<std::byte, 0x162> buf{};
+        std::memcpy(buf.data(), native.data(), native.size());
+        const XMVECTOR q = XMQuaternionRotationRollPitchYaw(
+            pitchDeg * kDeg, yawDeg * kDeg, rollDeg * kDeg);
+        XrQuaternionf orient{};
+        XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(&orient), q);
+        const XrView eye{XR_TYPE_VIEW, nullptr, {orient, posMeters}, asymFov};
+        if (!ApplyKatanaEye(buf, anchor, eye, 100.0f)) {
+            buf.fill(std::byte{0});
+            return buf;
+        }
+        if (asymmetricProj) {
+            const XMFLOAT4X4 asymP = MakeAsymmetricReverseDepthProj(asymFov);
+            std::memcpy(buf.data() + 0xc0, &asymP, sizeof(asymP));
+            XMFLOAT4X4 view{};
+            std::memcpy(&view, buf.data() + 0x80, sizeof(view));
+            XMFLOAT4X4 vp{};
+            XMStoreFloat4x4(&vp, XMLoadFloat4x4(&view) * XMLoadFloat4x4(&asymP));
+            std::memcpy(buf.data() + 0x100, &vp, sizeof(vp));
+        }
+        const float bogusRoll = 0.25f;
+        std::memcpy(buf.data() + 0x150, &bogusRoll, sizeof(bogusRoll));
+        buf[0x160] = std::byte{0};
+        buf[0x161] = std::byte{0};
+        return buf;
+    };
+
+    // 1. Baseline symmetric HMD camera (zero pitch/yaw/roll).
+    auto baseSym = makeExtendedEyeCam(0.0f, 0.0f, 0.0f, {-0.032f, 0.0f, 0.0f}, false);
+    if (!StabilizeKatanaShadowCamera(baseSym, gameplayEyeAtUp)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on baseline\n");
+        return false;
+    }
+
+    // Roll cleared and viewDirty/projDirty armed for Katana's shadow builder.
+    float outRoll = 1.0f;
+    std::memcpy(&outRoll, baseSym.data() + 0x150, sizeof(outRoll));
+    if (outRoll != 0.0f || baseSym[0x160] != std::byte{1} || baseSym[0x161] != std::byte{1}) {
+        std::fprintf(stderr, "FAIL: shadow roll/dirty flags not set\n");
+        return false;
+    }
+
+    // Projection strictly symmetric (_31 == 0, _32 == 0).
+    XMFLOAT4X4 baseProj{};
+    std::memcpy(&baseProj, baseSym.data() + 0xc0, sizeof(baseProj));
+    if (baseProj._31 != 0.0f || baseProj._32 != 0.0f) {
+        std::fprintf(stderr, "FAIL: stabilized shadow projection is not symmetric\n");
+        return false;
+    }
+
+    // 2. Wild HMD pitch (-40..+40 deg), roll (-30..+30 deg), micro-yaw (+/-14 deg),
+    //    and seated head bobbing (0.35 m) MUST produce BIT-IDENTICAL shadow cameras!
+    const std::array<std::array<float, 3>, 5> poses{{
+        {-40.0f, 0.0f, 0.0f},
+        {+38.0f, 0.0f, 0.0f},
+        {-25.0f, +12.0f, +28.0f},
+        {+20.0f, -14.0f, -25.0f},
+        {-55.0f, +10.0f, +15.0f},
+    }};
+    for (const auto& p : poses) {
+        auto cam = makeExtendedEyeCam(p[0], p[1], p[2], {0.25f, -0.20f, 0.15f}, false);
+        if (!StabilizeKatanaShadowCamera(cam, gameplayEyeAtUp)) {
+            std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed for pitch=%g\n", p[0]);
+            return false;
+        }
+        if (std::memcmp(cam.data() + 0x10, baseSym.data() + 0x10, 0x140) != 0) {
+            std::fprintf(stderr, "FAIL: shadow camera drifted under pitch=%g yaw=%g roll=%g\n",
+                         p[0], p[1], p[2]);
+            return false;
+        }
+    }
+
+    // 3. Asymmetric (agy) vs Symmetric (main) VR projections MUST produce identical shadow cameras!
+    auto asymCam = makeExtendedEyeCam(-30.0f, +10.0f, -20.0f, {-0.032f, 0.0f, 0.0f}, true);
+    if (!StabilizeKatanaShadowCamera(asymCam, gameplayEyeAtUp)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on asymmetric input\n");
+        return false;
+    }
+    XMFLOAT4X4 asymStabProj{};
+    std::memcpy(&asymStabProj, asymCam.data() + 0xc0, sizeof(asymStabProj));
+    if (!Near(asymStabProj._11, baseProj._11, 1.0e-5f) ||
+        !Near(asymStabProj._22, baseProj._22, 1.0e-5f) ||
+        asymStabProj._31 != 0.0f || asymStabProj._32 != 0.0f) {
+        std::fprintf(stderr, "FAIL: SYM vs ASYM shadow projection mismatch: (%g,%g) vs (%g,%g)\n",
+                     asymStabProj._11, asymStabProj._22, baseProj._11, baseProj._22);
+        return false;
+    }
+
+    // 4. Full roomscale horizontal turn (90 deg yaw + 35 deg pitch) tracks yaw
+    //    while keeping pitch strictly locked to gameplayPitch.
+    auto turned = makeExtendedEyeCam(+35.0f, +90.0f, -20.0f, {0.0f, 0.0f, 0.0f}, false);
+    if (!StabilizeKatanaShadowCamera(turned, gameplayEyeAtUp)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 90 deg turn\n");
+        return false;
+    }
+    XMFLOAT4 gpEye{}, gpAt{}, turnEye{}, turnAt{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), 16);
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, 16);
+    std::memcpy(&turnEye, turned.data() + 0x10, 16);
+    std::memcpy(&turnAt, turned.data() + 0x20, 16);
+    const XMVECTOR gpFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&gpAt), XMLoadFloat4(&gpEye)));
+    const XMVECTOR turnFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&turnAt), XMLoadFloat4(&turnEye)));
+    const float gpY = XMVectorGetY(gpFwd);
+    const float turnY = XMVectorGetY(turnFwd);
+    if (!Near(turnY, gpY, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: 90-deg turn leaked pitch (got Y=%g expected %g)\n", turnY, gpY);
+        return false;
+    }
+    // Horizontal forward rotated ~90 deg from gameplay forward (dotH ~ 0).
+    const float dotH = XMVectorGetX(gpFwd) * XMVectorGetX(turnFwd) +
+                       XMVectorGetZ(gpFwd) * XMVectorGetZ(turnFwd);
+    if (std::fabs(dotH) > 1.0e-3f) {
+        std::fprintf(stderr, "FAIL: 90-deg roomscale yaw did not track horizontally (dotH=%g)\n", dotH);
+        return false;
+    }
+
+    // 5. Large roomscale walk (> 1.0 m = 100 units) smoothly follows excess position.
+    auto walked = makeExtendedEyeCam(0.0f, 0.0f, 0.0f, {2.5f, 0.0f, 0.0f}, false);
+    if (!StabilizeKatanaShadowCamera(walked, gameplayEyeAtUp)) {
+        return false;
+    }
+    XMFLOAT4 walkEye{};
+    std::memcpy(&walkEye, walked.data() + 0x10, 16);
+    const float movedDist = XMVectorGetX(XMVector3Length(
+        XMVectorSubtract(XMLoadFloat4(&walkEye), XMLoadFloat4(&gpEye))));
+    if (!Near(movedDist, 150.0f, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: roomscale translation excess mismatch (got %g expected 150)\n", movedDist);
+        return false;
+    }
+
+    return true;
+}
+
 
 }  // namespace
 
@@ -932,6 +1075,7 @@ int main() {
     if (!TestCloudVpLifetime()) { std::fprintf(stderr, "FAIL: TestCloudVpLifetime\n"); return 1; }
     if (!TestSkyCornerAlignment()) { std::fprintf(stderr, "FAIL: TestSkyCornerAlignment\n"); return 1; }
     if (!TestDepthLayerMath()) { std::fprintf(stderr, "FAIL: TestDepthLayerMath\n"); return 1; }
+    if (!TestStabilizeKatanaShadowCamera()) { std::fprintf(stderr, "FAIL: TestStabilizeKatanaShadowCamera\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

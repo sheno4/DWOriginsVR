@@ -137,6 +137,15 @@ bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
                                           float unitsPerMeter,
                                           float fovPadding = 1.30f) noexcept;
 
+// Stabilizes a copied Katana shadow-builder stack camera (header at +0x00,
+// CameraFields at +0x10, roll at +0x150, dirty flags at +0x160/+0x161) against
+// HMD pitch, roll, micro-yaw, micro-translation, and off-center asymmetric
+// projections so CSM cascades, split planes, and static shadow caches stay
+// world-stable across head movement and identical between symmetric and
+// asymmetric VR projections.
+bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
+                                 std::span<const std::byte, 48> gameplayEyeAtUp) noexcept;
+
 // Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
 // view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,

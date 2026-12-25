@@ -461,6 +461,157 @@ bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
     return true;
 }
 
+bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
+                                 std::span<const std::byte, 48> gameplayEyeAtUp) noexcept {
+    if (camera.size() < cameraFieldsOffset + sizeof(CameraFields)) {
+        return false;
+    }
+
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
+        return false;
+    }
+
+    XMFLOAT4 gpEye{};
+    XMFLOAT4 gpAt{};
+    XMFLOAT4 gpUp{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), sizeof(gpEye));
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, sizeof(gpAt));
+    std::memcpy(&gpUp, gameplayEyeAtUp.data() + 32, sizeof(gpUp));
+    if (!IsFinite(gpEye) || !IsFinite(gpAt) || !IsFinite(gpUp)) {
+        return false;
+    }
+
+    const XMVECTOR gpEyeVec = XMLoadFloat4(&gpEye);
+    const XMVECTOR gpAtVec = XMLoadFloat4(&gpAt);
+    const XMVECTOR gpUpRaw = XMLoadFloat4(&gpUp);
+    const XMVECTOR gpFwdRaw = XMVectorSubtract(gpAtVec, gpEyeVec);
+    const float gpDist = XMVectorGetX(XMVector3Length(gpFwdRaw));
+    if (!std::isfinite(gpDist) || gpDist <= 1.0e-3f) {
+        return false;
+    }
+    const XMVECTOR gpFwd = XMVectorScale(gpFwdRaw, 1.0f / gpDist);
+    const float gpUpLen = XMVectorGetX(XMVector3Length(gpUpRaw));
+    const XMVECTOR gpUpVec = (std::isfinite(gpUpLen) && gpUpLen > 1.0e-3f)
+                                 ? XMVectorScale(gpUpRaw, 1.0f / gpUpLen)
+                                 : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+
+    const XMVECTOR hmdEyeVec = XMLoadFloat4(&fields.eye);
+    const XMVECTOR hmdAtVec = XMLoadFloat4(&fields.at);
+    const XMVECTOR hmdFwdRaw = XMVectorSubtract(hmdAtVec, hmdEyeVec);
+    const float hmdDist = XMVectorGetX(XMVector3Length(hmdFwdRaw));
+    if (!std::isfinite(hmdDist) || hmdDist <= 1.0e-3f) {
+        return false;
+    }
+    const XMVECTOR hmdFwd = XMVectorScale(hmdFwdRaw, 1.0f / hmdDist);
+
+    // Follow horizontal HMD yaw only beyond a 15 deg deadzone, smoothly
+    // catching up by 45 deg so normal looking/nodding keeps CSM cascades 100%
+    // stationary while 90..180 deg roomscale turns retain full shadow coverage.
+    float appliedYaw = 0.0f;
+    const float gpHx = XMVectorGetX(gpFwd);
+    const float gpHz = XMVectorGetZ(gpFwd);
+    const float hmdHx = XMVectorGetX(hmdFwd);
+    const float hmdHz = XMVectorGetZ(hmdFwd);
+    const float gpHLen = std::hypot(gpHx, gpHz);
+    const float hmdHLen = std::hypot(hmdHx, hmdHz);
+    if (std::isfinite(gpHLen) && gpHLen > 1.0e-3f && std::isfinite(hmdHLen) && hmdHLen > 1.0e-3f) {
+        const float dotH = gpHx * hmdHx + gpHz * hmdHz;
+        const float crossH = gpHz * hmdHx - gpHx * hmdHz;
+        const float deltaYaw = std::atan2(crossH, dotH);
+        constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+        constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 45.0f * kDegToRad;
+        const float absYaw = std::fabs(deltaYaw);
+        if (absYaw >= kYawFullTrackRad) {
+            appliedYaw = deltaYaw;
+        } else if (absYaw > kYawDeadzoneRad) {
+            const float t = (absYaw - kYawDeadzoneRad) / (kYawFullTrackRad - kYawDeadzoneRad);
+            const float smooth = t * t * (3.0f - 2.0f * t);
+            appliedYaw = deltaYaw * smooth;
+        }
+    }
+
+    // Lock pitch & roll to gameplayEyeAtUp; rotate only by horizontal appliedYaw.
+    XMVECTOR stabFwd = gpFwd;
+    XMVECTOR stabUp = gpUpVec;
+    if (appliedYaw != 0.0f) {
+        const XMMATRIX rotY = XMMatrixRotationY(appliedYaw);
+        stabFwd = XMVector3Normalize(XMVector3TransformNormal(gpFwd, rotY));
+        stabUp = XMVector3Normalize(XMVector3TransformNormal(gpUpVec, rotY));
+    }
+
+    // Anchor shadow origin to gameplayEye for seated/standing head bobbing
+    // (<= 1.0 m = 100 Katana units); follow excess roomscale translation smoothly.
+    constexpr float kPosDeadzoneUnits = 100.0f;
+    const XMVECTOR deltaPos = XMVectorSubtract(hmdEyeVec, gpEyeVec);
+    const float posDist = XMVectorGetX(XMVector3Length(deltaPos));
+    XMVECTOR stabEye = gpEyeVec;
+    if (std::isfinite(posDist) && posDist > kPosDeadzoneUnits) {
+        const float excess = (posDist - kPosDeadzoneUnits) / posDist;
+        stabEye = XMVectorAdd(gpEyeVec, XMVectorScale(deltaPos, excess));
+    }
+    const XMVECTOR stabAt = XMVectorAdd(stabEye, XMVectorScale(stabFwd, gpDist));
+
+    // Normalize shadow frustum to a symmetric bounding lens covering the input
+    // projection's worst-case half-tangents (so symmetric and asymmetric VR
+    // projections yield identical shadow cascades and culling boxes).
+    const float clipWScale = -fields.projection._34;
+    const float maxTanX = (1.0f + std::fabs(fields.projection._31)) * clipWScale / fields.projection._11;
+    const float maxTanY = (1.0f + std::fabs(fields.projection._32)) * clipWScale / fields.projection._22;
+    if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
+        return false;
+    }
+    constexpr float kShadowHorizPad = 1.15f;
+    constexpr float kMaxShadowTan = 2.2f;
+    const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
+    const float shadowTanY = std::fmin(maxTanY, kMaxShadowTan);
+
+    fields.projection._11 = clipWScale / shadowTanX;
+    fields.projection._22 = clipWScale / shadowTanY;
+    fields.projection._31 = 0.0f;
+    fields.projection._32 = 0.0f;
+    fields.verticalFov = 2.0f * std::atan(shadowTanY);
+    fields.aspect = shadowTanX / shadowTanY;
+
+    const XMMATRIX newView = XMMatrixLookAtRH(stabEye, stabAt, stabUp);
+    XMStoreFloat4x4(&fields.view, newView);
+    if (!IsRigid(fields.view, newView)) {
+        return false;
+    }
+    fields.baseView = fields.view;
+    XMStoreFloat4x4(&fields.viewProjection, newView * XMLoadFloat4x4(&fields.projection));
+    StoreXyz(fields.eye, stabEye);
+    StoreXyz(fields.at, stabAt);
+    StoreXyz(fields.up, stabUp);
+    if (!IsFinite(fields.eye) || !IsFinite(fields.at) || !IsFinite(fields.up) ||
+        !IsFinite(fields.projection) || !IsFinite(fields.viewProjection) ||
+        !std::isfinite(fields.verticalFov) || !std::isfinite(fields.aspect)) {
+        return false;
+    }
+
+    std::memcpy(bytes, &fields, offsetof(CameraFields, nearPlane));
+    std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
+                sizeof(fields.verticalFov) + sizeof(fields.aspect));
+
+    // Zero roll (+0x150) and set viewDirty (+0x160) & projDirty (+0x161) so
+    // Katana's shadow builder rebuilds View, Proj, ViewProj, invView, and its
+    // shadow-caster culling frustum using the exact stabilized camera + shadow range.
+    constexpr std::size_t kCameraRollOffset = 0x150;
+    constexpr std::size_t kCameraDirtyFlagOffset = 0x160;
+    if (camera.size() >= kCameraRollOffset + sizeof(float)) {
+        constexpr float zeroRoll = 0.0f;
+        std::memcpy(camera.data() + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
+    }
+    if (camera.size() >= kCameraDirtyFlagOffset + 2) {
+        camera[kCameraDirtyFlagOffset] = std::byte{1};
+        camera[kCameraDirtyFlagOffset + 1] = std::byte{1};
+    }
+    return true;
+}
+
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
                             const XrPosef& anchor, const XrPosef& eyePose,
                             float unitsPerMeter,
