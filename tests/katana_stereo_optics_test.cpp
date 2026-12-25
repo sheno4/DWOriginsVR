@@ -1,3 +1,4 @@
+#include "katana_stereo_hotpath.hpp"
 #include "katana_test_helpers.hpp"
 #include "xr_blit.hpp"
 #include "xr_depth_blit.hpp"
@@ -1529,6 +1530,94 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
+    // 6. ShadowMaster mode (markDirty=false) stabilizes view/proj and clears roll
+    //    without arming dirty flags, and its modified view matrix no longer matches
+    //    the original rendered eye view matrix in KatanaPostBuildLightCameraCache.
+    auto masterCam = makeExtendedEyeCam(-30.0f, +10.0f, +20.0f, {-0.032f, 0.0f, 0.0f}, true);
+    KatanaPostBuildLightCameraCache cache{};
+    cache.RecordView(0x1000u, 0x2000u, true, gameplayEyeAtUp,
+                     std::span<const std::byte>{masterCam.data() + 0x80, 64});
+    std::array<std::byte, 48> lookedUp{};
+    // Heap pointer hit.
+    if (!cache.TryLookupViewOrMatrix(0x1000u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp) ||
+        lookedUp != gameplayEyeAtUp) {
+        std::fprintf(stderr, "FAIL: TryLookupViewOrMatrix heap hit failed\n");
+        return false;
+    }
+    // Unstabilized stack copy hit by 64-byte view matrix.
+    lookedUp.fill(std::byte{0});
+    if (!cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp) ||
+        lookedUp != gameplayEyeAtUp) {
+        std::fprintf(stderr, "FAIL: TryLookupViewOrMatrix stack-copy matrix hit failed\n");
+        return false;
+    }
+    if (!StabilizeKatanaShadowCamera(masterCam, gameplayEyeAtUp, false)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera(markDirty=false) failed\n");
+        return false;
+    }
+    float masterRoll = 1.0f;
+    std::memcpy(&masterRoll, masterCam.data() + 0x150, sizeof(masterRoll));
+    if (masterRoll != 0.0f || masterCam[0x160] != std::byte{0} || masterCam[0x161] != std::byte{0}) {
+        std::fprintf(stderr, "FAIL: markDirty=false left roll/dirty flags wrong\n");
+        return false;
+    }
+    // Already-stabilized stack copy must NOT re-match by matrix (prevents double 1.15x pad).
+    if (cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp)) {
+        std::fprintf(stderr, "FAIL: already-stabilized stack copy re-matched rendered view matrix\n");
+        return false;
+    }
+
+    return true;
+}
+
+bool TestPreservedProjectionOldEffectMaxTan() {
+    auto view1 = MakeNativeReverseDepthCamera(16.0f, 250000.0f, 56.1f);
+    float origVfov = 0.0f;
+    float origAspect = 0.0f;
+    std::memcpy(&origVfov, view1.data() + 0x148, sizeof(origVfov));
+    std::memcpy(&origAspect, view1.data() + 0x14c, sizeof(origAspect));
+    const float origTanY = std::tan(origVfov * 0.5f);
+    const float origTanX = origTanY * origAspect;
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+    const auto built = KatanaEyeCameras::BuildPreservingProjection(view1, anchor, eyes, 100.0f, false);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection failed\n");
+        return false;
+    }
+    for (std::size_t e = 0; e < 2; ++e) {
+        auto cam = view1;
+        if (!built->Write(e, cam)) {
+            return false;
+        }
+        float asymVfov = 0.0f;
+        float asymAspect = 0.0f;
+        std::memcpy(&asymVfov, cam.data() + 0x148, sizeof(asymVfov));
+        std::memcpy(&asymAspect, cam.data() + 0x14c, sizeof(asymAspect));
+        const float symTanY = std::tan(asymVfov * 0.5f);
+        const float symTanX = symTanY * asymAspect;
+        float maxTanX = 0.0f;
+        float maxTanY = 0.0f;
+        if (!ComputeKatanaAsymmetricMaxTan({cam.data() + 0xc0, 64}, maxTanX, maxTanY)) {
+            std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricMaxTan failed on View 1 eye %zu\n", e);
+            return false;
+        }
+        // Symmetric (vfov, aspect) shrinks below authored outer edges, while
+        // ComputeKatanaAsymmetricMaxTan recovers the exact authored outer tangents.
+        if (!(symTanX < origTanX * 0.9f && symTanY < origTanY * 0.9f) ||
+            !Near(maxTanX, origTanX, 1.0e-4f) || !Near(maxTanY, origTanY, 1.0e-4f)) {
+            std::fprintf(stderr,
+                         "FAIL: View 1 eye %zu maxTan mismatch: got (%g,%g) orig (%g,%g) sym (%g,%g)\n",
+                         e, maxTanX, maxTanY, origTanX, origTanY, symTanX, symTanY);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1555,6 +1644,7 @@ int main() {
     if (!TestPreservedProjectionAsymmetricEquivalence()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionAsymmetricEquivalence\n"); return 1; }
     if (!TestComposite2RadialBlurViewportShift()) { std::fprintf(stderr, "FAIL: TestComposite2RadialBlurViewportShift\n"); return 1; }
     if (!TestStabilizeKatanaShadowCamera()) { std::fprintf(stderr, "FAIL: TestStabilizeKatanaShadowCamera\n"); return 1; }
+    if (!TestPreservedProjectionOldEffectMaxTan()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionOldEffectMaxTan\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

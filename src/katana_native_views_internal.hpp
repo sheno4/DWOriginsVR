@@ -137,8 +137,11 @@ bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes
 bool FirstRegistrationReport(RegistrationStage stage) noexcept;
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept;
 void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
-                                std::span<const std::byte, 48> gameplayEyeAtUp) noexcept;
+                                std::span<const std::byte, 48> gameplayEyeAtUp,
+                                std::span<const std::byte, 64> renderedViewMatrix) noexcept;
 bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryGetPostBuildLightCameraOrMatrix(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                        std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 bool TryClaimPostBuildLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept;

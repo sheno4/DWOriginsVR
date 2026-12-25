@@ -603,6 +603,22 @@ void WidenCsmShadowFrustum(SafetyHookContext& ctx) noexcept {
     }
 }
 
+template <std::ptrdiff_t DstOffset>
+void StabilizeShadowMasterCamera(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rbx) {
+        return;
+    }
+    std::array<std::byte, 48> gameplayEyeAtUp{};
+    if (!TryGetKatanaGameplayEyeAtUp(ctx.rbx, gameplayEyeAtUp)) {
+        return;
+    }
+    auto* dstCam = reinterpret_cast<std::byte*>(ctx.rbp + DstOffset);
+    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp, false) &&
+        !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+    }
+}
+
 enum class ShadowSrcCamReg : std::uint8_t { Rdi, Rsi };
 
 template <std::ptrdiff_t DstOffset, ShadowSrcCamReg SrcReg>
@@ -615,13 +631,14 @@ void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
         return;
     }
     std::array<std::byte, 48> gameplayEyeAtUp{};
-    if (!TryGetKatanaGameplayEyeAtUp(srcView, gameplayEyeAtUp)) {
+    const std::span<const std::byte, 64> srcViewMatrix{reinterpret_cast<const std::byte*>(srcView + 0x80), 64};
+    if (!TryGetKatanaGameplayEyeAtUpForCamera(srcView, srcViewMatrix, gameplayEyeAtUp)) {
         return;
     }
     auto* dstCam = reinterpret_cast<std::byte*>(ctx.rbp + DstOffset);
     if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp) &&
         !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
-        Log("Katana stabilized CSM shadow-builder cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+        Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
     }
 }
 
@@ -725,6 +742,12 @@ constexpr std::uint8_t kClusterCullFrustum2Bytes[]{
 constexpr std::uint8_t kCsmShadowFrustumTanBytes[]{
     0xe8, 0x39, 0x2a, 0xfe, 0xff, 0x44, 0x0f, 0x28, 0x84, 0x24, 0xa0, 0x05, 0x00, 0x00, 0x40, 0x32,
 };
+constexpr std::uint8_t kShadowMasterCopy1Bytes[]{
+    0x4d, 0x8b, 0xa6, 0x88, 0x02, 0x00, 0x00, 0x33, 0xff, 0xf3, 0x44, 0x0f, 0x10, 0x1d, 0x63, 0x6c,
+};
+constexpr std::uint8_t kShadowMasterCopy2Bytes[]{
+    0x49, 0x8b, 0xbd, 0xd0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xff, 0x74, 0x0f, 0x48, 0x8b, 0x47, 0x20,
+};
 constexpr std::uint8_t kShadowBuilderCsm1CopyBytes[]{
     0x83, 0xa5, 0x08, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x97, 0x40, 0x01, 0x00, 0x00, 0xf3,
 };
@@ -744,6 +767,8 @@ constexpr std::array kShadowFxSites{
     Site{0xcb7450, kWorldShadowUpdateBytes, &InvalidateSharedStaticShadowCache},
     Site{0xcbb5c0, kShadowGlobalObjBytes, &RearmShadowGlobalReset},
     Site{0xcb752c, kWorldShadowKeyBytes, &IsolateWorldShadowKey},
+    Site{0x1e9b9ef, kShadowMasterCopy1Bytes, &StabilizeShadowMasterCamera<0x190>},
+    Site{0x1e9c782, kShadowMasterCopy2Bytes, &StabilizeShadowMasterCamera<0x3c80>},
     Site{0x1ebb827, kShadowBuilderCsm1CopyBytes, &StabilizeShadowBuilderCamera<-0x50, ShadowSrcCamReg::Rdi>},
     Site{0x1efec24, kShadowBuilderRegBCopyBytes, &StabilizeShadowBuilderCamera<-0xd0, ShadowSrcCamReg::Rdi>},
     Site{0x1f09ec0, kShadowBuilderCsm2aCopyBytes, &StabilizeShadowBuilderCamera<-0x30, ShadowSrcCamReg::Rsi>},

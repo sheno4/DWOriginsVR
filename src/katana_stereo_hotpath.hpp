@@ -286,6 +286,7 @@ private:
 class KatanaPostBuildLightCameraCache {
 public:
     static constexpr std::size_t kEyeAtUpBytes = 48u;
+    static constexpr std::size_t kMatrixBytes = 64u;
     static constexpr std::size_t kViewCapacity = 16u;
     static constexpr std::size_t kLightCapacity = 32u;
 
@@ -297,7 +298,8 @@ public:
     }
 
     void RecordView(std::uintptr_t view, std::uintptr_t package, bool isPrimaryEye,
-                    std::span<const std::byte, kEyeAtUpBytes> gameplayEyeAtUp) noexcept {
+                    std::span<const std::byte, kEyeAtUpBytes> gameplayEyeAtUp,
+                    std::span<const std::byte> renderedViewMatrix = {}) noexcept {
         if (!view || !package) {
             return;
         }
@@ -324,6 +326,10 @@ public:
         record.package = package;
         record.generation = generation;
         std::memcpy(record.gameplayEyeAtUp.data(), gameplayEyeAtUp.data(), kEyeAtUpBytes);
+        if (renderedViewMatrix.size() == kMatrixBytes) {
+            std::memcpy(record.renderedViewMatrix.data(), renderedViewMatrix.data(), kMatrixBytes);
+            record.hasRenderedViewMatrix = true;
+        }
         record.valid = true;
         for (auto& entry : views_) {
             if (entry.valid && entry.view == view) {
@@ -342,6 +348,22 @@ public:
         }
         for (const auto& entry : views_) {
             if (entry.valid && entry.view == view) {
+                outGameplayEyeAtUp = entry.gameplayEyeAtUp;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool TryLookupViewOrMatrix(std::uintptr_t view,
+                               std::span<const std::byte, kMatrixBytes> viewMatrix,
+                               std::array<std::byte, kEyeAtUpBytes>& outGameplayEyeAtUp) const noexcept {
+        if (TryLookupView(view, outGameplayEyeAtUp)) {
+            return true;
+        }
+        for (const auto& entry : views_) {
+            if (entry.valid && entry.hasRenderedViewMatrix &&
+                std::memcmp(entry.renderedViewMatrix.data(), viewMatrix.data(), kMatrixBytes) == 0) {
                 outGameplayEyeAtUp = entry.gameplayEyeAtUp;
                 return true;
             }
@@ -382,6 +404,8 @@ private:
         std::uintptr_t package{};
         std::uint64_t generation{};
         std::array<std::byte, kEyeAtUpBytes> gameplayEyeAtUp{};
+        std::array<std::byte, kMatrixBytes> renderedViewMatrix{};
+        bool hasRenderedViewMatrix{};
         bool valid{};
     };
 

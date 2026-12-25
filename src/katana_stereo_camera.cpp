@@ -466,7 +466,8 @@ bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
 }
 
 bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
-                                 std::span<const std::byte, 48> gameplayEyeAtUp) noexcept {
+                                 std::span<const std::byte, 48> gameplayEyeAtUp,
+                                 bool markDirty) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields)) {
         return false;
     }
@@ -600,9 +601,9 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     std::memcpy(bytes + offsetof(CameraFields, verticalFov), &fields.verticalFov,
                 sizeof(fields.verticalFov) + sizeof(fields.aspect));
 
-    // Zero roll (+0x150) and set viewDirty (+0x160) & projDirty (+0x161) so
-    // Katana's shadow builder rebuilds View, Proj, ViewProj, invView, and its
-    // shadow-caster culling frustum using the exact stabilized camera + shadow range.
+    // Zero roll (+0x150) and set viewDirty (+0x160) & projDirty (+0x161) to
+    // markDirty (true inside Csm1..Csm3 so cascade near/far rebuilds; false in
+    // ShadowMaster so callers read the stabilized matrices directly).
     constexpr std::size_t kCameraRollOffset = 0x150;
     constexpr std::size_t kCameraDirtyFlagOffset = 0x160;
     if (camera.size() >= kCameraRollOffset + sizeof(float)) {
@@ -610,8 +611,9 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         std::memcpy(camera.data() + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
     }
     if (camera.size() >= kCameraDirtyFlagOffset + 2) {
-        camera[kCameraDirtyFlagOffset] = std::byte{1};
-        camera[kCameraDirtyFlagOffset + 1] = std::byte{1};
+        const std::byte flag = std::byte{markDirty ? 1u : 0u};
+        camera[kCameraDirtyFlagOffset] = flag;
+        camera[kCameraDirtyFlagOffset + 1] = flag;
     }
     return true;
 }

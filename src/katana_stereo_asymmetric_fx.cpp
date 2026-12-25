@@ -15,6 +15,7 @@ namespace {
 std::atomic<bool> loggedSsaoRadius{};
 std::atomic<bool> loggedSsao2Ray{};
 std::atomic<bool> loggedOldEffectProj{};
+std::atomic<bool> loggedOldEffectFrustum{};
 std::atomic<bool> loggedCsmTanWiden{};
 std::atomic<bool> loggedFrustumTwins{};
 std::atomic<bool> loggedInvViewShear{};
@@ -132,6 +133,37 @@ void PreserveOldEffectProj2(SafetyHookContext& ctx) noexcept {
     RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OldEffectProj2, applied, !applied);
     if (applied) {
         LogOnce(loggedOldEffectProj, "Katana preserved asymmetric VR projections in OldEffect passes.");
+    }
+}
+
+void WidenOldEffectFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbx) {
+        return;
+    }
+    // 0x2416590 (OldEffectFrustum, 10 callers) builds a symmetric culling cone from
+    // CameraFields.verticalFov (+0x138) and aspect (+0x13C), ignoring P._31/P._32.
+    // Under asymmetric VR (including View 1 SetPreservedProjection), widen (xmm6=tanX,
+    // xmm8=tanY) to the exact outer asymmetric tangents so outer-edge VFX are never culled.
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricMaxTan({reinterpret_cast<const std::byte*>(ctx.rbx + 0xb0), 64},
+                                       maxTanX, maxTanY)) {
+        RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OldEffectFrustum, false, true);
+        return;
+    }
+    bool widened = false;
+    if (maxTanX > ctx.xmm6.f32[0]) {
+        ctx.xmm6.f32[0] = maxTanX;
+        widened = true;
+    }
+    if (maxTanY > ctx.xmm8.f32[0]) {
+        ctx.xmm8.f32[0] = maxTanY;
+        widened = true;
+    }
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OldEffectFrustum, widened, !widened);
+    if (widened) {
+        LogOnce(loggedOldEffectFrustum,
+                "Katana widened OldEffect asymmetric culling frustum bounds.");
     }
 }
 
@@ -492,6 +524,9 @@ constexpr std::uint8_t kOldEffectProj1Bytes[]{
 constexpr std::uint8_t kOldEffectProj2Bytes[]{
     0xe8, 0x84, 0xd2, 0xc7, 0xfd, 0x48, 0x8b, 0x74, 0x24, 0x58, 0x0f, 0x28, 0x74, 0x24, 0x30, 0x0f,
 };
+constexpr std::uint8_t kOldEffectFrustumBytes[]{
+    0x0f, 0x28, 0xc6, 0xf3, 0x0f, 0x59, 0xc6, 0xf3, 0x41, 0x0f, 0x58, 0xc1, 0xe8, 0x66, 0xf0, 0x9e,
+};
 constexpr std::uint8_t kCsm1TanWidenBytes[]{
     0x48, 0x8b, 0x36, 0x48, 0x8d, 0x44, 0x24, 0x70, 0xf3, 0x0f, 0x10, 0x15, 0xbf, 0x62, 0x6f, 0x01,
 };
@@ -597,6 +632,7 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x236f85d, kSsao2RayParamBytes, &FixSsao2RayParam},
     Site{0x246a744, kOldEffectProj1Bytes, &PreserveOldEffectProj1},
     Site{0x246a877, kOldEffectProj2Bytes, &PreserveOldEffectProj2},
+    Site{0x24166f1, kOldEffectFrustumBytes, &WidenOldEffectFrustum},
     Site{0x1ebb939, kCsm1TanWidenBytes, &WidenShadowCasterTanY<0x70, 0xfc>},
     Site{0x1f09fef, kCsm2aTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
     Site{0x1f0a54b, kCsm2bTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
