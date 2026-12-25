@@ -1,3 +1,4 @@
+#include "katana_stereo_hotpath.hpp"
 #include "katana_test_helpers.hpp"
 #include "xr_blit.hpp"
 #include "xr_depth_blit.hpp"
@@ -1050,6 +1051,43 @@ bool TestStabilizeKatanaShadowCamera() {
         XMVectorSubtract(XMLoadFloat4(&walkEye), XMLoadFloat4(&gpEye))));
     if (!Near(movedDist, 150.0f, 1.0e-2f)) {
         std::fprintf(stderr, "FAIL: roomscale translation excess mismatch (got %g expected 150)\n", movedDist);
+        return false;
+    }
+
+    // 6. ShadowMaster mode (markDirty=false) stabilizes view/proj and clears roll
+    //    without arming dirty flags, and its modified view matrix no longer matches
+    //    the original rendered eye view matrix in KatanaPostBuildLightCameraCache.
+    auto masterCam = makeExtendedEyeCam(-30.0f, +10.0f, +20.0f, {-0.032f, 0.0f, 0.0f}, true);
+    KatanaPostBuildLightCameraCache cache{};
+    cache.RecordView(0x1000u, 0x2000u, true, gameplayEyeAtUp,
+                     std::span<const std::byte>{masterCam.data() + 0x80, 64});
+    std::array<std::byte, 48> lookedUp{};
+    // Heap pointer hit.
+    if (!cache.TryLookupViewOrMatrix(0x1000u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp) ||
+        lookedUp != gameplayEyeAtUp) {
+        std::fprintf(stderr, "FAIL: TryLookupViewOrMatrix heap hit failed\n");
+        return false;
+    }
+    // Unstabilized stack copy hit by 64-byte view matrix.
+    lookedUp.fill(std::byte{0});
+    if (!cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp) ||
+        lookedUp != gameplayEyeAtUp) {
+        std::fprintf(stderr, "FAIL: TryLookupViewOrMatrix stack-copy matrix hit failed\n");
+        return false;
+    }
+    if (!StabilizeKatanaShadowCamera(masterCam, gameplayEyeAtUp, false)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera(markDirty=false) failed\n");
+        return false;
+    }
+    float masterRoll = 1.0f;
+    std::memcpy(&masterRoll, masterCam.data() + 0x150, sizeof(masterRoll));
+    if (masterRoll != 0.0f || masterCam[0x160] != std::byte{0} || masterCam[0x161] != std::byte{0}) {
+        std::fprintf(stderr, "FAIL: markDirty=false left roll/dirty flags wrong\n");
+        return false;
+    }
+    // Already-stabilized stack copy must NOT re-match by matrix (prevents double 1.15x pad).
+    if (cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp)) {
+        std::fprintf(stderr, "FAIL: already-stabilized stack copy re-matched rendered view matrix\n");
         return false;
     }
 

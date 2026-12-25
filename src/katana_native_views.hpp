@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace dwvr {
 
@@ -79,5 +80,7 @@ bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes
                               std::uintptr_t* outScene = nullptr) noexcept;
 bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
                                  std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryGetKatanaGameplayEyeAtUpForCamera(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                          std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 
 }  // namespace dwvr

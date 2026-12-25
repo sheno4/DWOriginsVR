@@ -144,7 +144,8 @@ bool ApplyKatanaHeadCullingCameraNoHeader(std::span<std::byte> cameraNoHeader,
 // world-stable across head movement and identical between symmetric and
 // asymmetric VR projections.
 bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
-                                 std::span<const std::byte, 48> gameplayEyeAtUp) noexcept;
+                                 std::span<const std::byte, 48> gameplayEyeAtUp,
+                                 bool markDirty = true) noexcept;
 
 // Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
 // view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).

@@ -629,7 +629,8 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         }
         StoreRenderedCameraHistory(slot, eye, view);
         if (job.hasGameplayEyeAtUp) {
-            RecordPostBuildLightCamera(view, job.package, eye == 0, job.gameplayEyeAtUp);
+            RecordPostBuildLightCamera(view, job.package, eye == 0, job.gameplayEyeAtUp,
+                                       std::span<const std::byte, 64>{view + 0x80, 64});
         }
         job.views[eye] = view;
     }
