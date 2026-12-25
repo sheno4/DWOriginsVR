@@ -22,6 +22,8 @@ std::atomic<bool> loggedInvViewShear{};
 std::atomic<bool> loggedClusterLightV2{};
 std::atomic<bool> loggedStaticNature264{};
 std::atomic<bool> loggedRadialBlurCenter{};
+std::atomic<bool> loggedRadialLimbDarkenning{};
+std::atomic<bool> loggedVerticalLimbDarkenning{};
 
 void LogOnce(std::atomic<bool>& flag, const char* message) noexcept {
     if (!flag.exchange(true, std::memory_order_acq_rel)) {
@@ -432,6 +434,67 @@ void FixComposite2RadialBlurCenter(SafetyHookContext& ctx) noexcept {
         LogOnce(loggedRadialBlurCenter,
                 "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
     }
+    // 0x28A675A runs unconditionally on every Composite2 draw after
+    // cbComposite.g_vLimbDarkenningInfo ([rbx+0x50..+0x5C], written at
+    // 0x28A625F..0x28A626E). Composite2 PS evaluates radial vignette around
+    // hardcoded UV (0.5, 0.5) gated by `0.0f < cb2[5].w`, so zeroing +0x5C
+    // cleanly eliminates asymmetric nasal-edge darkening and peripheral rings.
+    float limbWeight = ReadAt<float>(ctx.rbx + 0x5c);
+    const bool limbNeutralized = NeutralizeKatanaStereoLimbDarkenningWeight(
+        {projection, 64}, limbWeight);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::LimbDarkenning, limbNeutralized,
+                              !limbNeutralized);
+    if (limbNeutralized) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x5c), &limbWeight, sizeof(limbWeight));
+        LogOnce(loggedRadialLimbDarkenning,
+                "Katana neutralized hardcoded-center radial LimbDarkenning vignette for VR stereo.");
+    }
+}
+
+void FixComposite2VerticalLimbDarkenning(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbx) {
+        return;
+    }
+    const auto* projection = ActiveStereoEyeProjection(work);
+    if (!projection) {
+        return;
+    }
+    // At 0x28A6B4E (`divss xmm9, xmm11`, version >= 0xB guaranteed),
+    // g_vCompositeLastViewport ([rbx+0xB0..+0xBF]), TopInfo ([rbx+0x190..+0x19C]),
+    // and BottomInfo weight/start/exp ([rbx+0x1A0/+0x1A4/+0x1AC]) are already
+    // populated while xmm9 (1.0f) / xmm11 (botSpan + 1e-4) is about to produce
+    // botInvSpan for [rbx+0x1A8].
+    const float vOffset = ReadAt<float>(ctx.rbx + 0xb4);
+    const float vScale = ReadAt<float>(ctx.rbx + 0xbc);
+    const float topWeight = ReadAt<float>(ctx.rbx + 0x190);
+    float topStart = ReadAt<float>(ctx.rbx + 0x194);
+    float topInvSpan = ReadAt<float>(ctx.rbx + 0x198);
+    const float botWeight = ReadAt<float>(ctx.rbx + 0x1a0);
+    float botStart = ReadAt<float>(ctx.rbx + 0x1a4);
+    const float botNum = ctx.xmm9.f32[0];
+    const float botDenom = ctx.xmm11.f32[0];
+    float botInvSpan = (std::isfinite(botNum) && std::isfinite(botDenom) && botDenom != 0.0f)
+                           ? (botNum / botDenom)
+                           : 0.0f;
+    const bool applied = RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+        {projection, 64}, vOffset, vScale,
+        topWeight, topStart, topInvSpan,
+        botWeight, botStart, botInvSpan);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::LimbDarkenning, applied, !applied);
+    if (applied) {
+        if (std::isfinite(topWeight) && topWeight > 0.0f) {
+            std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x194), &topStart, sizeof(topStart));
+            std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x198), &topInvSpan, sizeof(topInvSpan));
+        }
+        if (std::isfinite(botWeight) && botWeight > 0.0f &&
+            std::isfinite(botDenom) && botDenom != 0.0f) {
+            std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x1a4), &botStart, sizeof(botStart));
+            ctx.xmm9.f32[0] = botInvSpan * botDenom;
+        }
+        LogOnce(loggedVerticalLimbDarkenning,
+                "Katana remapped Composite2 vertical LimbDarkenning bounds to asymmetric VR elevation angles.");
+    }
 }
 
 void FixLegacyRadialBlurCenter(SafetyHookContext& ctx) noexcept {
@@ -503,7 +566,7 @@ void FixHdrVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (37 audited sites)
+// Build 21711288 byte signatures (33 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -593,6 +656,9 @@ constexpr std::uint8_t kStaticNature264ProjBytes[]{
 constexpr std::uint8_t kComposite2RadialBlurBytes[]{
     0x49, 0x81, 0x7b, 0x18, 0xe0, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x28, 0xbc, 0x24, 0x50, 0x01, 0x00,
 };
+constexpr std::uint8_t kComposite2VertLimbBytes[]{
+    0xf3, 0x45, 0x0f, 0x5e, 0xcb, 0xf3, 0x44, 0x0f, 0x11, 0x8b, 0xa8, 0x01, 0x00, 0x00, 0x44, 0x0f,
+};
 constexpr std::uint8_t kLegacyRadialBlurBytes[]{
     0x66, 0x0f, 0x7f, 0x46, 0x10, 0x4d, 0x85, 0xe4, 0x74, 0x06, 0xf3, 0x45, 0x0f, 0x10, 0x04, 0x24,
 };
@@ -633,6 +699,7 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x2382ee7, kClusterLightV2BBytes, &FixClusterLightV2Frustum},
     Site{0x264db68, kStaticNature264ProjBytes, &PreserveStaticNature264Proj},
     Site{0x28a675a, kComposite2RadialBlurBytes, &FixComposite2RadialBlurCenter},
+    Site{0x28a6b4e, kComposite2VertLimbBytes, &FixComposite2VerticalLimbDarkenning},
     Site{0x289f864, kLegacyRadialBlurBytes, &FixLegacyRadialBlurCenter},
     Site{0x1e8c62a, kApplyVRadialBlurBytes, &FixApplyVRadialBlurCenter},
     Site{0x1cb2229, kHdrVRadialBlurBytes, &FixHdrVRadialBlurCenter},

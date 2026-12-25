@@ -1648,6 +1648,130 @@ bool TestPreservedProjectionOldEffectMaxTan() {
     return true;
 }
 
+bool TestComposite2LimbDarkenningParity() {
+    auto makeProj = [](float degLeft, float degRight, float degUp, float degDown) {
+        const float l = std::tan(degLeft * kDeg);
+        const float r = std::tan(degRight * kDeg);
+        const float t = std::tan(degUp * kDeg);
+        const float b = std::tan(degDown * kDeg);
+        XMFLOAT4X4 p{};
+        p._11 = 2.0f / (r - l);
+        p._22 = 2.0f / (t - b);
+        p._31 = (r + l) / (r - l);
+        p._32 = (t + b) / (t - b);
+        p._33 = 16.0f / (250000.0f - 16.0f);
+        p._34 = -1.0f;
+        p._43 = (16.0f * 250000.0f) / (250000.0f - 16.0f);
+        std::array<std::byte, 64> bytes{};
+        std::memcpy(bytes.data(), &p, sizeof(p));
+        return bytes;
+    };
+
+    const auto asymNegY = makeProj(-54.0f, 40.0f, 44.0f, -55.0f);
+    const auto asymPosY = makeProj(-40.0f, 54.0f, 55.0f, -44.0f);
+    const auto symProj = makeProj(-54.0f, 54.0f, 55.0f, -55.0f);
+
+    // 1. Radial vignette weight neutralization (cb2[5].w)
+    {
+        float w = 0.65f;
+        if (!NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w) || w != 0.0f) {
+            std::fprintf(stderr, "FAIL: radial LimbDarkenning weight not zeroed on asymmetric proj\n");
+            return false;
+        }
+        w = 0.40f;
+        if (!NeutralizeKatanaStereoLimbDarkenningWeight(symProj, w) || w != 0.0f) {
+            std::fprintf(stderr, "FAIL: radial LimbDarkenning weight not zeroed on symmetric VR proj\n");
+            return false;
+        }
+        w = 0.0f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w)) {
+            std::fprintf(stderr, "FAIL: already-zero weight should return false\n");
+            return false;
+        }
+        w = -1.0f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w) || w != -1.0f) {
+            std::fprintf(stderr, "FAIL: negative engine sentinel weight should remain untouched\n");
+            return false;
+        }
+        std::array<std::byte, 64> badProj{};
+        w = 0.5f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(badProj, w) || w != 0.5f) {
+            std::fprintf(stderr, "FAIL: invalid projection should not modify weight\n");
+            return false;
+        }
+    }
+
+    // 2. Vertical vignette exact angle-space parity against Composite2 DXBC PS formula
+    //    (b1_n319_Apply_PS_aa75fdeffc279112.dxbc lines 212-252).
+    const auto evalVertFactor = [](float coord, float weight, float start, float invSpan, float expVal) {
+        if (weight <= 0.0f) return 1.0f;
+        const float t = (coord - start) * invSpan;
+        if (t >= 1.0f) return 1.0f - weight;
+        if (t <= 0.0f) return 1.0f;
+        const float fade = 1.0f - std::pow(t, expVal);
+        return (fade * fade) * weight + (1.0f - weight);
+    };
+
+    const std::array<std::pair<float, float>, 2> viewports{{{0.0f, 1.0f}, {0.10f, 0.80f}}};
+    for (const auto& [degUp, degDown] : std::array<std::pair<float, float>, 2>{{{44.0f, -55.0f}, {55.0f, -44.0f}}}) {
+        const auto& proj = (degUp < -degDown) ? asymNegY : asymPosY;
+        const float tUp = std::tan(degUp * kDeg);
+        const float tDown = std::tan(degDown * kDeg);
+        const float maxTanY = std::fmax(std::fabs(tUp), std::fabs(tDown));
+        for (const auto& [vOff, vScale] : viewports) {
+            const float topW = 0.72f;
+            const float botW = 0.58f;
+            const float origTopStart = (1.0f - (vOff + vScale)) + 0.70f * vScale;
+            const float origTopInvSpan = 1.0f / (0.25f * vScale);
+            const float origBotStart = vOff + 0.65f * vScale;
+            const float origBotInvSpan = 1.0f / (0.30f * vScale);
+            float remTopStart = origTopStart;
+            float remTopInvSpan = origTopInvSpan;
+            float remBotStart = origBotStart;
+            float remBotInvSpan = origBotInvSpan;
+            if (!RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+                    proj, vOff, vScale,
+                    topW, remTopStart, remTopInvSpan,
+                    botW, remBotStart, remBotInvSpan)) {
+                std::fprintf(stderr, "FAIL: vertical LimbDarkenning remap failed\n");
+                return false;
+            }
+            for (int i = 0; i <= 24; ++i) {
+                const float vAsym = static_cast<float>(i) / 24.0f;
+                const float tanY = tUp - vAsym * (tUp - tDown);
+                const float vSym = 0.5f * (1.0f - tanY / maxTanY);
+                const float r2zAsym = vOff + vScale * vAsym;
+                const float r2zSym = vOff + vScale * vSym;
+
+                const float fTopSym = evalVertFactor(1.0f - r2zSym, topW, origTopStart, origTopInvSpan, 1.8f);
+                const float fTopAsym = evalVertFactor(1.0f - r2zAsym, topW, remTopStart, remTopInvSpan, 1.8f);
+                const float fBotSym = evalVertFactor(r2zSym, botW, origBotStart, origBotInvSpan, 2.2f);
+                const float fBotAsym = evalVertFactor(r2zAsym, botW, remBotStart, remBotInvSpan, 2.2f);
+                if (!Near(fTopAsym, fTopSym, 1.0e-5f) || !Near(fBotAsym, fBotSym, 1.0e-5f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: vertical LimbDarkenning mismatch at vAsym=%g (up=%g down=%g vp=%g,%g): "
+                                 "top=%g vs %g, bot=%g vs %g\n",
+                                 vAsym, degUp, degDown, vOff, vScale, fTopAsym, fTopSym, fBotAsym, fBotSym);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Symmetric vertical projection (P._32 == 0) and inactive weights must be no-ops.
+    float ts = 0.7f, ti = 4.0f, bs = 0.7f, bi = 4.0f;
+    if (RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(symProj, 0.0f, 1.0f, 0.5f, ts, ti, 0.5f, bs, bi) ||
+        ts != 0.7f || ti != 4.0f || bs != 0.7f || bi != 4.0f) {
+        std::fprintf(stderr, "FAIL: symmetric vertical projection should not remap vertical LimbDarkenning\n");
+        return false;
+    }
+    if (RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(asymNegY, 0.0f, 1.0f, 0.0f, ts, ti, 0.0f, bs, bi)) {
+        std::fprintf(stderr, "FAIL: zero vertical weights should return false\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1672,6 +1796,7 @@ int main() {
     if (!TestComposite2RadialBlurViewportShift()) { std::fprintf(stderr, "FAIL: TestComposite2RadialBlurViewportShift\n"); return 1; }
     if (!TestStabilizeKatanaShadowCamera()) { std::fprintf(stderr, "FAIL: TestStabilizeKatanaShadowCamera\n"); return 1; }
     if (!TestPreservedProjectionOldEffectMaxTan()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionOldEffectMaxTan\n"); return 1; }
+    if (!TestComposite2LimbDarkenningParity()) { std::fprintf(stderr, "FAIL: TestComposite2LimbDarkenningParity\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

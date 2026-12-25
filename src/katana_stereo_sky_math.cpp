@@ -664,6 +664,62 @@ bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> 
     return true;
 }
 
+bool NeutralizeKatanaStereoLimbDarkenningWeight(std::span<const std::byte> projection,
+                                                float& inOutWeight) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) || !std::isfinite(inOutWeight) || inOutWeight <= 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    inOutWeight = 0.0f;
+    return true;
+}
+
+bool RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+    std::span<const std::byte> projection,
+    float vOffset, float vScale,
+    float topWeight, float& inOutTopStart, float& inOutTopInvSpan,
+    float botWeight, float& inOutBotStart, float& inOutBotInvSpan) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(vOffset) || !std::isfinite(vScale) || vScale <= 0.0f || vScale > 4.0f) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        std::fabs(p._32) <= 1.0e-5f) {
+        return false;
+    }
+    const float absP32 = std::fabs(p._32);
+    const float k = 1.0f + absP32;
+    const float negP32 = std::fmax(0.0f, -p._32);
+    bool applied = false;
+    if (std::isfinite(topWeight) && topWeight > 0.0f &&
+        std::isfinite(inOutTopStart) && std::isfinite(inOutTopInvSpan)) {
+        const float newStart = inOutTopStart * k - absP32 * (1.0f - vOffset) + vScale * negP32;
+        const float newInvSpan = inOutTopInvSpan / k;
+        if (std::isfinite(newStart) && std::isfinite(newInvSpan)) {
+            inOutTopStart = newStart;
+            inOutTopInvSpan = newInvSpan;
+            applied = true;
+        }
+    }
+    if (std::isfinite(botWeight) && botWeight > 0.0f &&
+        std::isfinite(inOutBotStart) && std::isfinite(inOutBotInvSpan)) {
+        const float newStart = inOutBotStart * k - absP32 * vOffset - vScale * negP32;
+        const float newInvSpan = inOutBotInvSpan / k;
+        if (std::isfinite(newStart) && std::isfinite(newInvSpan)) {
+            inOutBotStart = newStart;
+            inOutBotInvSpan = newInvSpan;
+            applied = true;
+        }
+    }
+    return applied;
+}
+
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,
                                            std::span<const std::byte> b,
                                            float jitterTolerance) noexcept {

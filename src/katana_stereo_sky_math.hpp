@@ -207,6 +207,25 @@ bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> 
                                                      float& inOutCenterX,
                                                      float& inOutCenterY) noexcept;
 
+// Neutralizes Composite2's hardcoded-(0.5, 0.5) radial vignette weight
+// (cbComposite.g_vLimbDarkenningInfo.w / LimbDarkenningLinFade at [rbx+0x5C]).
+// In Composite2 PS (cb2[5]), radial vignette has no center-offset uniform and
+// skips cleanly when !(0.0f < cb2[5].w), eliminating asymmetric nasal-edge
+// darkening mismatch and VR peripheral dark rings.
+bool NeutralizeKatanaStereoLimbDarkenningWeight(std::span<const std::byte> projection,
+                                                float& inOutWeight) noexcept;
+
+// Remaps Composite2's VerticalLimbDarkenningTopInfo/BottomInfo (cb2[25..26],
+// [rbx+0x190..+0x1AF]) from asymmetric eye vertical UV space into symmetric
+// bounding-frustum vertical angle space so top/bottom gradients evaluate at
+// identical 3D elevation angles without creeping downward on smaller upper FOV.
+// Returns false when P._32 == 0, invalid, or neither vertical fade is active.
+bool RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+    std::span<const std::byte> projection,
+    float vOffset, float vScale,
+    float topWeight, float& inOutTopStart, float& inOutTopInvSpan,
+    float botWeight, float& inOutBotStart, float& inOutBotInvSpan) noexcept;
+
 // Compare two 4x4 projection matrices while tolerating temporal subpixel
 // jitter in _31 (index 8) and _32 (index 9).
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,
