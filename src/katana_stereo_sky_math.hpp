@@ -199,6 +199,14 @@ bool ComputeKatanaAsymmetricRadialBlurCenterNdc(std::span<const std::byte> proje
                                                 float inNdcX, float inNdcY,
                                                 float& outNdcX, float& outNdcY) noexcept;
 
+// Shifts Composite2's cbComposite.g_vRadialBlurCenter ([rbx+0x80/+0x84], where
+// the shader evaluates (2*uv - 1) - center) by (-P._31 * uScale, +P._32 * vScale)
+// after Katana's version >= 4 viewport remap at 0x1428A6704..0x1428A6752.
+bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> projection,
+                                                     float uScale, float vScale,
+                                                     float& inOutCenterX,
+                                                     float& inOutCenterY) noexcept;
+
 // Compare two 4x4 projection matrices while tolerating temporal subpixel
 // jitter in _31 (index 8) and _32 (index 9).
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,

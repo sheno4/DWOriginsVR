@@ -638,6 +638,32 @@ bool ComputeKatanaAsymmetricRadialBlurCenterNdc(std::span<const std::byte> proje
     return true;
 }
 
+bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> projection,
+                                                     float uScale, float vScale,
+                                                     float& inOutCenterX,
+                                                     float& inOutCenterY) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(uScale) || uScale <= 0.0f || uScale > 4.0f ||
+        !std::isfinite(vScale) || vScale <= 0.0f || vScale > 4.0f ||
+        !std::isfinite(inOutCenterX) || !std::isfinite(inOutCenterY)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (std::fabs(p._31) <= 1.0e-5f && std::fabs(p._32) <= 1.0e-5f)) {
+        return false;
+    }
+    const float shiftedX = inOutCenterX - p._31 * uScale;
+    const float shiftedY = inOutCenterY + p._32 * vScale;
+    if (!std::isfinite(shiftedX) || !std::isfinite(shiftedY)) {
+        return false;
+    }
+    inOutCenterX = shiftedX;
+    inOutCenterY = shiftedY;
+    return true;
+}
+
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,
                                            std::span<const std::byte> b,
                                            float jitterTolerance) noexcept {

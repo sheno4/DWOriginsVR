@@ -15,7 +15,6 @@ namespace {
 std::atomic<bool> loggedSsaoRadius{};
 std::atomic<bool> loggedSsao2Ray{};
 std::atomic<bool> loggedOldEffectProj{};
-std::atomic<bool> loggedCsmProjRestore{};
 std::atomic<bool> loggedCsmTanWiden{};
 std::atomic<bool> loggedFrustumTwins{};
 std::atomic<bool> loggedInvViewShear{};
@@ -137,7 +136,10 @@ void PreserveOldEffectProj2(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Category 3: CSM / ShadowReg BuildProjection restores, tanf & frustum widen
+// Category 3: Shadow-caster tanf & asymmetric frustum corner widening
+// (CSM/ShadowReg cameras are stabilized to a symmetric wide bounding lens
+//  at copy time by StabilizeShadowBuilderCamera in katana_stereo_shadows_fx.cpp,
+//  so we must NOT re-inject left-eye asymmetric P._31/_32 offsets into them.)
 // ---------------------------------------------------------------------------
 
 enum class CamReg : std::uint8_t { Rdi, Rsi, Rbx };
@@ -149,25 +151,6 @@ std::uintptr_t SelectCamReg(const SafetyHookContext& ctx, CamReg reg) noexcept {
     case CamReg::Rbx: return ctx.rbx;
     }
     return 0;
-}
-
-template <std::ptrdiff_t DstProjOffset, CamReg SrcReg>
-void RestoreShadowProjLens(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
-        return;
-    }
-    const auto srcCam = SelectCamReg(ctx, SrcReg);
-    if (!srcCam) {
-        return;
-    }
-    const bool applied = ApplyKatanaAsymmetricFrustumLens(
-        {reinterpret_cast<std::byte*>(ctx.rbp + DstProjOffset), 64},
-        {reinterpret_cast<const std::byte*>(srcCam + 0xc0), 64});
-    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::CsmProjRestore, applied, !applied);
-    if (applied) {
-        LogOnce(loggedCsmProjRestore,
-                "Katana preserved asymmetric VR frustum offsets across shadow cascade camera copies.");
-    }
 }
 
 template <std::ptrdiff_t ProjOffset, std::ptrdiff_t AspectOffset>
@@ -402,18 +385,24 @@ void FixComposite2RadialBlurCenter(SafetyHookContext& ctx) noexcept {
     if (!projection) {
         return;
     }
-    // 0x28A633D..0x28A6359 writes (RadialBlurCenter.x, -RadialBlurCenter.y) into cbComposite2[+0x80/+0x84].
-    const float inNdcX = ReadAt<float>(ctx.rbx + 0x80);
-    const float inNdcY = -ReadAt<float>(ctx.rbx + 0x84);
-    float outNdcX = 0.0f;
-    float outNdcY = 0.0f;
-    const bool applied = ComputeKatanaAsymmetricRadialBlurCenterNdc({projection, 64}, inNdcX, inNdcY,
-                                                                    outNdcX, outNdcY);
+    // At 0x28A675A both version < 4 (0x28A633D..0x28A6359) and version >= 4
+    // (viewport-remapped overwrite at 0x28A6704..0x28A6752) have completed.
+    // Shift cbComposite.g_vRadialBlurCenter ([rbx+0x80/+0x84]) by
+    // (-P._31 * uScale, +P._32 * vScale) using the active viewport rect [rbp].
+    float uScale = 1.0f;
+    float vScale = 1.0f;
+    if (ctx.r8 && ReadAt<std::uint32_t>(ctx.r8 + 0x358) >= 4u && ctx.rbp) {
+        uScale = ReadAt<float>(ctx.rbp + 0x08);
+        vScale = ReadAt<float>(ctx.rbp + 0x0c);
+    }
+    float centerX = ReadAt<float>(ctx.rbx + 0x80);
+    float centerY = ReadAt<float>(ctx.rbx + 0x84);
+    const bool applied = ShiftKatanaAsymmetricComposite2RadialBlurCenter(
+        {projection, 64}, uScale, vScale, centerX, centerY);
     RecordKatanaAsymHookEvent(asym_probe::AsymHookId::RadialBlurCenter, applied, !applied);
     if (applied) {
-        const float negOutNdcY = -outNdcY;
-        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x80), &outNdcX, sizeof(outNdcX));
-        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x84), &negOutNdcY, sizeof(negOutNdcY));
+        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x80), &centerX, sizeof(centerX));
+        std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x84), &centerY, sizeof(centerY));
         LogOnce(loggedRadialBlurCenter,
                 "Katana aligned RadialBlur center to each eye's asymmetric VR optical axis.");
     }
@@ -488,7 +477,7 @@ void FixHdrVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (44 audited sites)
+// Build 21711288 byte signatures (37 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -502,27 +491,6 @@ constexpr std::uint8_t kOldEffectProj1Bytes[]{
 };
 constexpr std::uint8_t kOldEffectProj2Bytes[]{
     0xe8, 0x84, 0xd2, 0xc7, 0xfd, 0x48, 0x8b, 0x74, 0x24, 0x58, 0x0f, 0x28, 0x74, 0x24, 0x30, 0x0f,
-};
-constexpr std::uint8_t kCsm1ProjBytes[]{
-    0x0f, 0x28, 0x45, 0x30, 0x48, 0x8d, 0x55, 0x70, 0x0f, 0x28, 0x4d, 0x40, 0x0f, 0x28, 0x55, 0x50,
-};
-constexpr std::uint8_t kCsm2aProjBytes[]{
-    0x0f, 0x28, 0x45, 0x50, 0x48, 0x8d, 0x95, 0x90, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x4d, 0x60, 0x0f,
-};
-constexpr std::uint8_t kCsm2bProjBytes[]{
-    0x0f, 0x28, 0x45, 0x50, 0x48, 0x8d, 0x95, 0x90, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x4d, 0x60, 0x0f,
-};
-constexpr std::uint8_t kCsm2cProjBytes[]{
-    0x0f, 0x28, 0x45, 0x30, 0x48, 0x8d, 0x55, 0x70, 0x0f, 0x28, 0x4d, 0x40, 0x0f, 0x28, 0x55, 0x50,
-};
-constexpr std::uint8_t kCsm2dProjBytes[]{
-    0x0f, 0x28, 0x45, 0x50, 0x48, 0x8d, 0x95, 0x90, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x4d, 0x60, 0x0f,
-};
-constexpr std::uint8_t kCsm3ProjBytes[]{
-    0x0f, 0x28, 0x45, 0x50, 0x48, 0x8d, 0x95, 0x90, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x4d, 0x60, 0x0f,
-};
-constexpr std::uint8_t kShadowRegBProjBytes[]{
-    0x0f, 0x28, 0x45, 0xb0, 0x48, 0x8d, 0x55, 0xf0, 0x0f, 0x28, 0x4d, 0xc0, 0x0f, 0x28, 0x55, 0xd0,
 };
 constexpr std::uint8_t kCsm1TanWidenBytes[]{
     0x48, 0x8b, 0x36, 0x48, 0x8d, 0x44, 0x24, 0x70, 0xf3, 0x0f, 0x10, 0x15, 0xbf, 0x62, 0x6f, 0x01,
@@ -612,7 +580,7 @@ constexpr std::uint8_t kStaticNature264ProjBytes[]{
     0x0f, 0x28, 0x45, 0xe0, 0x4c, 0x8b, 0xc7, 0x0f, 0x28, 0x4d, 0xf0, 0x48, 0x8b, 0xd6, 0x0f, 0x11,
 };
 constexpr std::uint8_t kComposite2RadialBlurBytes[]{
-    0xf3, 0x0f, 0x11, 0x8b, 0x88, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x11, 0x93, 0x8c, 0x00, 0x00, 0x00,
+    0x49, 0x81, 0x7b, 0x18, 0xe0, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x28, 0xbc, 0x24, 0x50, 0x01, 0x00,
 };
 constexpr std::uint8_t kLegacyRadialBlurBytes[]{
     0x66, 0x0f, 0x7f, 0x46, 0x10, 0x4d, 0x85, 0xe4, 0x74, 0x06, 0xf3, 0x45, 0x0f, 0x10, 0x04, 0x24,
@@ -629,13 +597,6 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x236f85d, kSsao2RayParamBytes, &FixSsao2RayParam},
     Site{0x246a744, kOldEffectProj1Bytes, &PreserveOldEffectProj1},
     Site{0x246a877, kOldEffectProj2Bytes, &PreserveOldEffectProj2},
-    Site{0x1ebb8e1, kCsm1ProjBytes, &RestoreShadowProjLens<0x70, CamReg::Rdi>},
-    Site{0x1f09f81, kCsm2aProjBytes, &RestoreShadowProjLens<0x90, CamReg::Rsi>},
-    Site{0x1f0a4dd, kCsm2bProjBytes, &RestoreShadowProjLens<0x90, CamReg::Rsi>},
-    Site{0x1f0aa40, kCsm2cProjBytes, &RestoreShadowProjLens<0x70, CamReg::Rsi>},
-    Site{0x1f0b21f, kCsm2dProjBytes, &RestoreShadowProjLens<0x90, CamReg::Rsi>},
-    Site{0x1f2686f, kCsm3ProjBytes, &RestoreShadowProjLens<0x90, CamReg::Rsi>},
-    Site{0x1efecda, kShadowRegBProjBytes, &RestoreShadowProjLens<-0x10, CamReg::Rdi>},
     Site{0x1ebb939, kCsm1TanWidenBytes, &WidenShadowCasterTanY<0x70, 0xfc>},
     Site{0x1f09fef, kCsm2aTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
     Site{0x1f0a54b, kCsm2bTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
@@ -665,7 +626,7 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x2382a26, kClusterLightV2ABytes, &FixClusterLightV2Frustum},
     Site{0x2382ee7, kClusterLightV2BBytes, &FixClusterLightV2Frustum},
     Site{0x264db68, kStaticNature264ProjBytes, &PreserveStaticNature264Proj},
-    Site{0x28a6361, kComposite2RadialBlurBytes, &FixComposite2RadialBlurCenter},
+    Site{0x28a675a, kComposite2RadialBlurBytes, &FixComposite2RadialBlurCenter},
     Site{0x289f864, kLegacyRadialBlurBytes, &FixLegacyRadialBlurCenter},
     Site{0x1e8c62a, kApplyVRadialBlurBytes, &FixApplyVRadialBlurCenter},
     Site{0x1cb2229, kHdrVRadialBlurBytes, &FixHdrVRadialBlurCenter},

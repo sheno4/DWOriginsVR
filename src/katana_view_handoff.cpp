@@ -508,4 +508,9 @@ bool TryGetKatanaHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes
     return TryGetActiveHeadTracking(outAnchor, outEyes, outScene);
 }
 
+bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
+                                 std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
+    return TryGetPostBuildLightCamera(view, outGameplayEyeAtUp);
+}
+
 }  // namespace dwvr
