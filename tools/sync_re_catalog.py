@@ -21,7 +21,19 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 DOCS_DIR = REPO_ROOT / "docs"
 CATALOG_PATH = DOCS_DIR / "reverse-engineering-catalog.md"
+COMPANION_DOC_PATHS = (
+    DOCS_DIR / "project-overview.md",
+    DOCS_DIR / "maintenance-guide.md",
+    DOCS_DIR / "katana-camera.md",
+)
 IMAGE_BASE = 0x140000000
+
+COMPANION_HOOK_COUNT_RE = re.compile(
+    r"(?<![0-9A-Za-z_xX])\d+(?=\s*处(?:经静态反汇编|校验挂接点|完整\s*Hook|二进制\s*Hook|\s*Hook|挂接点))"
+)
+COMPANION_AUDIT_SUMMARY_RE = re.compile(
+    r"\b\d+\s+sites in\s+\d+\s+files,\s+0 findings\b"
+)
 
 sys.path.insert(0, str(TOOLS_DIR))
 import audit_stereo_hooks  # noqa: E402
@@ -216,7 +228,7 @@ def render_synced_catalog(catalog_text: str, hooks: list[HookEntry], branch: str
         branch_note = (
             f"当前分支：`{branch}`（`tools/audit_stereo_hooks.py` 校验 "
             f"**{file_count} 个现役文件 / {total} 处挂接点 / 0 项异常**；"
-            f"`main` 稳定基线为 18 个文件 / 275 处，`{branch}` 在其上增量扩展原生非对称渲染与自动 A/B 探针挂接点）"
+            f"`main` 稳定基线为 18 个文件 / 276 处，`{branch}` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）"
         )
     header_body = f"> - 静态审计结论：{branch_note}"
     updated = _replace_marked_block(updated, HEADER_START, HEADER_END, header_body)
@@ -357,14 +369,22 @@ def run_query(terms: list[str], hooks: list[HookEntry], nearby_window: int, limi
     return 0
 
 
+def render_synced_companion_doc(text: str, total: int, file_count: int) -> str:
+    updated = COMPANION_HOOK_COUNT_RE.sub(str(total), text)
+    updated = COMPANION_AUDIT_SUMMARY_RE.sub(
+        f"{total} sites in {file_count} files, 0 findings", updated
+    )
+    return updated
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--sync", action="store_true", help="Sync docs/reverse-engineering-catalog.md from src/*.cpp")
-    mode.add_argument("--check", action="store_true", help="Verify docs/reverse-engineering-catalog.md is synced and clean")
+    mode.add_argument("--sync", action="store_true", help="Sync reverse-engineering catalog and companion docs from src/*.cpp")
+    mode.add_argument("--check", action="store_true", help="Verify catalog and companion docs are synced and clean")
     mode.add_argument("--query", nargs="+", metavar="TERM", help="Query RVAs, VAs, pass IDs, structs, or symptoms")
     parser.add_argument("--nearby", type=lambda x: int(x, 0), default=0x2000, help="Nearby RVA search window (default 0x2000)")
     parser.add_argument("--limit", type=int, default=30, help="Max matches per section (default 30)")
@@ -372,6 +392,7 @@ def main() -> int:
 
     hooks = collect_hooks()
     branch = _git_branch()
+    file_count = len({h.file for h in hooks})
 
     if args.query:
         return run_query(args.query, hooks, args.nearby, args.limit)
@@ -380,36 +401,57 @@ def main() -> int:
     newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
     original_text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
     synced_text = render_synced_catalog(original_text, hooks, branch)
-    ctrl_chars = find_control_chars(synced_text)
+
+    doc_targets: list[tuple[Path, str, str, str]] = [(CATALOG_PATH, newline, original_text, synced_text)]
+    for comp_path in COMPANION_DOC_PATHS:
+        if not comp_path.exists():
+            continue
+        comp_raw = comp_path.read_bytes()
+        comp_nl = "\r\n" if b"\r\n" in comp_raw else "\n"
+        comp_orig = comp_raw.decode("utf-8").replace("\r\n", "\n")
+        comp_sync = render_synced_companion_doc(comp_orig, len(hooks), file_count)
+        doc_targets.append((comp_path, comp_nl, comp_orig, comp_sync))
 
     if args.check:
         ok = True
-        if ctrl_chars:
-            print(f"ERROR: Found {len(ctrl_chars)} stray control char(s) in {CATALOG_PATH.name}: {ctrl_chars[:5]}")
-            ok = False
-        if synced_text != original_text:
-            print(
-                f"ERROR: {CATALOG_PATH.name} is out of sync with src/ "
-                f"({len(hooks)} sites in {len({h.file for h in hooks})} files, branch={branch}). "
-                f"Run: python tools/sync_re_catalog.py --sync"
-            )
-            ok = False
+        for path, _, orig, synced in doc_targets:
+            ctrl = find_control_chars(orig)
+            if ctrl:
+                print(f"ERROR: Found {len(ctrl)} stray control char(s) in {path.name}: {ctrl[:5]}")
+                ok = False
+            if synced != orig:
+                print(
+                    f"ERROR: docs/{path.name} is out of sync with src/ "
+                    f"({len(hooks)} sites in {file_count} files, branch={branch}). "
+                    f"Run: python tools/sync_re_catalog.py --sync"
+                )
+                ok = False
         if ok:
+            checked_names = ", ".join(p.name for p, _, _, _ in doc_targets)
             print(
-                f"OK: docs/reverse-engineering-catalog.md is in sync "
-                f"({len(hooks)} sites in {len({h.file for h in hooks})} files, branch={branch}, 0 control chars)"
+                f"OK: all synced docs are up to date ({checked_names}; "
+                f"{len(hooks)} sites in {file_count} files, branch={branch}, 0 control chars)"
             )
             return 0
         return 1
 
-    if ctrl_chars:
-        print(f"WARNING: Found {len(ctrl_chars)} stray control char(s) in {CATALOG_PATH.name}: {ctrl_chars[:5]}")
-    CATALOG_PATH.write_bytes(synced_text.replace("\n", newline).encode("utf-8"))
+    any_ctrl = False
+    changed_names: list[str] = []
+    for path, nl, orig, synced in doc_targets:
+        ctrl = find_control_chars(synced)
+        if ctrl:
+            any_ctrl = True
+            print(f"WARNING: Found {len(ctrl)} stray control char(s) in {path.name}: {ctrl[:5]}")
+        if synced != orig or path == CATALOG_PATH:
+            path.write_bytes(synced.replace("\n", nl).encode("utf-8"))
+            if synced != orig:
+                changed_names.append(f"docs/{path.name}")
+    detail = ", ".join(changed_names) if changed_names else "no changes needed"
     print(
-        f"Synced docs/reverse-engineering-catalog.md "
-        f"({len(hooks)} sites in {len({h.file for h in hooks})} files, branch={branch})"
+        f"Synced RE catalog & companion docs ({len(hooks)} sites in {file_count} files, "
+        f"branch={branch}; updated: {detail})"
     )
-    return 0 if not ctrl_chars else 1
+    return 0 if not any_ctrl else 1
 
 
 if __name__ == "__main__":

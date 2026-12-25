@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -142,22 +143,34 @@ void WidenOldEffectFrustum(SafetyHookContext& ctx) noexcept {
     }
     // 0x2416590 (OldEffectFrustum, 10 callers) builds a symmetric culling cone from
     // CameraFields.verticalFov (+0x138) and aspect (+0x13C), ignoring P._31/P._32.
-    // Under asymmetric VR (including View 1 SetPreservedProjection), widen (xmm6=tanX,
-    // xmm8=tanY) to the exact outer asymmetric tangents so outer-edge VFX are never culled.
-    float maxTanX = 0.0f;
-    float maxTanY = 0.0f;
-    if (!ComputeKatanaAsymmetricMaxTan({reinterpret_cast<const std::byte*>(ctx.rbx + 0xb0), 64},
-                                       maxTanX, maxTanY)) {
+    // Under VR (including View 1 HUD-aligned morale VFX 0x280/0x281 and screen-edge
+    // effects), widen (xmm6=tanX, xmm8=tanY) to the outer asymmetric tangents with
+    // generous 1.50x padding so wide multi-particle emitters never pop off when their
+    // emitter origin crosses the eye boundary while particles remain visible inside.
+    constexpr float kOldEffectFrustumPad = 1.50f;
+    constexpr float kMaxOldEffectTan = 5.6712818f;  // tan(80 degrees)
+    float targetTanX = ctx.xmm6.f32[0];
+    float targetTanY = ctx.xmm8.f32[0];
+    if (!std::isfinite(targetTanX) || !std::isfinite(targetTanY) || targetTanX <= 0.0f || targetTanY <= 0.0f) {
         RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OldEffectFrustum, false, true);
         return;
     }
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (ComputeKatanaAsymmetricMaxTan({reinterpret_cast<const std::byte*>(ctx.rbx + 0xb0), 64},
+                                      maxTanX, maxTanY)) {
+        targetTanX = std::fmax(targetTanX, maxTanX);
+        targetTanY = std::fmax(targetTanY, maxTanY);
+    }
+    targetTanX = std::fmin(targetTanX * kOldEffectFrustumPad, kMaxOldEffectTan);
+    targetTanY = std::fmin(targetTanY * kOldEffectFrustumPad, kMaxOldEffectTan);
     bool widened = false;
-    if (maxTanX > ctx.xmm6.f32[0]) {
-        ctx.xmm6.f32[0] = maxTanX;
+    if (targetTanX > ctx.xmm6.f32[0]) {
+        ctx.xmm6.f32[0] = targetTanX;
         widened = true;
     }
-    if (maxTanY > ctx.xmm8.f32[0]) {
-        ctx.xmm8.f32[0] = maxTanY;
+    if (targetTanY > ctx.xmm8.f32[0]) {
+        ctx.xmm8.f32[0] = targetTanY;
         widened = true;
     }
     RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OldEffectFrustum, widened, !widened);

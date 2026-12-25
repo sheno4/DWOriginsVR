@@ -640,12 +640,12 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         if (job.effectsCameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
             if (job.captureRequested) {
                 // Widen BOTH View 1 (slot 1 & slot 7) culling frustums (+0x3980) to
-                // the binocular union so HUD-aligned morale VFX (0x280/0x281) and
-                // screen-edge VFX are never prematurely culled at either eye's nasal
-                // or outer asymmetric boundary (and never wiped by ExactMirrorMask).
+                // a generous 1.60x binocular union so HUD-aligned morale VFX (0x280/0x281)
+                // and screen-edge VFX are never prematurely culled at either eye's nasal
+                // or outer asymmetric boundary.
                 const bool widened = job.effectsCameras->WriteBinocularCullingFrustum(
                     std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
-                    true, true, 1.25f);
+                    true, true, 1.60f);
                 if (widened && FirstReport(Stage::BinocularEffectsFrustumWidened)) {
                     Log("Katana widened View 1 (slot 1/7) culling frustums to binocular union for morale/edge VFX coverage.");
                 }

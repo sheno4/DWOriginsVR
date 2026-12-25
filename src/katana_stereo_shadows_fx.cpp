@@ -308,12 +308,14 @@ void MirrorVfxSlotOpacity(SafetyHookContext& ctx, std::uint32_t slot, std::uintp
     std::size_t sourceOffset = 0;
     if (slot == kKatanaStereoRightSlot) {
         sourceOffset = 0x648;
+        ctx.xmm0.f32[0] = ReadAt<float>(effectObj + sourceOffset);
     } else if (slot == kKatanaEffectsRightSlot) {
         sourceOffset = 0x648 + sizeof(float);
+        // Preserve right-eye View 1 opacity if left eye faded out at the nasal edge.
+        ctx.xmm0.f32[0] = std::fmax(ctx.xmm0.f32[0], ReadAt<float>(effectObj + sourceOffset));
     } else {
         return;
     }
-    ctx.xmm0.f32[0] = ReadAt<float>(effectObj + sourceOffset);
     if (FirstReport(Stage::VfxSlotOpacityMirrored)) {
         Log("Katana mirrored per-view-slot VFX opacity from primary eye to right eye.");
     }

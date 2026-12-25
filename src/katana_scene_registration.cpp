@@ -284,7 +284,16 @@ void MirrorOldEffectMergeMask(SafetyHookContext& ctx) noexcept {
     const bool includeEffects = HasPreparedRightEffects(scene);
     bool clearedHidden = false;
     bool addedEffects = false;
-    const auto updated = ExactMirrorMask(mask, includeEffects, clearedHidden, addedEffects);
+    // Mirror slot 0 -> slot 6 strictly (hiding hidden battlefield models from right
+    // eye), but UNION View 1 effects (slot 1 | slot 7) so left-eye nasal culling on
+    // HUD-aligned morale VFX (0x280/0x281) can never wipe right-eye visibility.
+    std::uint32_t updated = ExactMirrorMask(mask, false, clearedHidden, addedEffects);
+    if (includeEffects && (updated & kEffectsMask) != 0 && (updated & kEffectsMask) != kEffectsMask) {
+        if ((updated & kRightEffectsBit) == 0) {
+            addedEffects = true;
+        }
+        updated |= kEffectsMask;
+    }
     if (updated != mask) {
         ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xffffffffu}) | updated;
         MaybeLogMirrorExtras(clearedHidden, addedEffects);

@@ -829,10 +829,25 @@ constexpr std::array kProbeSites{
     stock_stereo_detail::Site{kMatrixPerspectiveFovRhRva, kMatrixPerspectiveFovRhBytes, &ObservePerspectiveFovRhHook},
 };
 
+bool IsAsymmetricProbeEnabledByEnv() noexcept {
+    const auto matchesTruthy = [](const char* name) noexcept {
+        char buf[32]{};
+        const DWORD len = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+        if (len == 0 || len >= sizeof(buf)) {
+            return false;
+        }
+        return _stricmp(buf, "1") == 0 || _stricmp(buf, "true") == 0 || _stricmp(buf, "on") == 0;
+    };
+    return matchesTruthy("DWORIGINS_VR_ASYM_PROBE") || matchesTruthy("DWORIGINSVR_ASYM_PROBE");
+}
+
 }  // namespace
 
 bool InstallKatanaAsymmetricProbe(HMODULE game) noexcept {
     if (!game) return false;
+    if (!IsAsymmetricProbeEnabledByEnv()) {
+        return false;
+    }
     if (g_probe.load(std::memory_order_acquire) != nullptr) return true;
 
     auto* image = reinterpret_cast<std::byte*>(game);

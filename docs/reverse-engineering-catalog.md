@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 325 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 275 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 325 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 276 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -215,8 +215,9 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
 6. **`Composite2` 径向模糊中心 `0x28A6704..0x28A6752` 已核实为 NDC `[-1, +1]` 空间**：公式精确匹配 `(-P._31*uScale, +P._32*vScale)`，无 2× 系数错位，排查技能模糊/重影时无需重拆该段。
 7. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
-8. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）纯当帧哨兵**：`xmm12.f32[0] = -1.0f` 是引擎原生忽略历史 froxel 的哨兵，VR 立体下必须无条件写入 `-1.0f`，否则快速转头会出现窗光/体积光残影闪现。
-9. **View 1 士气 UI 裁切与远景阴影边界下限**：`MirrorOldEffectMergeMask (0x1A1BD1C)` 会将左眼 `views[1]` 裁掉的位镜像清掉右眼 `views[7]`，故 `views[1/7]+0x3980` 必须同时扩宽至 1.25× 双目并集；`StabilizeKatanaShadowCamera` 在非对称下需保留 `1.65×` 水平 / `1.45×` 垂直余量与 `30°` 偏航全追随角（同时维持 `15°` 死区稳像），防止远景 CSM 阴影在眼边被裁。
+8. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）纯当帧哨兵**：两条路径分别在 `0x2661DD6` 与 `0x26623BB` 将 `xmm12` 写入 `[rbx+0x1e4]`（即 `[r13+0xb4]`）；`-1.0f` 是引擎原生忽略历史 froxel 的哨兵，VR 立体下无条件写入 `-1.0f`。若开启 DLSS/DLAA 后窗光等无运动矢量的透明光束在快速转头时仍有短暂残影，属于 DLSS 时域历史拖影而非体积雾。
+9. **View 1 士气 UI 裁切与远景阴影边界下限**：`OldEffectFrustum (0x24166F1)` 必须带 `1.50×` 余量（防止宽幅士气特效发射器中心触碰眼边时整组被裁），`views[1/7]+0x3980` 扩宽至 `1.60×` 双目并集，`MirrorOldEffectMergeMask (0x1A1BD1C)` 对 View 1 位（`slot 1 | slot 7`）做并集保留且 `MirrorVfxSlotOpacity` 对 `slot 7` 取 `fmax`，防止左眼鼻侧边界误杀右眼士气 UI；`StabilizeKatanaShadowCamera` 保留 `1.65×` 水平 / `1.45×` 垂直余量与 `30°` 偏航全追随角（同时维持 `15°` 死区稳像）。
+10. **自动 A/B 诊断探针（`katana_asymmetric_probe.cpp`）默认关闭**：日常游玩不安装 4 处探针 Hook、不触发 120 帧锁姿态回读；仅在设置环境变量 `DWORIGINS_VR_ASYM_PROBE=1` 时启用（静态审计仍覆盖全部 4 处签名）。
 
 ---
 
