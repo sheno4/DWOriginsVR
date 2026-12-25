@@ -228,7 +228,7 @@ def render_synced_catalog(catalog_text: str, hooks: list[HookEntry], branch: str
         branch_note = (
             f"当前分支：`{branch}`（`tools/audit_stereo_hooks.py` 校验 "
             f"**{file_count} 个现役文件 / {total} 处挂接点 / 0 项异常**；"
-            f"`main` 稳定基线为 18 个文件 / 276 处，`{branch}` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）"
+            f"`main` 稳定基线为 18 个文件 / 279 处，`{branch}` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）"
         )
     header_body = f"> - 静态审计结论：{branch_note}"
     updated = _replace_marked_block(updated, HEADER_START, HEADER_END, header_body)

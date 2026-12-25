@@ -377,6 +377,53 @@ void TestStereoDirectionalShadowSwap() {
     EXPECT(readPtr(rightWrapper, 0x20) == &rightHolder);
 }
 
+void TestStereoLocalLightListSwap() {
+    alignas(16) std::array<std::byte, 0x3e00> leftView{};
+    alignas(16) std::array<std::byte, 0x3e00> rightView{};
+    int leftPt = 1, leftSpot = 2, leftShadow = 3, leftSpecial = 4;
+    int rightPt = 11, rightSpot = 12, rightShadow = 13, rightSpecial = 14;
+    const auto writePtr = [](std::array<std::byte, 0x3e00>& buf, std::size_t off, const void* ptr) {
+        std::memcpy(buf.data() + off, &ptr, sizeof(ptr));
+    };
+    const auto readPtr = [](const std::array<std::byte, 0x3e00>& buf, std::size_t off) {
+        const void* ptr{};
+        std::memcpy(&ptr, buf.data() + off, sizeof(ptr));
+        return ptr;
+    };
+    writePtr(leftView, dwvr::kViewPointLightListOffset, &leftPt);
+    writePtr(leftView, dwvr::kViewSpotLightListOffset, &leftSpot);
+    writePtr(leftView, dwvr::kViewShadowLightListOffset, &leftShadow);
+    writePtr(leftView, dwvr::kViewSpecialLightListOffset, &leftSpecial);
+    writePtr(rightView, dwvr::kViewPointLightListOffset, &rightPt);
+    writePtr(rightView, dwvr::kViewSpotLightListOffset, &rightSpot);
+    writePtr(rightView, dwvr::kViewShadowLightListOffset, &rightShadow);
+    writePtr(rightView, dwvr::kViewSpecialLightListOffset, &rightSpecial);
+
+    dwvr::StereoLocalLightListSwap swap{};
+    EXPECT(!swap.Activate(nullptr, rightView.data()));
+    EXPECT(!swap.Activate(leftView.data(), leftView.data()));
+    EXPECT(swap.Activate(leftView.data(), rightView.data()));
+    EXPECT(swap.active);
+    EXPECT(readPtr(rightView, dwvr::kViewPointLightListOffset) == &leftPt);
+    EXPECT(readPtr(rightView, dwvr::kViewSpotLightListOffset) == &leftSpot);
+    EXPECT(readPtr(rightView, dwvr::kViewShadowLightListOffset) == &leftShadow);
+    EXPECT(readPtr(rightView, dwvr::kViewSpecialLightListOffset) == &leftSpecial);
+
+    swap.Restore();
+    EXPECT(!swap.active);
+    EXPECT(readPtr(rightView, dwvr::kViewPointLightListOffset) == &rightPt);
+    EXPECT(readPtr(rightView, dwvr::kViewSpotLightListOffset) == &rightSpot);
+    EXPECT(readPtr(rightView, dwvr::kViewShadowLightListOffset) == &rightShadow);
+    EXPECT(readPtr(rightView, dwvr::kViewSpecialLightListOffset) == &rightSpecial);
+
+    // Null point+spot lists on left must fail cleanly without mutating right.
+    writePtr(leftView, dwvr::kViewPointLightListOffset, nullptr);
+    writePtr(leftView, dwvr::kViewSpotLightListOffset, nullptr);
+    EXPECT(!swap.Activate(leftView.data(), rightView.data()));
+    EXPECT(readPtr(rightView, dwvr::kViewPointLightListOffset) == &rightPt);
+    EXPECT(readPtr(rightView, dwvr::kViewSpotLightListOffset) == &rightSpot);
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +431,7 @@ int main() {
     TestPreExposureSync();
     TestStereoStaticShadowCacheState();
     TestStereoDirectionalShadowSwap();
+    TestStereoLocalLightListSwap();
     TestNativeEa2TextureValidation();
     TestRightEyeEa2SwapPlan();
     TestEa2ComputePassClassification();

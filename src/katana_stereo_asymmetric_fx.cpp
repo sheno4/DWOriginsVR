@@ -17,7 +17,6 @@ std::atomic<bool> loggedSsaoRadius{};
 std::atomic<bool> loggedSsao2Ray{};
 std::atomic<bool> loggedOldEffectProj{};
 std::atomic<bool> loggedOldEffectFrustum{};
-std::atomic<bool> loggedCsmTanWiden{};
 std::atomic<bool> loggedFrustumTwins{};
 std::atomic<bool> loggedInvViewShear{};
 std::atomic<bool> loggedClusterLightV2{};
@@ -181,10 +180,10 @@ void WidenOldEffectFrustum(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Category 3: Shadow-caster tanf & asymmetric frustum corner widening
-// (CSM/ShadowReg cameras are stabilized to a symmetric wide bounding lens
-//  at copy time by StabilizeShadowBuilderCamera in katana_stereo_shadows_fx.cpp,
-//  so we must NOT re-inject left-eye asymmetric P._31/_32 offsets into them.)
+// Category 3: Asymmetric frustum corner widening (non-CSM builders)
+// (CSM/ShadowReg cameras are already stabilized to a symmetric wide bounding
+//  lens by StabilizeShadowBuilderCamera, so the 6 CsmTanWiden hooks were 100%
+//  no-op and have been removed to eliminate hot-path trampoline overhead.)
 // ---------------------------------------------------------------------------
 
 enum class CamReg : std::uint8_t { Rdi, Rsi, Rbx };
@@ -196,24 +195,6 @@ std::uintptr_t SelectCamReg(const SafetyHookContext& ctx, CamReg reg) noexcept {
     case CamReg::Rbx: return ctx.rbx;
     }
     return 0;
-}
-
-template <std::ptrdiff_t ProjOffset, std::ptrdiff_t AspectOffset>
-void WidenShadowCasterTanY(SafetyHookContext& ctx) noexcept {
-    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
-        return;
-    }
-    const float aspect = ReadAt<float>(ctx.rbp + AspectOffset);
-    float widened = 0.0f;
-    const bool applied = ComputeKatanaAsymmetricWidenTanY(
-        {reinterpret_cast<const std::byte*>(ctx.rbp + ProjOffset), 64},
-        aspect, ctx.xmm0.f32[0], widened);
-    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::CsmTanWiden, applied, !applied);
-    if (applied) {
-        ctx.xmm0.f32[0] = widened;
-        LogOnce(loggedCsmTanWiden,
-                "Katana widened shadow-caster culling tangents for asymmetric VR eye lenses.");
-    }
 }
 
 template <CamReg SrcReg, bool MirrorSecondaryStackPair>
@@ -540,24 +521,6 @@ constexpr std::uint8_t kOldEffectProj2Bytes[]{
 constexpr std::uint8_t kOldEffectFrustumBytes[]{
     0x0f, 0x28, 0xc6, 0xf3, 0x0f, 0x59, 0xc6, 0xf3, 0x41, 0x0f, 0x58, 0xc1, 0xe8, 0x66, 0xf0, 0x9e,
 };
-constexpr std::uint8_t kCsm1TanWidenBytes[]{
-    0x48, 0x8b, 0x36, 0x48, 0x8d, 0x44, 0x24, 0x70, 0xf3, 0x0f, 0x10, 0x15, 0xbf, 0x62, 0x6f, 0x01,
-};
-constexpr std::uint8_t kCsm2aTanWidenBytes[]{
-    0x8b, 0x86, 0x10, 0x0e, 0x00, 0x00, 0x0f, 0x28, 0xe8, 0xf3, 0x0f, 0x10, 0xb5, 0x1c, 0x01, 0x00,
-};
-constexpr std::uint8_t kCsm2bTanWidenBytes[]{
-    0x8b, 0x86, 0x10, 0x0e, 0x00, 0x00, 0x0f, 0x28, 0xe8, 0xf3, 0x0f, 0x10, 0xb5, 0x1c, 0x01, 0x00,
-};
-constexpr std::uint8_t kCsm2cTanWidenBytes[]{
-    0x8b, 0x86, 0x10, 0x0e, 0x00, 0x00, 0x0f, 0x28, 0xd0, 0xf3, 0x0f, 0x10, 0x9d, 0xfc, 0x00, 0x00,
-};
-constexpr std::uint8_t kCsm2dTanWidenBytes[]{
-    0x8b, 0x86, 0x10, 0x0e, 0x00, 0x00, 0x0f, 0x28, 0xd0, 0xf3, 0x0f, 0x10, 0x9d, 0x1c, 0x01, 0x00,
-};
-constexpr std::uint8_t kCsm3TanWidenBytes[]{
-    0x8b, 0x86, 0x10, 0x0e, 0x00, 0x00, 0x0f, 0x28, 0xd0, 0xf3, 0x0f, 0x10, 0x9d, 0x1c, 0x01, 0x00,
-};
 constexpr std::uint8_t kFrustumWiden2391585Bytes[]{
     0xe8, 0xc6, 0xaa, 0xff, 0xff, 0x44, 0x0f, 0x28, 0x84, 0x24, 0xb0, 0x05, 0x00, 0x00, 0x33, 0xf6,
 };
@@ -646,12 +609,6 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x246a744, kOldEffectProj1Bytes, &PreserveOldEffectProj1},
     Site{0x246a877, kOldEffectProj2Bytes, &PreserveOldEffectProj2},
     Site{0x24166f1, kOldEffectFrustumBytes, &WidenOldEffectFrustum},
-    Site{0x1ebb939, kCsm1TanWidenBytes, &WidenShadowCasterTanY<0x70, 0xfc>},
-    Site{0x1f09fef, kCsm2aTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
-    Site{0x1f0a54b, kCsm2bTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
-    Site{0x1f0aa98, kCsm2cTanWidenBytes, &WidenShadowCasterTanY<0x70, 0xfc>},
-    Site{0x1f0b27c, kCsm2dTanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
-    Site{0x1f268cc, kCsm3TanWidenBytes, &WidenShadowCasterTanY<0x90, 0x11c>},
     Site{0x2391585, kFrustumWiden2391585Bytes, &WidenFrustumCornerTwin<CamReg::Rdi, false>},
     Site{0x23a5f63, kFrustumWiden23a5f63Bytes, &WidenFrustumCornerTwin<CamReg::Rdi, false>},
     Site{0x23a9a53, kFrustumWiden23a9a53Bytes, &WidenFrustumCornerTwin<CamReg::Rsi, false>},

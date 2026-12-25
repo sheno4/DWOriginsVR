@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 325 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 321 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 325 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 276 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 321 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -102,13 +102,13 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 325 处二进制挂接点按子系统分布总览
+## 2. 全部 321 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与 OldEffect 合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 42 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
-| `src/katana_stereo_asymmetric_fx.cpp` | 38 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
+| `src/katana_stereo_shadows_fx.cpp` | 44 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
+| `src/katana_stereo_asymmetric_fx.cpp` | 32 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
 | `src/katana_stereo_sky.cpp` | 26 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_stereo_water_fx.cpp` | 18 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
@@ -126,7 +126,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **325** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **321** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -161,7 +161,7 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 | **1. 双目并集 CPU 裁剪视锥与软件遮挡** | 引擎裁剪器硬编码读取 `views[0]+0x3980`，`OcclUpdateAll (0x1EB8B80 -> 0x23FEF00)` 用左眼窄视锥建软件遮挡体，且 `views[1]/views[7]+0x3980`（士气 UI）和 `views[6]+0x3980` 未扩宽导致边缘/快速转头消失 | `katana_native_views.cpp` 在 `0x1EB8B80` 注入 1.25× 双目并集 `CameraFields`，并在 `VerifyConstructedView` 对 `views[0/6]`（1.20×）与 `views[1/7]`（1.25×）同步写入 `WriteBinocularCullingFrustum` |
 | **2. SSAO 射线与半径对称** | SSAO 重建深度射线未含 `P._31/_32`，且 `0x236ECDF` 用 `(-1+P._31)/P._11` 替代 `-1/P._11` 导致左右眼半径不对称 | `0x1CF5AD8`/`0x1CF6F96`/`0x236F85D` 写入非对称 UV→View 射线；`0x236ECE7` 恢复对称半径 `-1/P._11` |
 | **3. `View^-1` 第 2 行剪切（13 处）** | 体积雾、高程雾、大气渐变、HDR、后处理等 13 处着色器用对称 `(tanX, tanY)` 生成视空间射线再乘 `View^-1`，丢弃了 `P._31/_32` | 将 `View^-1` 第 2 行（后向轴）剪切为 `R2' = R2 - (P._31/P._11)*R0 - (P._32/P._22)*R1`（`R0/R1/R3` 原样不动），使对称射线乘 `View^-1'` 精确往返原非对称 NDC（覆盖 `0x1CB2876`、`0x1E8C9F7`、`0x2661B5E`/`0x2662143`、`0x236B2A0`/`0x236C3AA`、`0x238327D`、`0x1ADC709`/`0x1ADE173`/`0x1ADF7A2`/`0x1AE0859`/`0x1AE9BDB`、`0x1DE3D63`） |
-| **4. 阴影/视锥四角扩宽（14 处）** | 6 处 Shadow-caster `tanf` 与 7 处 `FrustumCornerTwins` + `0x23A9612` 仅从对称 `(vfov, aspect)` 推角点 | 用 `ComputeKatanaAsymmetricWidenTanY` 与 `ComputeKatanaAsymmetricMaxTan` 扩宽至完整外包络 |
+| **4. 非 CSM 视锥四角扩宽（7 处）** | 7 处 `FrustumCornerTwins` 仅从对称 `(vfov, aspect)` 推角点（6 处 CSM `tanf` 与 `0x23A9612` 因 `StabilizeShadowBuilderCamera` 已将阴影相机转为对称宽视锥、实测 79 万次 0 命中，已清理） | 用 `ComputeKatanaAsymmetricMaxTan` 扩宽至完整外包络 |
 | **5. 投影重建防覆盖** | `OldEffect::SetCamera`（`0x246A744`/`0x246A877`）、`ClusterLight` v1/v2（`0x2372DF4`/`0x2373286`/`0x2382A26`/`0x2382EE7`）、`StaticNature`（`0x1ED85FC`/`0x264DB68`）、`OceanSim`（`0x2668B13`/`0x266B4B2`）、`HorizonClipA`（`0x267CB5D`）内部重调 `BuildProjection (0x23BFCF0)` 把 `_31/_32` 清零 | 全部在重算后恢复非对称 `_11/_22/_31/_32`（`OldEffectProj2` 按 `_34 = -1/far` 缩放） |
 | **6. 径向模糊光学中心（4 路径）** | 冲刺径向模糊中心默认在屏幕几何中心 `(0.5, 0.5)`，非对称下偏离各眼真实光轴导致左右眼模糊方向打架 | 覆盖 `Composite2 (0x28A675A)`、`Legacy (0x289F864)`、`Apply (0x1E8C62A)`、`HDR (0x1CB2229)` 4 条路径，按 `(-P._31, +P._32)` 与视口缩放校准至各眼光轴 |
 | **7. View 1 屏幕边缘 VFX 与 `OldEffectFrustum`** | `SetPreservedProjection` 将 View 1 投影等效映射至非对称裁剪窗口，导致对称 `vfov`（`56.1°→48.1°`）与 `aspect`（`1.778→1.707`）收缩，被 `OldEffectFrustum` 误裁边缘特效 | 详见 3.3 节，`0x24166F1` 扩宽 `OldEffectFrustum` 视锥 |
@@ -211,7 +211,9 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 1. **`#328 StaticScreenLayout` 在整个雪地战斗中 `fallback=0/0`**：没有任何未绑定世界坐标的屏幕边 UI 走 `#328`；`#334 StaticScreenLayout` 永远在世界锁定 4:3 弧面柱面层上且 `asym=0`。任何“跟着头显在眼前的屏幕边缘特效”都在 `#319 Apply` 或 `#322 OldEffect (View 1)`，不要再查 `#328`/`#334`。
 2. **`SetPreservedProjection` 数学已逐像素验算等价**：对通过 `views[1]/views[7]` 的 `viewProj` 投影的任意 3D 顶点，非对称下 `SetPreservedProjection` 落点与 `main` 的“对称投影 + OpenXR UV 裁剪”逐像素一致；若 `#322` 仍有异常，优先检查裁剪（如 `OldEffectFrustum`）或 2D/屏幕 UV 特效，不必怀疑投影符号。
 3. **禁止按运行时（如 SteamVR vs VirtualDesktop）分叉 HUD 或渲染策略**：统一走标准 OpenXR 柱面层与共享投影逻辑。
-4. **主太阳 CSM 共享是静态阴影缓存热命中的前提**：只能共享主方向光 `ShadowWrapper +0x08/+0x20`，不能共享局部点/聚光灯阴影，否则细栅栏闪烁和局部光源错位会回归。
+4. **主太阳 CSM + `#28 LightPass` 局部灯阴影安全共享规则**：
+   - 主方向光 CSM 仅共享 `ShadowWrapper +0x08/+0x20`，**绝不跳过**右眼 `SubLightShadow (+0x30..+0x48)` 与 `TertiaryShadow (+0x50)`；
+   - `#28 LightPass`（`0x1FA629D` / `0x1FAA3BA` / `0x1FAD9A2`）在 `0x1EA3435 -> 0x1EFEE30/0x1EF9C70/0x1EFA680` 中生成的 `view+0x3C78`（点光）、`+0x3C80`（聚光）、`+0x3D50`（投影灯链表）、`+0x3D58`（体积灯链表）均为纯世界空间数据；右眼必须先由 `StereoLocalLightListSwap` 临时指向左眼的 4 份列表（确保灯光下标与共享图集 slice、`renderContext+0xB0` 阴影矩阵 100% 一一对应，彻底根除人物斜向白斑），方可安全跳过右眼重复绘制，离开封装图时无条件还原。
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
 6. **`Composite2` 径向模糊中心 `0x28A6704..0x28A6752` 已核实为 NDC `[-1, +1]` 空间**：公式精确匹配 `(-P._31*uScale, +P._32*vScale)`，无 2× 系数错位，排查技能模糊/重影时无需重拆该段。
 7. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
@@ -257,7 +259,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 325 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
+## 6. 附录：全部 321 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -422,7 +424,7 @@ python tools/sync_re_catalog.py --check
 | `0x1F554DE` | `kStaticTerrainMaskBytes` | `RegisterRightStaticTerrain` | 9 |
 | `0x1F56A81` | `kFrustumR15Bytes` | `ExtendFrustumCheckR15` | 12 |
 
-### `katana_stereo_asymmetric_fx.cpp`（38 处）
+### `katana_stereo_asymmetric_fx.cpp`（32 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -436,12 +438,6 @@ python tools/sync_re_catalog.py --check
 | `0x1DE3D63` | `kApplySubInvView1de3d63Bytes` | `ShearApplySubInvView` | 16 |
 | `0x1E8C62A` | `kApplyVRadialBlurBytes` | `FixApplyVRadialBlurCenter` | 16 |
 | `0x1E8C9F7` | `kAtmosRampInvViewBytes` | `ShearAtmosRampInvView` | 16 |
-| `0x1EBB939` | `kCsm1TanWidenBytes` | `WidenShadowCasterTanY<0x70` | 16 |
-| `0x1F09FEF` | `kCsm2aTanWidenBytes` | `WidenShadowCasterTanY<0x90` | 16 |
-| `0x1F0A54B` | `kCsm2bTanWidenBytes` | `WidenShadowCasterTanY<0x90` | 16 |
-| `0x1F0AA98` | `kCsm2cTanWidenBytes` | `WidenShadowCasterTanY<0x70` | 16 |
-| `0x1F0B27C` | `kCsm2dTanWidenBytes` | `WidenShadowCasterTanY<0x90` | 16 |
-| `0x1F268CC` | `kCsm3TanWidenBytes` | `WidenShadowCasterTanY<0x90` | 16 |
 | `0x236B2A0` | `kHeightFogInvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::HeightFogInvView>` | 16 |
 | `0x236C3AA` | `kFog2InvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::HeightFogInvView>` | 16 |
 | `0x236ECE7` | `kSsaoRadiusScaleBytes` | `FixSsaoRadiusScale` | 16 |
@@ -485,7 +481,7 @@ python tools/sync_re_catalog.py --check
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（42 处）
+### `katana_stereo_shadows_fx.cpp`（44 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -517,12 +513,14 @@ python tools/sync_re_catalog.py --check
 | `0x1F267B2` | `kShadowBuilderCsm2aCopyBytes` | `StabilizeShadowBuilderCamera<-0x30` | 16 |
 | `0x1F90706` | `kDeferredPointShadowGateBytes` | `EnableDeferredRightPointShadow` | 16 |
 | `0x1F9C415` | `kOldEffectSlot0Bytes` | `EnableRightOldEffectPass` | 15 |
+| `0x1FA629D` | `kLocalLightShadowGateBytes` | `ShareStereoLocalLightShadows` | 16 |
+| `0x1FAA3BA` | `kLocalLightShadowDx12GateBytes` | `ShareStereoLocalLightShadowsDx12` | 16 |
+| `0x1FAD9A2` | `kLocalLightShadowDx12TailBytes` | `RecordLeftLocalLightShadowFlagsDx12` | 16 |
 | `0x1FD2757` | `kApplyAspectBytes` | `FixApplyAspect` | 14 |
 | `0x2190F0A` | `kVfxSlotOpacityABytes` | `MirrorVfxSlotOpacityA` | 16 |
 | `0x2191463` | `kVfxSlotOpacityBBytes` | `MirrorVfxSlotOpacityB` | 16 |
 | `0x2372DF4` | `kClusterCullFrustum1Bytes` | `FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum1>` | 16 |
 | `0x2373286` | `kClusterCullFrustum2Bytes` | `FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum2>` | 16 |
-| `0x23A9612` | `kCsmShadowFrustumTanBytes` | `WidenCsmShadowFrustum` | 16 |
 | `0x2661C2F` | `kVolumetricFogHistory1Bytes` | `DisableVolumetricFogCrossEyeHistory` | 16 |
 | `0x2662214` | `kVolumetricFogHistory2Bytes` | `DisableVolumetricFogCrossEyeHistory` | 16 |
 | `0x28942A4` | `kLensFlareAspectBytes` | `FixGlareHardcodedAspect` | 17 |
