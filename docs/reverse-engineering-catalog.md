@@ -186,7 +186,7 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 - **执行链**：`#319 Apply (0x1FD2300)` → `0x1DE37F0`/`0x1DE3BC0`/`0x1DE3DF0` → 4+2 次资源绑定 `0x1FD5AF0` → `Composite2 (0x28A5AF0)`。
 - **`Composite2 (0x28A5AF0)` 关键常量缓冲 `cbComposite`（`rbx`）布局**：
   - `+0x20/+0x24`（`+0x28` 启用）：`LensFlareProjPosFovScale`（来自 `[r8+0x138]`，`0x28A6020` 按 `u=0.5*X+0.5, v=0.5-0.5*Y` 转 UV 并乘视口宽高，注意源坐标本身由带非对称的 `viewProj` 投影得出，不应额外二次偏移）。
-  - `+0x80/+0x84`：`g_vRadialBlurCenter`（`version < 4` 写于 `0x28A633D..0x28A6359`，`version >= 4` 视口重映射覆写于 `0x28A6704..0x28A6752`；`FixComposite2RadialBlurCenter` 挂于汇合点 `0x28A675A`，按 `(-P._31*uScale, +P._32*vScale)` 校准）。
+  - `+0x80/+0x84`：`g_vRadialBlurCenter`（`version < 4` 写于 `0x28A633D..0x28A6359`，`version >= 4` 视口重映射覆写于 `0x28A6704..0x28A6752`，按 `((rawX + 1) * uScale + 2*uOff) - 1` 直接落在 **NDC `[-1, +1]` 空间**；`FixComposite2RadialBlurCenter` 挂于汇合点 `0x28A675A`，按 `(-P._31*uScale, +P._32*vScale)` 校准，**切勿错当 UV `[0,1]` 空间减半**）。
   - `+0xB0..+0xDC`：视口重映射缩放偏移与采样 UV 钳位边界。
   - **已登记暗角/后处理 Uniform（`0x28A7A00..0x28A9620`）**：`LimbDarkenningInfo`、`LimbDarkenningLinFade`、`VerticalLimbDarkenningTopInfo`、`VerticalLimbDarkenningBottomInfo`、`TinyChromaAberraAmount`、`DistortionStrength0/1`、`RadialBlur*`、`Bloom*`、`Tonemap*`、`DramaticColorGrading*`。若后续需要修正暗角（Vignette）在非对称下的边缘亮度差，可直接定位上述 Uniform 的 `cbComposite` 写入点，无需重查 Uniform 列表。
 
@@ -204,7 +204,7 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 - `0x3EE332` / `0x3EE56B` / `0x108A4D0` / `0x108AACD`：将 `[cullMgr+0x40/+0x50]` 写回逻辑相机 `eye`/`at`。
 - `0x45BA66`（`0x3BEE4B0`）：旧级联阴影视锥（已由专门的阴影稳定化链路接管）。
 - `0x184FDF0`（`ProjTwin`）：头顶 UI 多调用方共用，由 `katana_stereo_ui_overhead.cpp` 按返回地址精细区分。
-- `0x1CFFDA1 -> 0x1EB8B80`（`OcclUpdateAll -> 0x23FEF00`）：在 `PrepareView` 之后用 `slot 0` 相机建软件遮挡体（`[occl+0x40]` 视锥 + `[occl+0x30]` 遮挡块）；现由 `katana_native_views.cpp` 在 `0x1EB8B80` 替换为 1.25× 双目并集 `CameraFields`（保留 `+0x148` 反向深度位），防止单眼软件遮挡误裁墙面与右眼外侧模型。
+- `0x1CFFDA1 -> 0x1EB8B80`（`OcclUpdateAll -> 0x23FEF00`）：在 `PrepareView` 之后按 `[scene + slot*8 + 0x18828]` 索引软件遮挡器（`slot 0` 有效、`slot 6` 为 `NULL`），以 `[rdx+0x00]`（`eye`）建 `[occl+0x30]` 遮挡块、以 `[rdx+0xF0]`（`viewProj`）+ `[rdx+0x148]` bit 1（反向深度）建 `[occl+0x40]` 6 平面视锥。**避坑**：`0x1CFFDAE`（`0x1CFFDA1 + 13B`）是条件跳转目标，禁止直接在 `0x1CFFDA1` 打 14B Hook；现挂函数入口 `0x1EB8B80` 替换为 1.25× 双目并集 `CameraFields`。
 
 ### 3.6 已核实固定结论与避坑清单（不再重复反汇编）
 
@@ -213,6 +213,10 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 3. **禁止按运行时（如 SteamVR vs VirtualDesktop）分叉 HUD 或渲染策略**：统一走标准 OpenXR 柱面层与共享投影逻辑。
 4. **主太阳 CSM 共享是静态阴影缓存热命中的前提**：只能共享主方向光 `ShadowWrapper +0x08/+0x20`，不能共享局部点/聚光灯阴影，否则细栅栏闪烁和局部光源错位会回归。
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
+6. **`Composite2` 径向模糊中心 `0x28A6704..0x28A6752` 已核实为 NDC `[-1, +1]` 空间**：公式精确匹配 `(-P._31*uScale, +P._32*vScale)`，无 2× 系数错位，排查技能模糊/重影时无需重拆该段。
+7. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
+8. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）纯当帧哨兵**：`xmm12.f32[0] = -1.0f` 是引擎原生忽略历史 froxel 的哨兵，VR 立体下必须无条件写入 `-1.0f`，否则快速转头会出现窗光/体积光残影闪现。
+9. **View 1 士气 UI 裁切与远景阴影边界下限**：`MirrorOldEffectMergeMask (0x1A1BD1C)` 会将左眼 `views[1]` 裁掉的位镜像清掉右眼 `views[7]`，故 `views[1/7]+0x3980` 必须同时扩宽至 1.25× 双目并集；`StabilizeKatanaShadowCamera` 在非对称下需保留 `1.65×` 水平 / `1.45×` 垂直余量与 `30°` 偏航全追随角（同时维持 `15°` 死区稳像），防止远景 CSM 阴影在眼边被裁。
 
 ---
 
