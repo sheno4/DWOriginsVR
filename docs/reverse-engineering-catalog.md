@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 275 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 276 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`main`（`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 275 处挂接点 / 0 项异常**；原生非对称分支 `asymmetric-rendering` 在此基础上增量扩展非对称投影与探针挂接点）
+> - 静态审计结论：当前分支：`main`（`tools/audit_stereo_hooks.py` 校验 **18 个现役文件 / 276 处挂接点 / 0 项异常**；原生非对称分支 `asymmetric-rendering` 在此基础上增量扩展非对称投影与探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -102,7 +102,7 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 275 处二进制挂接点按子系统分布总览
+## 2. 全部 276 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
@@ -112,7 +112,7 @@
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 硬件深度禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
 | `src/katana_stereo_water_fx.cpp` | 17 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
-| `src/katana_native_views.cpp` | 15 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`）、View 1 特效相机与士气特效 HUD 锚定（`0x42B57C`/`0x1CFDE94`）、后构建光照相机稳定化与去重（`0x1EA47F9`/`0x1EA4ADA`）、（非对称分支）双目并集裁剪视锥写入 `[View+0x3980]` |
+| `src/katana_native_views.cpp` | 16 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`）、View 1 特效相机与士气特效 HUD 锚定（`0x42B57C`/`0x1CFDE94`）、后构建光照相机稳定化与去重（`0x1EA47F9`/`0x1EA4ADA`）、（非对称分支）双目并集裁剪视锥写入 `[View+0x3980]` |
 | `src/katana_stereo_exposure_fx.cpp` | 15 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、右眼切场重置禁清主眼平面（`0x1FD4E04`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
 | `src/katana_head_culling.cpp` | 13 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
 | `src/katana_stereo_ui_overhead.cpp` | 12 | `#328` 头顶世界坐标投影（`0x184FDF0`）、深度标定（`0x17B24A9`）、锁定标记/LT 战区武将强制 3D 路由（`0x17E8980`）与各场景投影归属提交 |
@@ -124,7 +124,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **275** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **276** | **覆盖 18 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -202,7 +202,7 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 - `0x3EE332` / `0x3EE56B` / `0x108A4D0` / `0x108AACD`：将 `[cullMgr+0x40/+0x50]` 写回逻辑相机 `eye`/`at`。
 - `0x45BA66`（`0x3BEE4B0`）：旧级联阴影视锥（已由专门的阴影稳定化链路接管）。
 - `0x184FDF0`（`ProjTwin`）：头顶 UI 多调用方共用，由 `katana_stereo_ui_overhead.cpp` 按返回地址精细区分。
-- `0x1CFFDA1`（`OcclUpdateAll_1EB8B80`）：在 `PrepareView` 之后运行，已原生使用头显相机。
+- `0x1CFFDA1 -> 0x1EB8B80`（`OcclUpdateAll -> 0x23FEF00`）：在 `PrepareView` 之后按 `[scene + slot*8 + 0x18828]` 索引软件遮挡器（`slot 0` 有效、`slot 6` 为 `NULL`），以 `[rdx+0x00]`（`eye`）建 `[occl+0x30]` 遮挡块、以 `[rdx+0xF0]`（`viewProj`）+ `[rdx+0x148]` bit 1（反向深度）建 `[occl+0x40]` 6 平面视锥。**避坑**：`0x1CFFDAE`（`0x1CFFDA1 + 13B`）是条件跳转目标，禁止直接在 `0x1CFFDA1` 打 14B Hook；现挂函数入口 `0x1EB8B80` 替换为 1.25× 双目并集 `CameraFields`。
 
 ### 3.6 已核实固定结论与避坑清单（不再重复反汇编）
 
@@ -211,6 +211,9 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 3. **禁止按运行时（如 SteamVR vs VirtualDesktop）分叉 HUD 或渲染策略**：统一走标准 OpenXR 柱面层与共享投影逻辑。
 4. **主太阳 CSM 共享是静态阴影缓存热命中的前提**：只能共享主方向光 `ShadowWrapper +0x08/+0x20`，不能共享局部点/聚光灯阴影，否则细栅栏闪烁和局部光源错位会回归。
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
+6. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
+7. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）纯当帧哨兵**：两条路径分别在 `0x2661DD6` 与 `0x26623BB` 将 `xmm12` 写入 `[rbx+0x1e4]`（即 `[r13+0xb4]`）；`-1.0f` 是引擎原生忽略历史 froxel 的哨兵，VR 立体下无条件写入 `-1.0f`。
+8. **View 1 士气 UI 裁切与远景阴影边界下限**：`views[1/7]+0x3980` 扩宽至 `1.60×` 双目并集，`MirrorOldEffectMergeMask (0x1A1BD1C)` 对 View 1 位（`slot 1 | slot 7`）做并集保留且 `MirrorVfxSlotOpacity` 对 `slot 7` 取 `fmax`；`StabilizeKatanaShadowCamera` 保留 `1.65×` 水平 / `1.45×` 垂直余量与 `30°` 偏航全追随角（同时维持 `15°` 死区稳像）。
 
 ---
 
@@ -250,7 +253,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 275 处静态审计挂接点完整 RVA 清单（Build 21711288 / `main`）
+## 6. 附录：全部 276 处静态审计挂接点完整 RVA 清单（Build 21711288 / `main`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -309,7 +312,7 @@ python tools/sync_re_catalog.py --check
 | `0x1811345` | `kBattleObjFadeBBytes` | `ApplyHeadTrackedBattleObjFade` | 16 |
 | `0x184FB40` | `kProjIntEntryBytes` | `ApplyHeadTrackedScreenChecks` | 16 |
 
-### `katana_native_views.cpp`（15 处）
+### `katana_native_views.cpp`（16 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -328,6 +331,7 @@ python tools/sync_re_catalog.py --check
 | `0x1D00E01` | `kPostBuildViewParamBytes` | `SyncRightPostBuildViewParam` | 9 |
 | `0x1EA47F9` | `kPostBuildLightCameraBytes` | `StabilizePostBuildLightCamera` | 16 |
 | `0x1EA4ADA` | `kPostBuildLightMutateBytes` | `DeduplicatePostBuildLightMutation` | 16 |
+| `0x1EB8B80` | `kOcclUpdateAllBytes` | `WidenOcclUpdateAllCamera` | 16 |
 
 ### `katana_present_source.cpp`（5 处）
 

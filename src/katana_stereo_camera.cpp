@@ -524,7 +524,7 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         const float deltaYaw = std::atan2(crossH, dotH);
         constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
         constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
-        constexpr float kYawFullTrackRad = 45.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 30.0f * kDegToRad;
         const float absYaw = std::fabs(deltaYaw);
         if (absYaw >= kYawFullTrackRad) {
             appliedYaw = deltaYaw;
@@ -565,10 +565,11 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
         return false;
     }
-    constexpr float kShadowHorizPad = 1.15f;
-    constexpr float kMaxShadowTan = 2.2f;
+    constexpr float kShadowHorizPad = 1.65f;
+    constexpr float kShadowVertPad = 1.45f;
+    constexpr float kMaxShadowTan = 2.75f;
     const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
-    const float shadowTanY = std::fmin(maxTanY, kMaxShadowTan);
+    const float shadowTanY = std::fmin(maxTanY * kShadowVertPad, kMaxShadowTan);
 
     fields.projection._11 = clipWScale / shadowTanX;
     fields.projection._22 = clipWScale / shadowTanY;
@@ -807,5 +808,259 @@ bool KatanaEyeCameras::MatchesView(std::size_t eye, std::span<const std::byte> v
            std::memcmp(view.data() + offset, cameras_[eye].data() + offset, length) == 0;
 }
 
+namespace {
+
+bool BuildKatanaBinocularUnionFieldsImpl(std::span<const std::byte> leftCamera,
+                                         std::span<const std::byte> rightCamera,
+                                         CameraFields& outFields,
+                                         float fovPadding) noexcept {
+    if (leftCamera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        rightCamera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        !std::isfinite(fovPadding) || fovPadding < 1.0f || fovPadding > 3.0f) {
+        return false;
+    }
+    CameraFields eyes[2]{};
+    std::memcpy(&eyes[0], leftCamera.data() + cameraFieldsOffset, sizeof(CameraFields));
+    std::memcpy(&eyes[1], rightCamera.data() + cameraFieldsOffset, sizeof(CameraFields));
+    if (!IsUsableView(eyes[0]) || !IsUsableView(eyes[1]) ||
+        !IsReverseDepthPerspective(eyes[0]) || !IsReverseDepthPerspective(eyes[1])) {
+        return false;
+    }
+
+    const XMMATRIX eyeToWorld[2]{
+        InvertRigid(XMLoadFloat4x4(&eyes[0].view)),
+        InvertRigid(XMLoadFloat4x4(&eyes[1].view)),
+    };
+    const XMVECTOR midPos = XMVectorScale(XMVectorAdd(eyeToWorld[0].r[3], eyeToWorld[1].r[3]), 0.5f);
+    const XMVECTOR backSum = XMVectorAdd(eyeToWorld[0].r[2], eyeToWorld[1].r[2]);
+    const XMVECTOR upSum = XMVectorAdd(eyeToWorld[0].r[1], eyeToWorld[1].r[1]);
+    if (XMVectorGetX(XMVector3LengthSq(backSum)) <= 1.0e-6f ||
+        XMVectorGetX(XMVector3LengthSq(upSum)) <= 1.0e-6f) {
+        return false;
+    }
+    const XMVECTOR midBack = XMVector3Normalize(backSum);
+    const XMVECTOR midRightRaw = XMVector3Cross(XMVector3Normalize(upSum), midBack);
+    if (XMVectorGetX(XMVector3LengthSq(midRightRaw)) <= 1.0e-6f) {
+        return false;
+    }
+    const XMVECTOR midRight = XMVector3Normalize(midRightRaw);
+    const XMVECTOR midUp = XMVector3Normalize(XMVector3Cross(midBack, midRight));
+
+    float tanX = 0.0f;
+    float tanY = 0.0f;
+    std::array<float, 2> minCornerRz{1.0f, 1.0f};
+    std::array<float, 2> maxCornerRz{1.0f, 1.0f};
+    for (std::size_t e = 0; e < 2; ++e) {
+        const auto& p = eyes[e].projection;
+        const float clipWScale = -p._34;
+        const float txEdges[2]{(-clipWScale + p._31) / p._11, (clipWScale + p._31) / p._11};
+        const float tyEdges[2]{(-clipWScale + p._32) / p._22, (clipWScale + p._32) / p._22};
+        const XMVECTOR eRight = eyeToWorld[e].r[0];
+        const XMVECTOR eUp = eyeToWorld[e].r[1];
+        const XMVECTOR eBack = eyeToWorld[e].r[2];
+        bool firstCorner = true;
+        for (float tx : txEdges) {
+            for (float ty : tyEdges) {
+                const XMVECTOR dirWorld = XMVectorSubtract(
+                    XMVectorAdd(XMVectorScale(eRight, tx), XMVectorScale(eUp, ty)), eBack);
+                const float rx = XMVectorGetX(XMVector3Dot(dirWorld, midRight));
+                const float ry = XMVectorGetX(XMVector3Dot(dirWorld, midUp));
+                const float rz = -XMVectorGetX(XMVector3Dot(dirWorld, midBack));
+                if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz) || rz <= 1.0e-3f) {
+                    return false;
+                }
+                tanX = std::fmax(tanX, std::fabs(rx) / rz);
+                tanY = std::fmax(tanY, std::fabs(ry) / rz);
+                if (firstCorner) {
+                    minCornerRz[e] = rz;
+                    maxCornerRz[e] = rz;
+                    firstCorner = false;
+                } else {
+                    minCornerRz[e] = std::fmin(minCornerRz[e], rz);
+                    maxCornerRz[e] = std::fmax(maxCornerRz[e], rz);
+                }
+            }
+        }
+    }
+
+    constexpr float kMaxCullingTan = 7.1153697f;  // tan(82 degrees)
+    tanX = std::fmin(tanX * fovPadding, kMaxCullingTan);
+    tanY = std::fmin(tanY * fovPadding, kMaxCullingTan);
+    if (!std::isfinite(tanX) || !std::isfinite(tanY) || tanX <= 0.0f || tanY <= 0.0f) {
+        return false;
+    }
+
+    // Pull apex backward along +midBack so both eye origins lie strictly inside the cone.
+    float pullback = 0.0f;
+    std::array<float, 2> eyeDz{};
+    for (std::size_t e = 0; e < 2; ++e) {
+        const XMVECTOR rel = XMVectorSubtract(eyeToWorld[e].r[3], midPos);
+        const float dx = XMVectorGetX(XMVector3Dot(rel, midRight));
+        const float dy = XMVectorGetX(XMVector3Dot(rel, midUp));
+        const float dz = XMVectorGetX(XMVector3Dot(rel, midBack));
+        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) {
+            return false;
+        }
+        eyeDz[e] = dz;
+        const float needed = dz + std::fmax(std::fabs(dx) / tanX, std::fabs(dy) / tanY);
+        pullback = std::fmax(pullback, needed);
+    }
+    pullback += 0.01f;
+
+    const float near0 = (pullback - eyeDz[0]) + eyes[0].nearPlane * minCornerRz[0];
+    const float near1 = (pullback - eyeDz[1]) + eyes[1].nearPlane * minCornerRz[1];
+    const float far0 = (pullback - eyeDz[0]) + eyes[0].farPlane * maxCornerRz[0];
+    const float far1 = (pullback - eyeDz[1]) + eyes[1].farPlane * maxCornerRz[1];
+    const float nearApex = std::fmax(1.0e-3f, std::fmin(near0, near1));
+    const float farApex = std::fmax(far0, far1);
+    if (!std::isfinite(nearApex) || !std::isfinite(farApex) || farApex <= nearApex) {
+        return false;
+    }
+
+    const XMVECTOR apex = XMVectorAdd(midPos, XMVectorScale(midBack, pullback));
+    const XMVECTOR lookAt = XMVectorSubtract(apex, XMVectorScale(midBack, 100.0f));
+    XMFLOAT4X4 view{};
+    XMFLOAT3 rVec{}, uVec{}, bVec{};
+    XMStoreFloat3(&rVec, midRight);
+    XMStoreFloat3(&uVec, midUp);
+    XMStoreFloat3(&bVec, midBack);
+    view._11 = rVec.x; view._12 = uVec.x; view._13 = bVec.x; view._14 = 0.0f;
+    view._21 = rVec.y; view._22 = uVec.y; view._23 = bVec.y; view._24 = 0.0f;
+    view._31 = rVec.z; view._32 = uVec.z; view._33 = bVec.z; view._34 = 0.0f;
+    view._41 = -XMVectorGetX(XMVector3Dot(apex, midRight));
+    view._42 = -XMVectorGetX(XMVector3Dot(apex, midUp));
+    view._43 = -XMVectorGetX(XMVector3Dot(apex, midBack));
+    view._44 = 1.0f;
+
+    XMFLOAT4X4 proj{};
+    proj._11 = 1.0f / tanX;
+    proj._22 = 1.0f / tanY;
+    proj._33 = nearApex / (farApex - nearApex);
+    proj._34 = -1.0f;
+    proj._43 = (nearApex * farApex) / (farApex - nearApex);
+
+    XMFLOAT4X4 vp{};
+    XMStoreFloat4x4(&vp, XMLoadFloat4x4(&view) * XMLoadFloat4x4(&proj));
+    if (!IsFinite(vp)) {
+        return false;
+    }
+
+    outFields = {};
+    StoreXyz(outFields.eye, apex);
+    outFields.eye.w = 1.0f;
+    StoreXyz(outFields.at, lookAt);
+    outFields.at.w = 1.0f;
+    StoreXyz(outFields.up, midUp);
+    outFields.up.w = 0.0f;
+    outFields.baseView = view;
+    outFields.view = view;
+    outFields.projection = proj;
+    outFields.viewProjection = vp;
+    outFields.nearPlane = nearApex;
+    outFields.farPlane = farApex;
+    outFields.verticalFov = 2.0f * std::atan(tanY);
+    outFields.aspect = tanX / tanY;
+    return IsFinite(outFields.eye) && IsFinite(outFields.at) && IsFinite(outFields.up) &&
+           std::isfinite(outFields.verticalFov) && std::isfinite(outFields.aspect);
+}
+
+}  // namespace
+
+bool KatanaEyeCameras::WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
+                                                    bool reverseDepth,
+                                                    bool dxZeroToOneDepth,
+                                                    float fovPadding) const noexcept {
+    std::array<std::byte, 64> unionVp{};
+    if (!BuildKatanaBinocularUnionViewProj(cameras_[0], cameras_[1], unionVp, fovPadding)) {
+        return false;
+    }
+    return WriteKatanaCullingFrustumFromViewProj(frustum, unionVp, reverseDepth, dxZeroToOneDepth);
+}
+
+bool KatanaEyeCameras::BuildBinocularCullingCameraFields(std::span<std::byte, 0x140> outCameraFields,
+                                                         float fovPadding) const noexcept {
+    CameraFields fields{};
+    if (!BuildKatanaBinocularUnionFieldsImpl(cameras_[0], cameras_[1], fields, fovPadding)) {
+        return false;
+    }
+    std::memcpy(outCameraFields.data(), &fields, sizeof(fields));
+    return true;
+}
+
+bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
+                                       std::span<const std::byte> rightCamera,
+                                       std::span<std::byte, 64> outViewProj,
+                                       float fovPadding) noexcept {
+    CameraFields fields{};
+    if (!BuildKatanaBinocularUnionFieldsImpl(leftCamera, rightCamera, fields, fovPadding)) {
+        return false;
+    }
+    std::memcpy(outViewProj.data(), &fields.viewProjection, sizeof(fields.viewProjection));
+    return true;
+}
+
+bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
+                                           std::span<const std::byte, 64> viewProj,
+                                           bool reverseDepth,
+                                           bool dxZeroToOneDepth) noexcept {
+    XMFLOAT4X4 m{};
+    std::memcpy(&m, viewProj.data(), sizeof(m));
+    if (!IsFinite(m)) {
+        return false;
+    }
+    const auto col = [&](std::size_t c) noexcept -> std::array<float, 4> {
+        return {m.m[0][c], m.m[1][c], m.m[2][c], m.m[3][c]};
+    };
+    const auto c0 = col(0);
+    const auto c1 = col(1);
+    const auto c2 = col(2);
+    const auto c3 = col(3);
+
+    const auto sub = [](const std::array<float, 4>& a, const std::array<float, 4>& b) noexcept {
+        return std::array<float, 4>{a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]};
+    };
+    const auto negAdd = [](const std::array<float, 4>& a, const std::array<float, 4>& b) noexcept {
+        return std::array<float, 4>{-(a[0] + b[0]), -(a[1] + b[1]), -(a[2] + b[2]), -(a[3] + b[3])};
+    };
+    const auto neg = [](const std::array<float, 4>& a) noexcept {
+        return std::array<float, 4>{-a[0], -a[1], -a[2], -a[3]};
+    };
+
+    const std::array<float, 4> zMinPlane = dxZeroToOneDepth ? neg(c2) : negAdd(c3, c2);
+    const std::array<float, 4> zMaxPlane = sub(c2, c3);
+
+    std::array<std::array<float, 4>, 6> planes{{
+        negAdd(c3, c0),                        // 0: Left   (-(Col3 + Col0))
+        sub(c0, c3),                           // 1: Right  (Col0 - Col3)
+        negAdd(c3, c1),                        // 2: Bottom (-(Col3 + Col1))
+        sub(c1, c3),                           // 3: Top    (Col1 - Col3)
+        reverseDepth ? zMaxPlane : zMinPlane,  // 4: Near (reverse-Z: z <= w)
+        reverseDepth ? zMinPlane : zMaxPlane,  // 5: Far  (reverse-Z: z >= 0)
+    }};
+
+    std::array<std::uint8_t, 24> signBytes{};
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        auto& p = planes[i];
+        const float lenSq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+        if (!std::isfinite(lenSq) || lenSq <= 1.0e-12f) {
+            return false;
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        for (float& v : p) {
+            v *= invLen;
+            if (!std::isfinite(v)) {
+                return false;
+            }
+        }
+        signBytes[i * 4 + 0] = p[0] < 0.0f ? 1u : 0u;
+        signBytes[i * 4 + 1] = p[1] < 0.0f ? 1u : 0u;
+        signBytes[i * 4 + 2] = p[2] < 0.0f ? 1u : 0u;
+        signBytes[i * 4 + 3] = 0u;
+    }
+
+    std::memcpy(frustum.data(), planes.data(), sizeof(planes));
+    std::memcpy(frustum.data() + 0x60, signBytes.data(), signBytes.size());
+    return true;
+}
 
 }  // namespace dwvr

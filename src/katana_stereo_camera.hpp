@@ -102,6 +102,21 @@ public:
     bool Write(std::size_t eye, std::span<std::byte> nativeCamera) const noexcept;
     bool MatchesView(std::size_t eye, std::span<const std::byte> view) const noexcept;
 
+    // Writes Katana's 128-byte CPU culling frustum ([View + 0x3980..0x39FF]) as a
+    // pulled-back binocular union covering BOTH eye frustums so engine cullers that
+    // hardcode views[0] (or View 1 morale effects on views[1]) never clip objects at
+    // either eye's outer edge or during rapid head turns.
+    bool WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
+                                      bool reverseDepth = true,
+                                      bool dxZeroToOneDepth = true,
+                                      float fovPadding = 1.20f) const noexcept;
+
+    // Populates a headerless 0x140-byte CameraFields block with the pulled-back
+    // binocular union view/projection covering BOTH eyes (used for OcclUpdateAll
+    // at 0x1EB8B80 so software occluder culling stays conservative across both eyes).
+    bool BuildBinocularCullingCameraFields(std::span<std::byte, 0x140> outCameraFields,
+                                           float fovPadding = 1.25f) const noexcept;
+
 private:
     std::array<KatanaCameraBasis, 2> cameras_{};
 };
@@ -169,5 +184,21 @@ bool KatanaHeadTangents(const std::array<XrView, 2>& eyes, float padding,
 // so #328 W2S and unowned overhead UI preserve 1:1 square aspect on portrait HMDs.
 bool KatanaOverheadHeadTangents(const std::array<XrView, 2>& eyes, float padding,
                                 float canvasAspect, float& tanX, float& tanY) noexcept;
+
+// Builds a conservative binocular-union ViewProjection matrix enclosing BOTH
+// eye frustums (apex pulled back along the midpoint gaze axis so both eye
+// origins lie inside the cone), matching Katana's reverse-Z [0,1] conventions.
+bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
+                                       std::span<const std::byte> rightCamera,
+                                       std::span<std::byte, 64> outViewProj,
+                                       float fovPadding = 1.20f) noexcept;
+
+// Extracts 6 normalized frustum planes + 24 sign-mask bytes into Katana's
+// 0x80-byte View culling frustum layout ([View + 0x3980..0x39FF]), matching
+// Katana's native Frustum::SetFromViewProj (0x1424D2740) byte-for-byte.
+bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
+                                           std::span<const std::byte, 64> viewProj,
+                                           bool reverseDepth = true,
+                                           bool dxZeroToOneDepth = true) noexcept;
 
 }  // namespace dwvr

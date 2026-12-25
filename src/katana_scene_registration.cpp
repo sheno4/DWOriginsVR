@@ -284,7 +284,13 @@ void MirrorOldEffectMergeMask(SafetyHookContext& ctx) noexcept {
     const bool includeEffects = HasPreparedRightEffects(scene);
     bool clearedHidden = false;
     bool addedEffects = false;
-    const auto updated = ExactMirrorMask(mask, includeEffects, clearedHidden, addedEffects);
+    std::uint32_t updated = ExactMirrorMask(mask, false, clearedHidden, addedEffects);
+    if (includeEffects && (updated & kEffectsMask) != 0 && (updated & kEffectsMask) != kEffectsMask) {
+        if ((updated & kRightEffectsBit) == 0) {
+            addedEffects = true;
+        }
+        updated |= kEffectsMask;
+    }
     if (updated != mask) {
         ctx.rdi = (ctx.rdi & ~std::uintptr_t{0xffffffffu}) | updated;
         MaybeLogMirrorExtras(clearedHidden, addedEffects);

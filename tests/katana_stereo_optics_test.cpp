@@ -1085,9 +1085,38 @@ bool TestStabilizeKatanaShadowCamera() {
         std::fprintf(stderr, "FAIL: markDirty=false left roll/dirty flags wrong\n");
         return false;
     }
-    // Already-stabilized stack copy must NOT re-match by matrix (prevents double 1.15x pad).
+    // Already-stabilized stack copy must NOT re-match by matrix (prevents double pad).
     if (cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp)) {
         std::fprintf(stderr, "FAIL: already-stabilized stack copy re-matched rendered view matrix\n");
+        return false;
+    }
+
+    // 7. Shadow frustum tangents widened horizontally (1.65x) and vertically (1.45x)
+    //    to avoid far-CSM eye-edge clipping under HMD yaw/pitch.
+    const float rawMaxTanX = std::fmax(std::tan(52.0f * kDeg), std::tan(38.0f * kDeg));
+    const float rawMaxTanY = std::fmax(std::tan(50.0f * kDeg), std::tan(40.0f * kDeg));
+    const float stabTanX = 1.0f / baseProj._11;
+    const float stabTanY = 1.0f / baseProj._22;
+    if (stabTanX < rawMaxTanX * 1.55f || stabTanY < rawMaxTanY * 1.35f) {
+        std::fprintf(stderr, "FAIL: shadow frustum padding too narrow: tanX=%g (raw=%g) tanY=%g (raw=%g)\n",
+                     stabTanX, rawMaxTanX, stabTanY, rawMaxTanY);
+        return false;
+    }
+
+    // 8. Binocular union CameraFields (used by OcclUpdateAll 0x1EB8B80) builds finite
+    //    symmetric reverse-Z frustum covering both eyes.
+    const XrView eyes[2]{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-52.0f * kDeg, 38.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-38.0f * kDeg, 52.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
+    };
+    const auto pair = KatanaEyeCameras::Build(native, anchor, {eyes[0], eyes[1]}, 100.0f);
+    std::array<std::byte, 0x140> occlFields{};
+    std::array<std::byte, 0x80> frustum{};
+    if (!pair || !pair->BuildBinocularCullingCameraFields(occlFields, 1.25f) ||
+        !pair->WriteBinocularCullingFrustum(frustum, true, true, 1.20f)) {
+        std::fprintf(stderr, "FAIL: binocular culling camera/frustum build failed\n");
         return false;
     }
 

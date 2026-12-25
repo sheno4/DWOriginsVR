@@ -34,10 +34,12 @@ constexpr std::size_t kPostBuildLightCameraRva = 0x1ea47f9;
 constexpr std::size_t kPostBuildLightMutateRva = 0x1ea4ada;
 constexpr std::size_t kPostBuildLightMutateSkipTargetRva = 0x1ea4c0e;
 constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
+constexpr std::size_t kOcclUpdateAllRva = 0x1eb8b80;
 constexpr std::size_t kEffectSubmitViewSelectRva = 0x42b57c;
 constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
 constexpr std::size_t kEffectInstanceIdOffset = 0x1c8;
 constexpr std::uint32_t kEffectView1FlagBit = 0x02u;
+constexpr std::size_t kViewCullingFrustumOffset = 0x3980;
 constexpr std::size_t kViewHdriFogMaskOffset = 0x3a7c;
 constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kViewRect = 0x1e9c;
@@ -54,6 +56,9 @@ constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0
 constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x43, 0x20};
 constexpr std::uint8_t kSavedCameraHistoryBytes[]{0x4d, 0x85, 0xed, 0x0f, 0x84, 0x27, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 0x8c};
+constexpr std::uint8_t kOcclUpdateAllBytes[]{
+    0x48, 0x89, 0x6c, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xea, 0x48, 0x8b, 0xf9,
+};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kWrite3A7CAfterBytes[]{0x48, 0x8b, 0x95, 0x78, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b};
 constexpr std::uint8_t kPostBuildViewParamBytes[]{0x48, 0x8b, 0x48, 0x20, 0x32, 0xc0, 0x8b, 0x51, 0x08};
@@ -182,6 +187,9 @@ enum class Stage : std::uint32_t {
     RightPostBuildViewParamSynced,
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
+    BinocularCullFrustumWidened,
+    BinocularEffectsFrustumWidened,
+    OcclUpdateAllBinocularWidened,
     PostBuildLightCameraStabilized,
     PostBuildLightDeduped,
 };
@@ -480,6 +488,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         std::memcpy(camera + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
+            job.activeStackCamFields = reinterpret_cast<std::uintptr_t>(camera + kCameraPayload);
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
             job.shadowmapType = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kShadowmapType);
             if (job.captureRequested) {
@@ -596,6 +605,26 @@ void ObserveNativeCameraHistoryWrite(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void WidenOcclUpdateAllCamera(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !job.stack || !job.captureRequested || !job.cameras ||
+        !ctx.rdx || ctx.rdx != job.activeStackCamFields) {
+        return;
+    }
+    // OcclUpdateAll (0x1EB8B80 -> 0x23FEF00) builds software occluder frustums
+    // from slot 0's CameraFields ([rbp+0xE0], with reverse-Z flag at +0x148).
+    // Feed a pulled-back binocular union camera (1.25x FOV padding) so software
+    // occlusion never clips walls/props during rapid head rotation.
+    thread_local alignas(16) std::array<std::byte, 0x160> binocularOcclCam{};
+    std::memcpy(binocularOcclCam.data(), reinterpret_cast<const void*>(ctx.rdx), binocularOcclCam.size());
+    if (job.cameras->BuildBinocularCullingCameraFields(
+            std::span<std::byte, 0x140>{binocularOcclCam.data(), 0x140}, 1.25f)) {
+        ctx.rdx = reinterpret_cast<std::uintptr_t>(binocularOcclCam.data());
+        if (FirstReport(Stage::OcclUpdateAllBinocularWidened)) {
+            Log("Katana widened OcclUpdateAll (0x1EB8B80) software occluder camera to binocular union for both eyes.");
+        }
+    }
+}
+
 void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (!job.cameras || ctx.rcx != job.package || ctx.r14 != job.scene || !ctx.r8) {
         return;
@@ -606,6 +635,14 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         const auto eye = slot == kKatanaEffectsLeftSlot ? 0u : 1u;
         const auto* view = reinterpret_cast<const std::byte*>(ctx.r8);
         if (job.effectsCameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
+            if (job.captureRequested) {
+                const bool widened = job.effectsCameras->WriteBinocularCullingFrustum(
+                    std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
+                    true, true, 1.60f);
+                if (widened && FirstReport(Stage::BinocularEffectsFrustumWidened)) {
+                    Log("Katana widened View 1 (slot 1/7) culling frustums to binocular union for morale/edge VFX coverage.");
+                }
+            }
             job.effectsViews[eye] = view;
         }
         return;
@@ -620,6 +657,14 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         Read<std::uint32_t>(ctx.r8 + kShadowmapType) == job.shadowmapType) {
+        if (job.captureRequested) {
+            const bool widened = job.cameras->WriteBinocularCullingFrustum(
+                std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
+                true, true, 1.20f);
+            if (widened && FirstReport(Stage::BinocularCullFrustumWidened)) {
+                Log("Katana widened stereo views[0/6]+0x3980 culling frustums to binocular union for VR coverage.");
+            }
+        }
         if (eye == 1 && IsFullViewRect(job.views[0])) {
             // Normalize the right view's viewport immediately on publish so
             // scenes that bypass occlusion culling (such as the world map)
@@ -742,6 +787,7 @@ constexpr std::array kViewJobSites{
     Site{0x1cff569, kSavedCameraHistoryBytes, &ObserveNativeCameraHistoryWrite},
     Site{kGlobalSceneUpdateRva, kGlobalSceneUpdateBytes, &SkipRightGlobalSceneUpdate},
     Site{0x1cffd77, kCameraBytes, &PrepareView},
+    Site{kOcclUpdateAllRva, kOcclUpdateAllBytes, &WidenOcclUpdateAllCamera},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{kWrite3A7CAfterRva, kWrite3A7CAfterBytes, &SyncRightViewHdriFogMask},
