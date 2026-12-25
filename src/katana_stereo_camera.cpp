@@ -512,9 +512,9 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR hmdFwd = XMVectorScale(hmdFwdRaw, 1.0f / hmdDist);
 
-    // Follow horizontal HMD yaw only beyond a 15 deg deadzone, smoothly
-    // catching up by 45 deg so normal looking/nodding keeps CSM cascades 100%
-    // stationary while 90..180 deg roomscale turns retain full shadow coverage.
+    // Follow horizontal HMD yaw beyond a 15 deg deadzone, catching up cleanly by
+    // 30 deg so normal seated viewing keeps CSM cascades 100% stationary while
+    // side-to-side turns never lag far enough to clip distant shadows.
     float appliedYaw = 0.0f;
     const float gpHx = XMVectorGetX(gpFwd);
     const float gpHz = XMVectorGetZ(gpFwd);
@@ -528,7 +528,7 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         const float deltaYaw = std::atan2(crossH, dotH);
         constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
         constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
-        constexpr float kYawFullTrackRad = 45.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 30.0f * kDegToRad;
         const float absYaw = std::fabs(deltaYaw);
         if (absYaw >= kYawFullTrackRad) {
             appliedYaw = deltaYaw;
@@ -560,19 +560,20 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR stabAt = XMVectorAdd(stabEye, XMVectorScale(stabFwd, gpDist));
 
-    // Normalize shadow frustum to a symmetric bounding lens covering the input
-    // projection's worst-case half-tangents (so symmetric and asymmetric VR
-    // projections yield identical shadow cascades and culling boxes).
+    // Normalize shadow frustum to a constant wide symmetric bounding lens that
+    // encloses the input projection PLUS the yaw deadzone and vertical pitch range
+    // so distant CSM cascades never clip at either eye's FOV edge.
     const float clipWScale = -fields.projection._34;
     const float maxTanX = (1.0f + std::fabs(fields.projection._31)) * clipWScale / fields.projection._11;
     const float maxTanY = (1.0f + std::fabs(fields.projection._32)) * clipWScale / fields.projection._22;
     if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
         return false;
     }
-    constexpr float kShadowHorizPad = 1.15f;
-    constexpr float kMaxShadowTan = 2.2f;
+    constexpr float kShadowHorizPad = 1.65f;
+    constexpr float kShadowVertPad = 1.45f;
+    constexpr float kMaxShadowTan = 2.75f;
     const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
-    const float shadowTanY = std::fmin(maxTanY, kMaxShadowTan);
+    const float shadowTanY = std::fmin(maxTanY * kShadowVertPad, kMaxShadowTan);
 
     fields.projection._11 = clipWScale / shadowTanX;
     fields.projection._22 = clipWScale / shadowTanY;
@@ -815,21 +816,12 @@ bool KatanaEyeCameras::MatchesView(std::size_t eye, std::span<const std::byte> v
            std::memcmp(view.data() + offset, cameras_[eye].data() + offset, length) == 0;
 }
 
-bool KatanaEyeCameras::WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
-                                                    bool reverseDepth,
-                                                    bool dxZeroToOneDepth,
-                                                    float fovPadding) const noexcept {
-    std::array<std::byte, 64> unionVp{};
-    if (!BuildKatanaBinocularUnionViewProj(cameras_[0], cameras_[1], unionVp, fovPadding)) {
-        return false;
-    }
-    return WriteKatanaCullingFrustumFromViewProj(frustum, unionVp, reverseDepth, dxZeroToOneDepth);
-}
+namespace {
 
-bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
-                                       std::span<const std::byte> rightCamera,
-                                       std::span<std::byte, 64> outViewProj,
-                                       float fovPadding) noexcept {
+bool BuildKatanaBinocularUnionFieldsImpl(std::span<const std::byte> leftCamera,
+                                         std::span<const std::byte> rightCamera,
+                                         CameraFields& outFields,
+                                         float fovPadding) noexcept {
     if (leftCamera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         rightCamera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(fovPadding) || fovPadding < 1.0f || fovPadding > 3.0f) {
@@ -934,6 +926,7 @@ bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
     }
 
     const XMVECTOR apex = XMVectorAdd(midPos, XMVectorScale(midBack, pullback));
+    const XMVECTOR lookAt = XMVectorSubtract(apex, XMVectorScale(midBack, 100.0f));
     XMFLOAT4X4 view{};
     XMFLOAT3 rVec{}, uVec{}, bVec{};
     XMStoreFloat3(&rVec, midRight);
@@ -959,7 +952,58 @@ bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
     if (!IsFinite(vp)) {
         return false;
     }
-    std::memcpy(outViewProj.data(), &vp, sizeof(vp));
+
+    outFields = {};
+    StoreXyz(outFields.eye, apex);
+    outFields.eye.w = 1.0f;
+    StoreXyz(outFields.at, lookAt);
+    outFields.at.w = 1.0f;
+    StoreXyz(outFields.up, midUp);
+    outFields.up.w = 0.0f;
+    outFields.baseView = view;
+    outFields.view = view;
+    outFields.projection = proj;
+    outFields.viewProjection = vp;
+    outFields.nearPlane = nearApex;
+    outFields.farPlane = farApex;
+    outFields.verticalFov = 2.0f * std::atan(tanY);
+    outFields.aspect = tanX / tanY;
+    return IsFinite(outFields.eye) && IsFinite(outFields.at) && IsFinite(outFields.up) &&
+           std::isfinite(outFields.verticalFov) && std::isfinite(outFields.aspect);
+}
+
+}  // namespace
+
+bool KatanaEyeCameras::WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
+                                                    bool reverseDepth,
+                                                    bool dxZeroToOneDepth,
+                                                    float fovPadding) const noexcept {
+    std::array<std::byte, 64> unionVp{};
+    if (!BuildKatanaBinocularUnionViewProj(cameras_[0], cameras_[1], unionVp, fovPadding)) {
+        return false;
+    }
+    return WriteKatanaCullingFrustumFromViewProj(frustum, unionVp, reverseDepth, dxZeroToOneDepth);
+}
+
+bool KatanaEyeCameras::BuildBinocularCullingCameraFields(std::span<std::byte, 0x140> outCameraFields,
+                                                         float fovPadding) const noexcept {
+    CameraFields fields{};
+    if (!BuildKatanaBinocularUnionFieldsImpl(cameras_[0], cameras_[1], fields, fovPadding)) {
+        return false;
+    }
+    std::memcpy(outCameraFields.data(), &fields, sizeof(fields));
+    return true;
+}
+
+bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
+                                       std::span<const std::byte> rightCamera,
+                                       std::span<std::byte, 64> outViewProj,
+                                       float fovPadding) noexcept {
+    CameraFields fields{};
+    if (!BuildKatanaBinocularUnionFieldsImpl(leftCamera, rightCamera, fields, fovPadding)) {
+        return false;
+    }
+    std::memcpy(outViewProj.data(), &fields.viewProjection, sizeof(fields.viewProjection));
     return true;
 }
 

@@ -34,6 +34,7 @@ constexpr std::size_t kPostBuildViewParamRva = 0x1d00e01;
 constexpr std::size_t kPostBuildLightCameraRva = 0x1ea47f9;
 constexpr std::size_t kPostBuildLightMutateRva = 0x1ea4ada;
 constexpr std::size_t kPostBuildLightMutateSkipTargetRva = 0x1ea4c0e;
+constexpr std::size_t kOcclUpdateAllRva = 0x1eb8b80;
 constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
 constexpr std::size_t kEffectSubmitViewSelectRva = 0x42b57c;
 constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
@@ -132,6 +133,9 @@ constexpr std::uint8_t kViewParamReadBytes[]{
 constexpr std::uint8_t kEffectSubmitViewSelectBytes[]{
     0x8b, 0x86, 0x80, 0x01, 0x00, 0x00, 0xd1, 0xe8, 0xa8, 0x01, 0x4c, 0x8b, 0x0d, 0x93, 0x95, 0x7c,
 };
+constexpr std::uint8_t kOcclUpdateAllBytes[]{
+    0x48, 0x89, 0x6c, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xea, 0x48, 0x8b, 0xf9,
+};
 
 struct PrimaryCameraClone {
     alignas(16) std::array<std::byte, kStackCameraSize> storage{};
@@ -185,6 +189,8 @@ enum class Stage : std::uint32_t {
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
     BinocularCullFrustumWidened,
+    BinocularEffectsFrustumWidened,
+    OcclUpdateAllBinocularWidened,
     PostBuildLightCameraStabilized,
     PostBuildLightDeduped,
 };
@@ -484,6 +490,7 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         std::memcpy(camera + kCameraRollOffset, &zeroRoll, sizeof(zeroRoll));
         job.cameraMask |= 1u << slot;
         if (slot == 0) {
+            job.activeStackCamFields = reinterpret_cast<std::uintptr_t>(camera + kCameraPayload);
             job.shadowGroup = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kCameraShadowGroup);
             job.shadowmapType = Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(camera) + kShadowmapType);
             if (job.captureRequested) {
@@ -600,6 +607,27 @@ void ObserveNativeCameraHistoryWrite(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void WidenOcclUpdateAllCamera(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !job.stack || !job.captureRequested || !job.cameras ||
+        !ctx.rdx || ctx.rdx != job.activeStackCamFields) {
+        return;
+    }
+    // OcclUpdateAll (0x1EB8B80 -> 0x23FEF00) builds software occluder frustums
+    // from slot 0's CameraFields ([rbp+0xE0], with reverse-Z flag at +0x148).
+    // Feed a pulled-back binocular union camera (1.25x FOV padding) so software
+    // occlusion never clips walls/props visible on the right eye's outer edge
+    // or during rapid head rotation.
+    thread_local alignas(16) std::array<std::byte, 0x160> binocularOcclCam{};
+    std::memcpy(binocularOcclCam.data(), reinterpret_cast<const void*>(ctx.rdx), binocularOcclCam.size());
+    if (job.cameras->BuildBinocularCullingCameraFields(
+            std::span<std::byte, 0x140>{binocularOcclCam.data(), 0x140}, 1.25f)) {
+        ctx.rdx = reinterpret_cast<std::uintptr_t>(binocularOcclCam.data());
+        if (FirstReport(Stage::OcclUpdateAllBinocularWidened)) {
+            Log("Katana widened OcclUpdateAll (0x1EB8B80) software occluder camera to binocular union for both eyes.");
+        }
+    }
+}
+
 void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (!job.cameras || ctx.rcx != job.package || ctx.r14 != job.scene || !ctx.r8) {
         return;
@@ -610,6 +638,18 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         const auto eye = slot == kKatanaEffectsLeftSlot ? 0u : 1u;
         const auto* view = reinterpret_cast<const std::byte*>(ctx.r8);
         if (job.effectsCameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
+            if (job.captureRequested) {
+                // Widen BOTH View 1 (slot 1 & slot 7) culling frustums (+0x3980) to
+                // the binocular union so HUD-aligned morale VFX (0x280/0x281) and
+                // screen-edge VFX are never prematurely culled at either eye's nasal
+                // or outer asymmetric boundary (and never wiped by ExactMirrorMask).
+                const bool widened = job.effectsCameras->WriteBinocularCullingFrustum(
+                    std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
+                    true, true, 1.25f);
+                if (widened && FirstReport(Stage::BinocularEffectsFrustumWidened)) {
+                    Log("Katana widened View 1 (slot 1/7) culling frustums to binocular union for morale/edge VFX coverage.");
+                }
+            }
             job.effectsViews[eye] = view;
         }
         return;
@@ -624,17 +664,19 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
     if (job.cameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()}) &&
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         Read<std::uint32_t>(ctx.r8 + kShadowmapType) == job.shadowmapType) {
-        if (eye == 0 && job.captureRequested && !job.request->frame.symmetricProjection) {
-            // 46+ scene/prop/terrain/tree cullers hardcode views[0]+0x3980 (Slot 0).
-            // Under native asymmetric projection, Slot 0's FOV stops at +40 deg while
-            // the right eye extends to +54 deg. Replace only the CPU culling frustum
-            // with a pulled-back binocular union covering both eyes; render matrices
-            // (+0x80/+0xC0/+0x100) stay exact asymmetric.
+        if (job.captureRequested) {
+            // Widen BOTH views[0]+0x3980 and views[6]+0x3980 to a pulled-back
+            // binocular union (1.20x) so neither hardcoded slot-0 cullers nor
+            // per-eye frustum cullers pop walls/models at the right eye's outer
+            // asymmetric edge or during rapid head turns; render matrices stay exact.
             const bool widened = job.cameras->WriteBinocularCullingFrustum(
-                std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80});
-            RecordKatanaAsymHookEvent(asym_probe::AsymHookId::BinocularCullFrustum, widened, !widened);
+                std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
+                true, true, 1.20f);
+            if (eye == 0) {
+                RecordKatanaAsymHookEvent(asym_probe::AsymHookId::BinocularCullFrustum, widened, !widened);
+            }
             if (widened && FirstReport(Stage::BinocularCullFrustumWidened)) {
-                Log("Katana widened primary view[0]+0x3980 culling frustum to binocular union for asymmetric VR right-eye coverage.");
+                Log("Katana widened stereo views[0/6]+0x3980 culling frustums to binocular union for asymmetric VR coverage.");
             }
         }
         if (eye == 1 && IsFullViewRect(job.views[0])) {
@@ -759,6 +801,7 @@ constexpr std::array kViewJobSites{
     Site{0x1cff569, kSavedCameraHistoryBytes, &ObserveNativeCameraHistoryWrite},
     Site{kGlobalSceneUpdateRva, kGlobalSceneUpdateBytes, &SkipRightGlobalSceneUpdate},
     Site{0x1cffd77, kCameraBytes, &PrepareView},
+    Site{kOcclUpdateAllRva, kOcclUpdateAllBytes, &WidenOcclUpdateAllCamera},
     Site{0x1cfde94, kPrimarySlotsBytes, &PrepareEffectsCamera},
     Site{0x1cfff29, kPublishViewBytes, &VerifyConstructedView},
     Site{kWrite3A7CAfterRva, kWrite3A7CAfterBytes, &SyncRightViewHdriFogMask},

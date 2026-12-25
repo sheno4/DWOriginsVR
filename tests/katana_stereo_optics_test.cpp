@@ -1191,6 +1191,23 @@ bool TestBinocularUnionCullingFrustum() {
                          int(canted));
             return false;
         }
+        std::array<std::byte, 0x140> unionFields{};
+        if (!built->BuildBinocularCullingCameraFields(unionFields, 1.25f)) {
+            std::fprintf(stderr, "FAIL: BuildBinocularCullingCameraFields(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::byte, 0x80> occlFrustum{};
+        std::array<std::array<float, 4>, 6> occlPlanes{};
+        if (!WriteKatanaCullingFrustumFromViewProj(
+                occlFrustum, std::span<const std::byte, 64>{unionFields.data() + 0xf0, 64}) ||
+            !ValidateKatanaCullingFrustumLayout(occlFrustum, occlPlanes)) {
+            std::fprintf(stderr, "FAIL: binocular OcclUpdateAll frustum invalid (canted=%d)\n", int(canted));
+            return false;
+        }
+        if (MaxKatanaFrustumPlaneDistance(occlPlanes, behindWorld) <= 100.0f) {
+            std::fprintf(stderr, "FAIL: binocular OcclUpdateAll frustum did not cull behind camera\n");
+            return false;
+        }
     }
     return true;
 }
@@ -1442,11 +1459,21 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // Projection strictly symmetric (_31 == 0, _32 == 0).
+    // Projection strictly symmetric (_31 == 0, _32 == 0) and widened both
+    // horizontally and vertically so distant CSM cascades cover yaw deadzone + pitch.
     XMFLOAT4X4 baseProj{};
     std::memcpy(&baseProj, baseSym.data() + 0xc0, sizeof(baseProj));
     if (baseProj._31 != 0.0f || baseProj._32 != 0.0f) {
         std::fprintf(stderr, "FAIL: stabilized shadow projection is not symmetric\n");
+        return false;
+    }
+    const float stabTanX = 1.0f / baseProj._11;
+    const float stabTanY = 1.0f / baseProj._22;
+    const float rawMaxTanX = std::tan(52.0f * kDeg);
+    const float rawMaxTanY = std::tan(50.0f * kDeg);
+    if (stabTanX < rawMaxTanX * 1.55f || stabTanY < rawMaxTanY * 1.35f) {
+        std::fprintf(stderr, "FAIL: stabilized shadow frustum too narrow: tan=(%g,%g) raw=(%g,%g)\n",
+                     stabTanX, stabTanY, rawMaxTanX, rawMaxTanY);
         return false;
     }
 

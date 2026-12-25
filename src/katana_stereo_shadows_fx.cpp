@@ -238,20 +238,14 @@ void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
         return;
     }
     const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    const auto* statePtr = ReadAt<const void*>(ctx.rbx + 0x28);
-    lastVolFogStates[eye] = statePtr;
-    const bool sharedBetweenEyes =
-        !statePtr ||
-        (lastVolFogStates[0] != nullptr && lastVolFogStates[1] != nullptr && lastVolFogStates[0] == lastVolFogStates[1]);
-    if (sharedBetweenEyes) {
-        // VolumetricFogScatter shares a single 3D froxel history volume here.
-        // Apply the engine's camera-cut sentinel (-1.0f in xmm12) to avoid ghosting.
-        ctx.xmm12.f32[0] = -1.0f;
-        if (FirstReport(Stage::VolumetricFogStereoFresh)) {
-            Log("Katana disabled cross-eye volumetric fog temporal history blending.");
-        }
-    } else if (lastVolFogStates[0] && lastVolFogStates[1] && FirstReport(Stage::VolFogSeparateStateKept)) {
-        Log("Katana confirmed private per-eye volumetric fog history volumes; native temporal accumulation preserved.");
+    lastVolFogStates[eye] = ReadAt<const void*>(ctx.rbx + 0x28);
+    // Apply Katana's native fresh-frame sentinel (-1.0f in xmm12) unconditionally
+    // in VR stereo. Even when per-eye froxel volumes exist, Katana's 90-95% temporal
+    // blend is tuned for slow gamepad turns and leaves volumetric window sunbeams /
+    // light shafts smearing and flashing during rapid VR head rotation.
+    ctx.xmm12.f32[0] = -1.0f;
+    if (FirstReport(Stage::VolumetricFogStereoFresh)) {
+        Log("Katana disabled volumetric fog temporal history blending in VR to prevent stereo/fast-turn light ghosting.");
     }
 }
 

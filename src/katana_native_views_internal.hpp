@@ -59,6 +59,7 @@ struct Job {
     std::uint32_t eyeCameraMask{};
     std::uintptr_t primaryHdri{};
     std::uintptr_t primaryViewParam{};
+    std::uintptr_t activeStackCamFields{};
     std::uint32_t shadowGroup{};
     std::uint32_t shadowmapType{};
     std::uint32_t cameraMask{};

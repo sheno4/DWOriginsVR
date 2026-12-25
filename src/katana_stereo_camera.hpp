@@ -107,11 +107,18 @@ public:
 
     // Writes Katana's 128-byte CPU culling frustum ([View + 0x3980..0x39FF]) as a
     // pulled-back binocular union covering BOTH eye frustums so engine cullers that
-    // hardcode views[0] never clip objects at the right eye's outer asymmetric edge.
+    // hardcode views[0] (or View 1 morale effects on views[1]) never clip objects at
+    // either eye's outer asymmetric edge or during rapid head turns.
     bool WriteBinocularCullingFrustum(std::span<std::byte, 0x80> frustum,
                                       bool reverseDepth = true,
                                       bool dxZeroToOneDepth = true,
-                                      float fovPadding = 1.04f) const noexcept;
+                                      float fovPadding = 1.20f) const noexcept;
+
+    // Populates a headerless 0x140-byte CameraFields block with the pulled-back
+    // binocular union view/projection covering BOTH eyes (used for OcclUpdateAll
+    // at 0x1EB8B80 so software occluder culling stays conservative across both eyes).
+    bool BuildBinocularCullingCameraFields(std::span<std::byte, 0x140> outCameraFields,
+                                           float fovPadding = 1.25f) const noexcept;
 
 private:
     std::array<KatanaCameraBasis, 2> cameras_{};
@@ -188,7 +195,7 @@ bool KatanaOverheadHeadTangents(const std::array<XrView, 2>& eyes, float padding
 bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
                                        std::span<const std::byte> rightCamera,
                                        std::span<std::byte, 64> outViewProj,
-                                       float fovPadding = 1.04f) noexcept;
+                                       float fovPadding = 1.20f) noexcept;
 
 // Writes Katana's 128-byte culling frustum layout at [View + 0x3980..0x39FF],
 // matching Frustum::SetFromViewProj (0x1424D2740) + 0x1424D2440 bit-for-bit:
