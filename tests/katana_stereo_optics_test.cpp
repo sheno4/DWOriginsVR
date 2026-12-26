@@ -1914,6 +1914,63 @@ bool TestBuildKatanaFixedBillboardViewPair() {
         std::fprintf(stderr, "FAIL: BuildKatanaFixedBillboardViewPair accepted degenerate/NaN input\n");
         return false;
     }
+
+    // Battle-mode stabilization (fullLock=false): pitch & roll stay locked while yaw
+    // stays 100% locked inside +/-35 deg deadzone and catches up cleanly by 75..90 deg.
+    const auto battleGp = packEyeAtUp({0.0f, 200.0f, 500.0f, 1.0f}, {0.0f, 150.0f, 0.0f, 1.0f},
+                                      {0.0f, 1.0f, 0.0f, 0.0f});
+    std::array<std::byte, 64> bView0{}, bInv0{}, bView25{}, bInv25{}, bView55{}, bInv55{}, bView90{}, bInv90{};
+    std::array<std::byte, 48> bEye0{}, bEye25{}, bEye55{}, bEye90{};
+    // Head turned 25 deg left + pitched steeply 45 deg up -> still strictly inside +/-35 deg deadzone!
+    const std::array<float, 3> head25Up{-std::sin(25.0f * kDeg) * std::cos(45.0f * kDeg),
+                                        std::sin(45.0f * kDeg),
+                                        -std::cos(25.0f * kDeg) * std::cos(45.0f * kDeg)};
+    // Head turned 55 deg left (midpoint of smooth 35..75 deg catch-up ramp)
+    const std::array<float, 3> head55{-std::sin(55.0f * kDeg), 0.3f, -std::cos(55.0f * kDeg)};
+    // Head turned 90 deg left (full horizontal yaw follow; pitch & roll still locked!)
+    const std::array<float, 3> head90{-1.0f, -0.5f, 0.0f};
+    const std::array<float, 3> head0{0.0f, 0.0f, -1.0f};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head0, false, bView0, bInv0, bEye0) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head25Up, false, bView25, bInv25, bEye25) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head55, false, bView55, bInv55, bEye55) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head90, false, bView90, bInv90, bEye90)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaStabilizedBillboardViewPair failed in battle mode\n");
+        return false;
+    }
+    if (bView0 != bView25 || bInv0 != bInv25 || bEye0 != bEye25) {
+        std::fprintf(stderr, "FAIL: battle billboard moved inside +/-35 deg yaw deadzone or under pitch\n");
+        return false;
+    }
+    XMFLOAT4X4 iv0{}, iv55{}, iv90{};
+    std::memcpy(&iv0, bInv0.data(), sizeof(iv0));
+    std::memcpy(&iv55, bInv55.data(), sizeof(iv55));
+    std::memcpy(&iv90, bInv90.data(), sizeof(iv90));
+    // Pitch (back.y) and zero-roll (right.y == 0) must stay strictly locked across all turns!
+    if (!Near(iv55._12, 0.0f, 1.0e-5f) || !Near(iv90._12, 0.0f, 1.0e-5f) ||
+        !Near(iv55._32, iv0._32, 1.0e-4f) || !Near(iv90._32, iv0._32, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: battle billboard lost pitch/roll lock during yaw turn\n");
+        return false;
+    }
+    // At 55 deg (midpoint of [35, 75]), smoothstep(0.5) == 0.5 -> appliedYaw == 27.5 deg left (back.x > 0, back.z > 0).
+    const float yaw55 = std::atan2(iv55._31, iv55._33);
+    if (!Near(yaw55, 27.5f * kDeg, 1.0e-3f)) {
+        std::fprintf(stderr, "FAIL: battle billboard 55 deg ramp yaw=%g deg expected 27.5 deg\n", yaw55 / kDeg);
+        return false;
+    }
+    // At 90 deg left, back axis must point along +X (back.x > 0, back.z ~= 0) so forward points along -X.
+    if (iv90._31 <= 0.9f || !Near(iv90._33, 0.0f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: battle billboard did not follow 90 deg side turn: back=(%g,%g,%g)\n",
+                     iv90._31, iv90._32, iv90._33);
+        return false;
+    }
+    // World Map fullLock=true must stay completely stationary even at 90 deg head turn!
+    std::array<std::byte, 64> wmView90{}, wmInv90{};
+    std::array<std::byte, 48> wmEye90{};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head90, true, wmView90, wmInv90, wmEye90) ||
+        wmView90 != bView0 || wmInv90 != bInv0) {
+        std::fprintf(stderr, "FAIL: World Map fullLock billboard moved under 90 deg head turn\n");
+        return false;
+    }
     return true;
 }
 

@@ -89,5 +89,8 @@ bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
                                  std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 bool TryGetKatanaGameplayEyeAtUpForCamera(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                           std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryGetKatanaBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                      std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                      std::array<float, 3>& outHeadForward) noexcept;
 
 }  // namespace dwvr

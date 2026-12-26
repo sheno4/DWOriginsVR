@@ -280,7 +280,7 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
               "dlss=%llu/%llu dlssgOff=%u tokenFix=%llu extentFix=%llu resets=%llu/%llu jitterReuse=%llu "
               "published=%llu superseded=%llu accepted=%llu alloc/acquire=%llu/%llu signals=%llu "
               "sampleDirect/staged=%llu/%llu depthDirect/staged=%llu/%llu hud(cyl/shader)=%llu/%llu "
-              "shadow(shared/perEye/local)=%llu/%llu/%llu skyAmb=%llu oceanFft=%llu uiCache=%llu wmMist=%llu xrBatch=%llu "
+              "shadow(shared/perEye/local)=%llu/%llu/%llu skyAmb=%llu oceanFft=%llu uiCache=%llu mistLock=%llu xrBatch=%llu "
               "slotsBusy=%llu timeoutColor/depth=%llu/%llu xrUs(waitFrame/waitImage/endFrame)=%llu/%llu/%llu.",
               nativeSubmitted_, nativeDepthSubmitted_, nativeMissedHandoff_, nativeMissedColor_, nativeHudHeld_,
               stereoFallbacksToMenu_, viewStats.pairsReady, viewStats.pairsUnculled,

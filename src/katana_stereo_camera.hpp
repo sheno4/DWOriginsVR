@@ -195,12 +195,26 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
 
 // Builds a head-independent right-handed rigid View (world-to-camera) and
 // InvView (camera-to-world) matrix pair from the pre-VR gameplay camera's
-// (eye, at, up) vectors (48 bytes = 3 x XMFLOAT4). Locks World Map mist/cloud
-// billboard orientation to a fixed world-space frame invariant to HMD yaw,
-// pitch, roll, and IPD while keeping each eye's true stereo ViewProj.
+// (eye, at, up) vectors (48 bytes = 3 x XMFLOAT4). Locks billboard orientation
+// completely to the gameplay camera while keeping each eye's true stereo ViewProj.
 bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
                                        std::span<std::byte, 64> outView,
                                        std::span<std::byte, 64> outInvView) noexcept;
+
+// Builds a stabilized right-handed rigid View, InvView, and (eye, at, up) triple
+// for 3D mist/cloud/smoke billboards across all scenes:
+// - Pitch & roll are always locked to gameplayEyeAtUp (zero head-tilt roll and
+//   zero head-nod pitch flip), and origin stays anchored to gameplayEye (exact L/R parity).
+// - fullLock == true (World Map): yaw is also completely locked (0 deg spin).
+// - fullLock == false (battlefields like Red Cliffs, inns, cutscenes): yaw stays
+//   locked inside +/-35 deg deadzone and smoothly tracks cyclopeanHeadForward by
+//   75 deg so large 90 deg side glances never flatten 2D mist/smoke/fire edge-on.
+bool BuildKatanaStabilizedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                            std::span<const float, 3> cyclopeanHeadForward,
+                                            bool fullLock,
+                                            std::span<std::byte, 64> outView,
+                                            std::span<std::byte, 64> outInvView,
+                                            std::span<std::byte, 48> outStabilizedEyeAtUp) noexcept;
 
 // Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
 // view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).

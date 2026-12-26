@@ -277,13 +277,14 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
 
 void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
                                 std::span<const std::byte, 48> gameplayEyeAtUp,
-                                std::span<const std::byte, 64> renderedViewMatrix) noexcept {
+                                std::span<const std::byte, 64> renderedViewMatrix,
+                                std::span<const float, 3> headForward) noexcept {
     if (!view || !package) {
         return;
     }
     AcquireSRWLockExclusive(&postBuildLightLock);
     postBuildLightCache.RecordView(reinterpret_cast<std::uintptr_t>(view), package, isPrimaryEye, gameplayEyeAtUp,
-                                   renderedViewMatrix);
+                                   renderedViewMatrix, headForward);
     ReleaseSRWLockExclusive(&postBuildLightLock);
 }
 
@@ -304,6 +305,19 @@ bool TryGetPostBuildLightCameraOrMatrix(std::uintptr_t camera, std::span<const s
     }
     AcquireSRWLockShared(&postBuildLightLock);
     const bool found = postBuildLightCache.TryLookupViewOrMatrix(camera, viewMatrix, outGameplayEyeAtUp);
+    ReleaseSRWLockShared(&postBuildLightLock);
+    return found;
+}
+
+bool TryGetBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                std::array<float, 3>& outHeadForward) noexcept {
+    if (!camera) {
+        return false;
+    }
+    AcquireSRWLockShared(&postBuildLightLock);
+    const bool found =
+        postBuildLightCache.TryLookupBillboardBasis(camera, viewMatrix, outGameplayEyeAtUp, outHeadForward);
     ReleaseSRWLockShared(&postBuildLightLock);
     return found;
 }
@@ -538,6 +552,12 @@ bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
 bool TryGetKatanaGameplayEyeAtUpForCamera(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                           std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
     return TryGetPostBuildLightCameraOrMatrix(camera, viewMatrix, outGameplayEyeAtUp);
+}
+
+bool TryGetKatanaBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                      std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                      std::array<float, 3>& outHeadForward) noexcept {
+    return TryGetBillboardCameraBasis(camera, viewMatrix, outGameplayEyeAtUp, outHeadForward);
 }
 
 }  // namespace dwvr

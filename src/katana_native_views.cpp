@@ -507,6 +507,18 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         job.package = ctx.rsi;
         std::memcpy(job.gameplayEyeAtUp.data(), camera + kCameraPayload, job.gameplayEyeAtUp.size());
         job.hasGameplayEyeAtUp = true;
+        std::array<std::byte, 64> headToWorld{};
+        if (DeriveKatanaHeadToWorld(std::span<const std::byte, 64>{camera + 0x80, 64},
+                                    job.request->anchor, job.request->frame.views,
+                                    kUnitsPerMeter, headToWorld)) {
+            float bx{}, by{}, bz{};
+            std::memcpy(&bx, headToWorld.data() + 0x20, sizeof(bx));
+            std::memcpy(&by, headToWorld.data() + 0x24, sizeof(by));
+            std::memcpy(&bz, headToWorld.data() + 0x28, sizeof(bz));
+            job.cyclopeanHeadForward = {-bx, -by, -bz};
+        } else {
+            job.cyclopeanHeadForward = {};
+        }
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
                                               kUnitsPerMeter, job.request->frame.symmetricProjection);
     }
@@ -729,7 +741,8 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         StoreRenderedCameraHistory(slot, eye, view);
         if (job.hasGameplayEyeAtUp) {
             RecordPostBuildLightCamera(view, job.package, eye == 0, job.gameplayEyeAtUp,
-                                       std::span<const std::byte, 64>{view + 0x80, 64});
+                                       std::span<const std::byte, 64>{view + 0x80, 64},
+                                       job.cyclopeanHeadForward);
         }
         job.views[eye] = view;
     }

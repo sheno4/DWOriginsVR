@@ -670,9 +670,12 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     return true;
 }
 
-bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
-                                       std::span<std::byte, 64> outView,
-                                       std::span<std::byte, 64> outInvView) noexcept {
+bool BuildKatanaStabilizedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                            std::span<const float, 3> cyclopeanHeadForward,
+                                            bool fullLock,
+                                            std::span<std::byte, 64> outView,
+                                            std::span<std::byte, 64> outInvView,
+                                            std::span<std::byte, 48> outStabilizedEyeAtUp) noexcept {
     XMFLOAT4 gpEye{};
     XMFLOAT4 gpAt{};
     XMFLOAT4 gpUp{};
@@ -697,13 +700,49 @@ bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEy
     XMVECTOR gpUpVec = (std::isfinite(gpUpLen) && gpUpLen > 1.0e-3f)
                            ? XMVectorScale(gpUpRaw, 1.0f / gpUpLen)
                            : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-    if (std::fabs(XMVectorGetX(XMVector3Dot(gpFwd, gpUpVec))) > 0.999f) {
-        gpUpVec = std::fabs(XMVectorGetY(gpFwd)) < 0.99f
-                      ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
-                      : XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+
+    float appliedYaw = 0.0f;
+    if (!fullLock && std::isfinite(cyclopeanHeadForward[0]) &&
+        std::isfinite(cyclopeanHeadForward[1]) && std::isfinite(cyclopeanHeadForward[2])) {
+        const float gpHx = XMVectorGetX(gpFwd);
+        const float gpHz = XMVectorGetZ(gpFwd);
+        const float hmdHx = cyclopeanHeadForward[0];
+        const float hmdHz = cyclopeanHeadForward[2];
+        const float gpHLen = std::hypot(gpHx, gpHz);
+        const float hmdHLen = std::hypot(hmdHx, hmdHz);
+        if (std::isfinite(gpHLen) && gpHLen > 1.0e-3f && std::isfinite(hmdHLen) && hmdHLen > 1.0e-3f) {
+            const float dotH = gpHx * hmdHx + gpHz * hmdHz;
+            const float crossH = gpHz * hmdHx - gpHx * hmdHz;
+            const float deltaYaw = std::atan2(crossH, dotH);
+            constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+            constexpr float kYawDeadzoneRad = 35.0f * kDegToRad;
+            constexpr float kYawFullTrackRad = 75.0f * kDegToRad;
+            const float absYaw = std::fabs(deltaYaw);
+            if (absYaw >= kYawFullTrackRad) {
+                appliedYaw = deltaYaw;
+            } else if (absYaw > kYawDeadzoneRad) {
+                const float t = (absYaw - kYawDeadzoneRad) / (kYawFullTrackRad - kYawDeadzoneRad);
+                const float smooth = t * t * (3.0f - 2.0f * t);
+                appliedYaw = deltaYaw * smooth;
+            }
+        }
     }
 
-    const XMMATRIX fixedViewMat = XMMatrixLookAtRH(gpEyeVec, gpAtVec, gpUpVec);
+    XMVECTOR stabFwd = gpFwd;
+    XMVECTOR stabUp = gpUpVec;
+    if (appliedYaw != 0.0f) {
+        const XMMATRIX rotY = XMMatrixRotationY(appliedYaw);
+        stabFwd = XMVector3Normalize(XMVector3TransformNormal(gpFwd, rotY));
+        stabUp = XMVector3Normalize(XMVector3TransformNormal(gpUpVec, rotY));
+    }
+    if (std::fabs(XMVectorGetX(XMVector3Dot(stabFwd, stabUp))) > 0.999f) {
+        stabUp = std::fabs(XMVectorGetY(stabFwd)) < 0.99f
+                     ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                     : XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+    }
+
+    const XMVECTOR stabAtVec = XMVectorAdd(gpEyeVec, XMVectorScale(stabFwd, gpDist));
+    const XMMATRIX fixedViewMat = XMMatrixLookAtRH(gpEyeVec, stabAtVec, stabUp);
     XMFLOAT4X4 fixedView{};
     XMStoreFloat4x4(&fixedView, fixedViewMat);
     if (!IsRigid(fixedView, fixedViewMat)) {
@@ -717,9 +756,29 @@ bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEy
         return false;
     }
 
+    XMFLOAT4 outEye = gpEye;
+    XMFLOAT4 outAt{};
+    XMFLOAT4 outUp{};
+    StoreXyz(outAt, stabAtVec);
+    outAt.w = gpAt.w;
+    StoreXyz(outUp, stabUp);
+    outUp.w = gpUp.w;
+
     std::memcpy(outView.data(), &fixedView, sizeof(fixedView));
     std::memcpy(outInvView.data(), &fixedInvView, sizeof(fixedInvView));
+    std::memcpy(outStabilizedEyeAtUp.data(), &outEye, sizeof(outEye));
+    std::memcpy(outStabilizedEyeAtUp.data() + 16, &outAt, sizeof(outAt));
+    std::memcpy(outStabilizedEyeAtUp.data() + 32, &outUp, sizeof(outUp));
     return true;
+}
+
+bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                       std::span<std::byte, 64> outView,
+                                       std::span<std::byte, 64> outInvView) noexcept {
+    constexpr std::array<float, 3> kUnusedHeadFwd{};
+    std::array<std::byte, 48> ignoredEyeAtUp{};
+    return BuildKatanaStabilizedBillboardViewPair(gameplayEyeAtUp, kUnusedHeadFwd, true,
+                                                  outView, outInvView, ignoredEyeAtUp);
 }
 
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,

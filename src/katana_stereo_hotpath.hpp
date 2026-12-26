@@ -299,7 +299,8 @@ public:
 
     void RecordView(std::uintptr_t view, std::uintptr_t package, bool isPrimaryEye,
                     std::span<const std::byte, kEyeAtUpBytes> gameplayEyeAtUp,
-                    std::span<const std::byte> renderedViewMatrix = {}) noexcept {
+                    std::span<const std::byte> renderedViewMatrix = {},
+                    std::span<const float> headForward = {}) noexcept {
         if (!view || !package) {
             return;
         }
@@ -330,6 +331,9 @@ public:
             std::memcpy(record.renderedViewMatrix.data(), renderedViewMatrix.data(), kMatrixBytes);
             record.hasRenderedViewMatrix = true;
         }
+        if (headForward.size() == 3u) {
+            record.headForward = {headForward[0], headForward[1], headForward[2]};
+        }
         record.valid = true;
         for (auto& entry : views_) {
             if (entry.valid && entry.view == view) {
@@ -358,13 +362,28 @@ public:
     bool TryLookupViewOrMatrix(std::uintptr_t view,
                                std::span<const std::byte, kMatrixBytes> viewMatrix,
                                std::array<std::byte, kEyeAtUpBytes>& outGameplayEyeAtUp) const noexcept {
-        if (TryLookupView(view, outGameplayEyeAtUp)) {
-            return true;
+        std::array<float, 3> ignoredHeadForward{};
+        return TryLookupBillboardBasis(view, viewMatrix, outGameplayEyeAtUp, ignoredHeadForward);
+    }
+
+    bool TryLookupBillboardBasis(std::uintptr_t view,
+                                 std::span<const std::byte, kMatrixBytes> viewMatrix,
+                                 std::array<std::byte, kEyeAtUpBytes>& outGameplayEyeAtUp,
+                                 std::array<float, 3>& outHeadForward) const noexcept {
+        if (view) {
+            for (const auto& entry : views_) {
+                if (entry.valid && entry.view == view) {
+                    outGameplayEyeAtUp = entry.gameplayEyeAtUp;
+                    outHeadForward = entry.headForward;
+                    return true;
+                }
+            }
         }
         for (const auto& entry : views_) {
             if (entry.valid && entry.hasRenderedViewMatrix &&
                 std::memcmp(entry.renderedViewMatrix.data(), viewMatrix.data(), kMatrixBytes) == 0) {
                 outGameplayEyeAtUp = entry.gameplayEyeAtUp;
+                outHeadForward = entry.headForward;
                 return true;
             }
         }
@@ -405,6 +424,7 @@ private:
         std::uint64_t generation{};
         std::array<std::byte, kEyeAtUpBytes> gameplayEyeAtUp{};
         std::array<std::byte, kMatrixBytes> renderedViewMatrix{};
+        std::array<float, 3> headForward{};
         bool hasRenderedViewMatrix{};
         bool valid{};
     };
