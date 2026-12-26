@@ -424,6 +424,89 @@ void TestStereoLocalLightListSwap() {
     EXPECT(readPtr(rightView, dwvr::kViewSpotLightListOffset) == &rightSpot);
 }
 
+void TestStereoSimMeshDedupSet() {
+    dwvr::StereoSimMeshDedupSet set{};
+    EXPECT(!set.Contains(0x1000u, 0x2000u));
+    EXPECT(!set.Insert(0u, 0x2000u));
+    EXPECT(!set.Insert(0x1000u, 0u));
+
+    // Same (skinBinding, simObject) pair deduplicates; distinct instances sharing a
+    // simObject template do NOT collide.
+    EXPECT(set.Insert(0x1000u, 0x2000u));
+    EXPECT(set.Contains(0x1000u, 0x2000u));
+    EXPECT(!set.Contains(0x1008u, 0x2000u));
+    EXPECT(!set.Contains(0x1000u, 0x2008u));
+
+    // Duplicate insert does not inflate count.
+    EXPECT(set.Insert(0x1000u, 0x2000u));
+    EXPECT(set.count == 1u);
+
+    // Multiple distinct instances all resolve accurately, and Reset clears cleanly.
+    for (std::uintptr_t i = 1; i <= 128; ++i) {
+        EXPECT(set.Insert(0x10000u + i * 0x40u, 0x20000u + (i & 7u) * 0x10u));
+    }
+    for (std::uintptr_t i = 1; i <= 128; ++i) {
+        EXPECT(set.Contains(0x10000u + i * 0x40u, 0x20000u + (i & 7u) * 0x10u));
+    }
+    set.Reset();
+    EXPECT(set.count == 0u);
+    EXPECT(!set.Contains(0x1000u, 0x2000u));
+}
+
+void TestComputeTerrainAtlasSignature() {
+    EXPECT(!dwvr::ComputeTerrainAtlasSignature(nullptr).has_value());
+
+    alignas(16) std::array<std::byte, 0xf0> leftNode{};
+    alignas(16) std::array<std::byte, 0xf0> rightNode{};
+    alignas(16) std::array<std::byte, 0x78 * 2> leftRects{};
+    alignas(16) std::array<std::byte, 0x78 * 2> rightRects{};
+
+    int rt0 = 1, rt1 = 2, src0 = 3;
+    const auto put = [](auto& buf, std::size_t off, auto val) {
+        std::memcpy(buf.data() + off, &val, sizeof(val));
+    };
+
+    const auto fillRects = [&](std::array<std::byte, 0x78 * 2>& rects, std::uint32_t x1) {
+        put(rects, 0x00, static_cast<const void*>(&src0));
+        put(rects, 0x28, std::uint32_t{16});
+        put(rects, 0x2c, std::uint32_t{32});
+        put(rects, 0x30, x1);
+        put(rects, 0x34, std::uint32_t{128});
+    };
+    fillRects(leftRects, 64u);
+    fillRects(rightRects, 64u);
+
+    // Separate per-slot node and cloned rect array addresses with identical RTs
+    // and rect contents MUST produce the exact same signature.
+    put(leftNode, 0x00, static_cast<const void*>(&rt0));
+    put(leftNode, 0x08, static_cast<const void*>(&rt1));
+    put(leftNode, 0x28, static_cast<const void*>(leftRects.data()));
+    put(leftNode, 0x30, std::uint32_t{1});
+    put(leftNode, 0xe8, std::uint32_t{1});
+
+    put(rightNode, 0x00, static_cast<const void*>(&rt0));
+    put(rightNode, 0x08, static_cast<const void*>(&rt1));
+    put(rightNode, 0x28, static_cast<const void*>(rightRects.data()));
+    put(rightNode, 0x30, std::uint32_t{1});
+    put(rightNode, 0xe8, std::uint32_t{1});
+
+    const auto leftSig = dwvr::ComputeTerrainAtlasSignature(leftNode.data());
+    const auto rightSig = dwvr::ComputeTerrainAtlasSignature(rightNode.data());
+    EXPECT(leftSig.has_value() && rightSig.has_value() && *leftSig == *rightSig);
+
+    // Changing rect coordinates or target RT MUST change the signature so Right falls back.
+    fillRects(rightRects, 96u);
+    const auto diffRectSig = dwvr::ComputeTerrainAtlasSignature(rightNode.data());
+    EXPECT(diffRectSig.has_value() && *diffRectSig != *leftSig);
+
+    // Out-of-bounds entryCount (> 4) or null rect array with non-zero rectCount rejects cleanly.
+    put(rightNode, 0xe8, std::uint32_t{5});
+    EXPECT(!dwvr::ComputeTerrainAtlasSignature(rightNode.data()).has_value());
+    put(rightNode, 0xe8, std::uint32_t{1});
+    put(rightNode, 0x28, static_cast<const void*>(nullptr));
+    EXPECT(!dwvr::ComputeTerrainAtlasSignature(rightNode.data()).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +515,8 @@ int main() {
     TestStereoStaticShadowCacheState();
     TestStereoDirectionalShadowSwap();
     TestStereoLocalLightListSwap();
+    TestStereoSimMeshDedupSet();
+    TestComputeTerrainAtlasSignature();
     TestNativeEa2TextureValidation();
     TestRightEyeEa2SwapPlan();
     TestEa2ComputePassClassification();

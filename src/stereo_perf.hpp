@@ -18,6 +18,7 @@ inline Counter allocations, acquisitions, signals, published, superseded, accept
 inline Counter directSamples, stagedSamples, depthDirectSamples, depthStagedSamples;
 inline Counter hudCylinderFrames, hudShaderFrames, shadowsShared, shadowsPerEye, localShadowsShared, xrBatchedSubmits;
 inline Counter skyAmbientShared, oceanFftShared, uiPacketCacheHits, wmMistLocked;
+inline Counter skinningDeduped, skinningShadowSkipped, simMeshesDeduped, terrainAtlasShared;
 inline Counter slotsBusy, colorTimeouts, depthTimeouts;
 inline Counter waitFrameNs, waitImageNs, endFrameNs;
 

@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 334 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 338 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 334 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 338 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -103,12 +103,12 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 334 处二进制挂接点按子系统分布总览
+## 2. 全部 338 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与 OldEffect 合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 44 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
+| `src/katana_stereo_shadows_fx.cpp` | 48 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
 | `src/katana_stereo_asymmetric_fx.cpp` | 40 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
 | `src/katana_stereo_sky.cpp` | 26 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_stereo_water_fx.cpp` | 18 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
@@ -127,7 +127,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **334** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **338** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -242,6 +242,11 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
     - **全引擎公告牌链路与火光暗影扫动根因**：`S080_CONTINENTMAP` 含 237 处 `Stage Effect (0xE736B039)`（64.5 MB `2FTK0000` `OldEffect` 包 `0x9E367C8C`），赤壁之战等全部战场与大地图共用同一套引擎公告牌管线，且朝向矩阵与 `ViewProj`（`mW2P`/`matW2C`）完全解耦：① `OldEffect` CPU 帧构建（`0x2465541 -> 0xD89A40` 写 `invView` 至 `[rbx+0x60]`，再经 `PackBillboard 0x246B8C0` 打包法线/切线）与 GPU Compute Shader（`OldEffect::SetCamera 0x246A670` 先用真实立体 `view` 与非对称 `proj`/`proj2` 算完 `[rbx+0x100]` `viewProj` 与 `[rbx+0x1B0]` `viewProj2`，随后 `0x2422878..0x2424A4B` 共 20 处对 `[rbx+0x80]` 调 `Mat4_InvertRigid 0xD89A40` 上传 `matLookAt` 与相机轴）；② Katana `Billboard` 网格材质三处理器：`0x2270330`（全向公告牌）、`0x22705B0`（LookAt 公告牌）、`0x2270900`（Y 轴公告牌）。此前战场模式采用的“35°..75° 2.8× 甩头偏航死区”会让宽幅加色火光卡片在转头时猛然甩转并斜插进船身/甲板/火盆深度后方，触发硬件深度裁剪与 `sDepth` 淡出形成“黑影扫过火光闪烁”，叠加上游阴影相机 `15°..30°`（2.75×）急促追随共同导致转头火光闪烁。
     - **全场景统一实现**：5 处挂接点（`0x2465546`、`0x246A88B`、`0x22703BD`、`0x22706A1`、`0x2270999`）在命中主 3D 立体眼时统一以 `fullLock = true` 调用 `BuildKatanaStabilizedBillboardViewPair`，大地图、赤壁之战等全部战场与旅店均 100% 锁定原 2D 游戏逻辑相机朝向（转头 0° 旋转、零甩头插穿），同时保留每眼真实立体 `ViewProj`，并配合 `StabilizeKatanaShadowCamera` 的 `15°..60°` C¹ Hermite 缓坡与 `1.80×` 水平余量消除转头阴影闪烁。
 17. **运行期取消 EXE 固定版本/SHA-256 强拦截（`src/game_build.cpp`）**：`GetSupportedGame()` 仍核对当前进程名为 `DWORIGINS.exe`，不再按固定文件大小（`66,051,064`）与 SHA-256 硬拦截启动；各 Hook 安装器继续严格校验每处指令字节签名（`memcmp`），确保游戏微调/无偏移小更新可直接生效，同时若大更新移动了函数偏移仍会安全跳过而不崩溃。
+18. **第一梯队零画损右眼世界空间 GPU 去重（`#012`、`#013`、`#023 A`，附 `#023 B` / `#026 SubLight` 留单眼实证）**：
+    - **`#012 ComputeSkinning`（`0x1E8F57A` & `0x1EF6F60`）**：实测 `0x1EF6F21` 主相机循环向 `0x1E8F560` 传 `arg5 = 0`（关闭引擎内置的 `0x1E963D4` 每部件 `lastSkinnedFrame[frame&1][part] == [renderCtx+0x844]` 去重，而阴影循环 `0x1EF6FDF`/`0x1EF703F` 传 `1`；`[renderCtx+0x844]` 仅在帧首 `0x1C50B90` 自增 1 次，双眼同帧号）。现于 `0x1E8F57A` 在右眼将 `[rsp+0xB0]` 置 `1`，复用 Katana 原生逐部件帧号去重——左眼已蒙皮的共享世界空间顶点缓冲（`[renderCtx+0x1000+(frame&1)*8]`）直接跳过重复 GPU CS 派发，同时仅出现在右眼极外缘的士兵仍正常蒙皮（零 T-Pose 风险）；主方向光 CSM 已共享时于 `0x1EF6F60` 同步跳过右眼 4 级联太阳阴影投射者蒙皮循环。
+    - **`#013 SimulationMeshUpdate`（`0x1E9682A`）**：`0x1E96770 -> 0x25BDB90` 仅校验本帧已蒙皮（双眼均为真）且完全无帧号去重，此前右眼会对同一共享蒙皮缓冲二次派发布料/头发物理计算着色器（既浪费 GPU 又导致披风/头发 2× 步进）。现以 `(rcx = 角色实例蒙皮绑定, r13 = SimulationMesh 对象)` 组合键通过零分配 `StereoSimMeshDedupSet` 逐实例去重，左眼已模拟实例在右眼经 `0x1E9682A -> je 0x1E96A28` 干净返回 `1`，右眼独有边缘角色仍正常执行 1× 模拟。
+    - **`#023 TerrainA`（`0x1EE9A92`）与 `#023 B` 实证**：`0x1CFC249` 为各槽位克隆 `[View+0x3D28]` 容器及 `0x78B` 矩形数组（`0x1E27CE0`），但指向相同的 5 张世界空间地形目标纹理（`+0x00..+0x20`），且 `0x21A43E0` 不读任何眼相机矩阵也不清空绘制计数；现用 `ComputeTerrainAtlasSignature` 校验 5 张目标指针与矩形内容完全一致后于 `0x1EE9A92` 跳过右眼重复贴图。`#023 B`（`[View+0x3D30] -> 0x21A0BA0`）已在左眼末尾 `0x21A0D87` 将队列计数 `[rbp+0x430]` 清零且涉及瓦片引用锁释放（`0x21A0DE3`/`0x21A0E25`），故保留原生不跳过。
+    - **`#026 SubLightShadow (+0x30..+0x48)` 与 `TertiaryShadow (+0x50)` 留单眼实证**：`0x1EA31E6` 按各眼独立阴影投射列表 `[View+0x3A60]` 索引 `6..9` 计算 `[View+0x3D64]` 掩码，由 `0x1F2DD80`（5 处着色读取）与 `0x1FA00BE`（体积雾 `TertiaryShadow`）消费；主太阳 CSM 与 `#28 LightPass` 局部灯阴影已完全共享，保留 `SubLightShadow`/`TertiaryShadow` 每眼私有确保零画质回退。
 
 ---
 
@@ -281,7 +286,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 334 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
+## 6. 附录：全部 338 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -515,7 +520,7 @@ python tools/sync_re_catalog.py --check
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（44 处）
+### `katana_stereo_shadows_fx.cpp`（48 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -532,13 +537,17 @@ python tools/sync_re_catalog.py --check
 | `0x1CB7103` | `kHelperPointShadowGateBytes` | `EnableHelperRightPointShadow` | 16 |
 | `0x1CF5AD8` | `kSsaoRayParam1Bytes` | `FixSsaoRayParam1` | 16 |
 | `0x1CF6F96` | `kSsaoRayParam2Bytes` | `FixSsaoRayParam2` | 16 |
+| `0x1E8F57A` | `kComputeSkinningDedupBytes` | `DedupRightComputeSkinning` | 16 |
+| `0x1E9682A` | `kSimMeshDedupBytes` | `DedupRightSimulationMesh` | 16 |
 | `0x1E9B9EF` | `kShadowMasterCopy1Bytes` | `StabilizeShadowMasterCamera<0x190>` | 16 |
 | `0x1E9C782` | `kShadowMasterCopy2Bytes` | `StabilizeShadowMasterCamera<0x3c80>` | 16 |
 | `0x1EBB827` | `kShadowBuilderCsm1CopyBytes` | `StabilizeShadowBuilderCamera<-0x50` | 16 |
 | `0x1EC7C00` | `kDecalRoadBytes` | `FallbackRightDecalRoad` | 16 |
 | `0x1ED182D` | `kVolFogSkyLightBytes` | `SupplyVolFogRightSkyLight` | 16 |
+| `0x1EE9A92` | `kTerrainAtlasAGateBytes` | `ShareStereoTerrainAtlasA` | 16 |
 | `0x1EF10B1` | `kWorldShadowMainGateBytes` | `ShareStereoDirectionalShadow` | 15 |
 | `0x1EF1433` | `kShadowCascadeCacheOob` | `FixRightShadowCascadeCache` | 14 |
+| `0x1EF6F60` | `kComputeSkinningShadowGateBytes` | `SkipRightShadowComputeSkinning` | 16 |
 | `0x1EFEC24` | `kShadowBuilderRegBCopyBytes` | `StabilizeShadowBuilderCamera<-0xd0` | 16 |
 | `0x1F09EC0` | `kShadowBuilderCsm2aCopyBytes` | `StabilizeShadowBuilderCamera<-0x30` | 16 |
 | `0x1F0A41C` | `kShadowBuilderCsm2aCopyBytes` | `StabilizeShadowBuilderCamera<-0x30` | 16 |

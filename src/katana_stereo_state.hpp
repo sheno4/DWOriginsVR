@@ -91,6 +91,9 @@ struct Recording {
     std::uint32_t leftLocalLightShadowFlags{};
     StereoLocalLightListSwap rightLocalLightListSwap{};
     bool rightLocalLightsShared{};
+    bool leftComputeSkinningRan{};
+    StereoSimMeshDedupSet leftSimulatedMeshes{};
+    std::optional<std::uint64_t> leftTerrainAtlasSig{};
     const void* leftSkyAmbientTexture{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;

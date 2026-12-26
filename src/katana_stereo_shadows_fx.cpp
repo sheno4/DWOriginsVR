@@ -30,6 +30,10 @@ std::atomic<bool> loggedSsaoAsymmetricRays{};
 std::atomic<bool> loggedClusterAsymmetricFrustum{};
 std::atomic<bool> loggedMotionBlurHistory{};
 std::atomic<bool> loggedShadowCameraStabilized{};
+std::atomic<bool> loggedSkinningDedup{};
+std::atomic<bool> loggedSkinningShadowSkip{};
+std::atomic<bool> loggedSimMeshDedup{};
+std::atomic<bool> loggedTerrainAtlasShare{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
 SRWLOCK motionBlurLock = SRWLOCK_INIT;
@@ -716,6 +720,110 @@ void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void DedupRightComputeSkinning(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rsp) {
+        return;
+    }
+    // #012 ComputeSkinning inner loop (0x1E8F560): main camera calls at 0x1EF6F21
+    // pass arg5 ([rsp+0xB0]) = 0, disabling Katana's native per-mesh-part
+    // lastSkinnedFrame[frame&1][part] == renderCtx->frameNumber check at 0x1E963D4.
+    // Enabling arg5 = 1 on Right Eye skips duplicate GPU compute skinning for every
+    // soldier/hero already skinned by Left Eye while still skinning right-edge-only
+    // meshes absent from Left Eye's frustum.
+    if (work.slot == 0u && work.colorEyes == 0u) {
+        work.leftComputeSkinningRan = true;
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u && work.leftComputeSkinningRan) {
+        constexpr std::size_t kCountStackOffset = 0xa8;
+        constexpr std::size_t kSkipFlagStackOffset = 0xb0;
+        if (ReadAt<std::uint32_t>(ctx.rsp + kCountStackOffset) == 0u) {
+            return;
+        }
+        auto* skipFlag = reinterpret_cast<std::uint8_t*>(ctx.rsp + kSkipFlagStackOffset);
+        if (*skipFlag == 0u) {
+            *skipFlag = 1u;
+            stereo_perf::skinningDeduped.Add();
+            if (!loggedSkinningDedup.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana enabled native per-mesh ComputeSkinning frame deduplication for the right eye.");
+            }
+        }
+    }
+}
+
+void SkipRightShadowComputeSkinning(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || !work.context || ctx.rax == 0u || work.slot != kKatanaStereoRightSlot ||
+        work.colorEyes != 1u || !work.rightShadowShared ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.pair->views[1]) {
+        return;
+    }
+    // 0x1EF6F60 gates #012's 4-cascade directional sun shadow-caster skinning loop
+    // ([view+0x3A60] indices 2..5 and 15..18). When Right Eye shares Left's directional
+    // sun CSM maps, skip this loop cleanly while preserving 0x2656EA0/0x1F31B10 cleanup.
+    ctx.rax = 0u;
+    stereo_perf::skinningShadowSkipped.Add();
+    if (!loggedSkinningShadowSkip.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana skipped redundant right-eye directional shadow-caster ComputeSkinning.");
+    }
+}
+
+void DedupRightSimulationMesh(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || ctx.rcx == 0u || ctx.r13 == 0u) {
+        return;
+    }
+    // #013 SimulationMeshUpdate (0x1E96770 -> 0x25BDB90) checks only that the mesh
+    // was skinned this frame and otherwise re-dispatches GPU cloth/hair simulation
+    // a second time on Right Eye into the shared skinned vertex buffer. Deduplicate
+    // per (rcx = skinned mesh instance binding, r13 = SimulationMesh object) so
+    // shared characters simulate 1x/frame while right-edge-only meshes still run.
+    if (work.slot == 0u && work.colorEyes == 0u) {
+        work.leftSimulatedMeshes.Insert(ctx.rcx, ctx.r13);
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        work.leftSimulatedMeshes.Contains(ctx.rcx, ctx.r13)) {
+        ctx.r13 = 0u;
+        stereo_perf::simMeshesDeduped.Add();
+        if (!loggedSimMeshDedup.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana deduplicated right-eye SimulationMeshUpdate GPU cloth/hair compute dispatches.");
+        }
+    }
+}
+
+void ShareStereoTerrainAtlasA(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || ctx.rax == 0u || ctx.r8 == 0u ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.scene.package) {
+        return;
+    }
+    // #023 TerrainA (0x1EE9A10 -> 0x21A4350 -> 0x21A43E0) stamps world-space rect
+    // updates into 5 shared terrain render targets ([entry+0x00..+0x20]) without
+    // reading any eye camera matrix or draining the list. Skip Right Eye only when
+    // its RT pointers and rect descriptors match Left Eye bit-for-bit.
+    const auto slot = static_cast<std::uint32_t>(ctx.rsi);
+    if (work.slot == 0u && work.colorEyes == 0u && slot == 0u &&
+        reinterpret_cast<const void*>(ctx.rcx) == work.pair->views[0]) {
+        work.leftTerrainAtlasSig = ComputeTerrainAtlasSignature(reinterpret_cast<const void*>(ctx.rax));
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        slot == kKatanaStereoRightSlot &&
+        reinterpret_cast<const void*>(ctx.rcx) == work.pair->views[1] &&
+        work.leftTerrainAtlasSig.has_value()) {
+        const auto rightSig = ComputeTerrainAtlasSignature(reinterpret_cast<const void*>(ctx.rax));
+        if (rightSig.has_value() && *rightSig == *work.leftTerrainAtlasSig) {
+            ctx.r8 = 0u;
+            stereo_perf::terrainAtlasShared.Add();
+            if (!loggedTerrainAtlasShare.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana shared left-eye #023 TerrainA world-space atlas updates with the native right eye.");
+            }
+        }
+    }
+}
+
 
 constexpr std::uint8_t kLocalLightShadowGateBytes[]{
     0x48, 0x85, 0xd2, 0x0f, 0x84, 0xc1, 0x3f, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x80, 0x06, 0x00, 0x00,
@@ -840,8 +948,24 @@ constexpr std::uint8_t kShadowBuilderCsm2aCopyBytes[]{
 constexpr std::uint8_t kShadowBuilderCsm2cCopyBytes[]{
     0x83, 0xa5, 0x08, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x96, 0x40, 0x01, 0x00, 0x00, 0xf3,
 };
+constexpr std::uint8_t kComputeSkinningDedupBytes[]{
+    0x8b, 0xb4, 0x24, 0xa8, 0x00, 0x00, 0x00, 0x33, 0xc0, 0x45, 0x33, 0xff, 0x89, 0x84, 0x24, 0xa0,
+};
+constexpr std::uint8_t kComputeSkinningShadowGateBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x48, 0x20, 0x48, 0x85, 0xc9,
+};
+constexpr std::uint8_t kSimMeshDedupBytes[]{
+    0x4d, 0x85, 0xed, 0x0f, 0x84, 0xf5, 0x01, 0x00, 0x00, 0x4c, 0x8b, 0x41, 0x08, 0x48, 0x89, 0x9c,
+};
+constexpr std::uint8_t kTerrainAtlasAGateBytes[]{
+    0x4d, 0x85, 0xc0, 0x74, 0x6a, 0x8b, 0xbb, 0x18, 0x2a, 0x00, 0x00, 0x83, 0xff, 0x01, 0x74, 0x26,
+};
 
 constexpr std::array kShadowFxSites{
+    Site{0x1e8f57a, kComputeSkinningDedupBytes, &DedupRightComputeSkinning},
+    Site{0x1ef6f60, kComputeSkinningShadowGateBytes, &SkipRightShadowComputeSkinning},
+    Site{0x1e9682a, kSimMeshDedupBytes, &DedupRightSimulationMesh},
+    Site{0x1ee9a92, kTerrainAtlasAGateBytes, &ShareStereoTerrainAtlasA},
     Site{0x1fa629d, kLocalLightShadowGateBytes, &ShareStereoLocalLightShadows},
     Site{0x1faa3ba, kLocalLightShadowDx12GateBytes, &ShareStereoLocalLightShadowsDx12},
     Site{0x1fad9a2, kLocalLightShadowDx12TailBytes, &RecordLeftLocalLightShadowFlagsDx12},
