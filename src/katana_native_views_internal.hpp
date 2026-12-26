@@ -93,6 +93,8 @@ enum class RegistrationStage : std::uint32_t {
     HeadCullingUnitModels,
     HeadCullingCharPriority,
     HeadCullingEffectsVisibility,
+    HeadCullingEffectInstanceFade,
+    HeadCullingProjectileVfx,
     HeadCullingSceneFrustum,
     HeadCullingScreenChecks,
     HeadTrackedUiDepth,

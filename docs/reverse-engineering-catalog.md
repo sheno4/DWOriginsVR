@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 330 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 334 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 330 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 334 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -30,7 +30,7 @@
 | **海面/河流左右眼波浪不同步或性能高** | `#205 StaticNature`（`OceanSim`） | `0x26B9119` 种子、`0x2665EF2`/`0x2666456`/`0x266746F` 跳过右眼 FFT、`0x2668610`/`0x26697A4` 只读共享 | `katana_stereo_water_fx.cpp`、`katana_water_parity.hpp` |
 | **右眼闪白 / 左右眼亮度与曝光不一致** | `#319 Apply`（`plEyeAdaptation2` + `LensSimulate`） | `0x1FD2F4D`/`0x1FD305E`/`0x28A34A0` 共享 `2x1` EA2、`0x1FD4E04` 禁清、`0x1EC27F4` 预曝光同步 | `katana_stereo_exposure_fx.cpp`、`katana_scene_registration.cpp` |
 | **3D 头顶血条/锁定框/大地图城镇 UI/战场信标归属与倾角** | `#328 StaticScreenLayout`（`Flag & 0xF != 0`） | `0x1FE3556`、`0x1EEE9B9`、`0x2261983`、`0x184FDF0`、`0x15E6270`（大地图城镇）、`0x17E8980`、`0x11CD2F0`（含 7 路 `SetRootPos` 归属提交） | `katana_stereo_ui_ssl.cpp`、`katana_stereo_ui_overhead.cpp`、`katana_stereo_ui_packets.cpp` |
-| **大地图/战场（如赤壁之战）云雾公告牌随头显转动** | `#079`/`#313 OldEffect` 与 Katana `Billboard` 材质（全 3D 场景自适应） | `0x2465546`（CPU `invView`）、`0x246A88B`（GPU CS `matLookAt`）、`0x22703BD`/`0x22706A1`/`0x2270999`（Katana `Billboard`） | `katana_stereo_asymmetric_fx.cpp`、`katana_stereo_camera.cpp`、`katana_native_views.cpp`、`katana_menu_state.cpp` |
+| **大地图/战场（如赤壁之战）云雾公告牌随头显转动** | `#079`/`#313 OldEffect` 与 Katana `Billboard` 材质（全 3D 场景统一锁死） | `0x2465546`（CPU `invView`）、`0x246A88B`（GPU CS `matLookAt`）、`0x22703BD`/`0x22706A1`/`0x2270999`（Katana `Billboard`） | `katana_stereo_asymmetric_fx.cpp`、`katana_stereo_camera.cpp`、`katana_native_views.cpp` |
 | **常驻 2D HUD / 菜单透明与弧面显示** | `#334 StaticScreenLayout`（`Flag & 0xF == 0`） | `SSL_Dispatch 0x1EEE600`（黑/灰双底无损差值抠图）→ `XrCompositionLayerCylinderKHR` | `katana_stereo_ui.cpp`、`xr_curved_hud.cpp` |
 | **DLSS 抖动/糊屏/分辨率不匹配** | `#001 ViewSetting`、`#319 Apply`、Decode Worker | `0x189DE70..0x189E933`、`0x189FADF` 禁 FG、`0xCC337A..0xCC34E8` 分辨率覆盖 | `katana_dlss_stereo.cpp`、`katana_xr_resolution.cpp` |
 
@@ -103,7 +103,7 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 330 处二进制挂接点按子系统分布总览
+## 2. 全部 334 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
@@ -113,10 +113,10 @@
 | `src/katana_stereo_sky.cpp` | 26 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_stereo_water_fx.cpp` | 18 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
+| `src/katana_head_culling.cpp` | 17 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
 | `src/katana_stereo_ui_ssl.cpp` | 17 | SSL 渲染通道进入与右眼重映射（`0x1FE3556`）、`#328` 硬件深度禁用（`0x1EEE9B9`）、VP 替换（`0x2261983`）、Case 5/6/9 文字归属与元素世界矩阵变换 |
 | `src/katana_native_views.cpp` | 16 | 原生双目视图生命周期（`0x1AD8530..0x1AD8682`）、主/副槽位构建、相机历史读写（`0x1CFF569`）、右眼跳过全局场景更新（`0x1CFF699`）、每眼相机注入（`0x1CFFD77`）、View 1 特效相机与士气特效 HUD 锚定（`0x42B57C`/`0x1CFDE94`）、后构建光照相机稳定化与去重（`0x1EA47F9`/`0x1EA4ADA`）、（非对称分支）双目并集裁剪视锥写入 `[View+0x3980]` |
 | `src/katana_stereo_exposure_fx.cpp` | 15 | 场景亮度与 ToneMap 同步、主眼时序反射历史保护、`2x1` UAV `EA2OutputExposureScale` 跨眼共享（`0x1FD2F4D`/`0x1FD305E`/`0x28A34A0`）、右眼切场重置禁清主眼平面（`0x1FD4E04`）、`4KCB` 同步（`0x28A468A`）与 `LensSimulate` 模式/`IsFirstExec` 同步（`0x1DE01EF`/`0x1DE0208`） |
-| `src/katana_head_culling.cpp` | 13 | 全链路头显视锥与单位剔除：`cullCtx` 逐单位裁剪守卫（`0x1810A94`/`0x1810DD4`）、`CharPrio`（`0x1E6517`）、群兵主视锥（`0x28AF32`/`0x28AFFE`）、28 处视觉视锥拷贝（`0x3617E0`）、7 层物件/淡出/1024 特效与 UI 深度投影 |
 | `src/katana_stereo_ui_overhead.cpp` | 13 | `#328` 头顶世界坐标投影（`0x184FDF0`）、深度标定（`0x17B24A9`）、锁定标记/LT 战区武将强制 3D 路由（`0x17E8980`）与各场景投影归属提交 |
 | `src/katana_xr_resolution.cpp` | 11 | OpenXR 推荐单眼分辨率同步、阻止桌面预设覆盖（`0xCC337A`/`0xCC3481`/`0xCC34E8`）、HDR Mode 1 离屏推送与深度尺寸校验、视口/裁剪按颜色目标校正（`0x1C7D900`/`0x1C9FE20`/`0x1C9FF9E`/`0x1CB8710`） |
 | `src/katana_stereo_ui_packets.cpp` | 10 | 单位根布局与附着外功盾枢轴绑定（`0x11CD2F0`/`0x17E59A0`）、串行/多线程绘制包克隆与节点归属追踪（`0x218F7C7`/`0x218F7F1`/`0x280BB22`/`0x283E2E5`/`0x2846EB6`/`0x2848E76`） |
@@ -127,7 +127,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **330** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **334** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -197,14 +197,17 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
   - 同时 `FixGlareHardcodedAspect (0x28942A4)` 仅在构造期运行（早于 OpenXR 激活），导致 `cbFlare2[2].xy`（`FlareScreenWhAspect`）在竖屏单眼目标上锁死 `16/9 = 1.778`。
   - 修复：`0x28948C1`（`SuppressStereoLensFlareGhosts`）在 VR 立体下清零 `r9d`（`GhostSpriteNum`）原生跳过 `0x40|0x80|0x200|0x400` 屏幕中心鬼影/光环而保留太阳中心星芒；`0x2893D53`（`FixStereoLensFlareCb`）将 `cbFlare2[2].xy` 更新为当前眼精确角纵横比 `P._22 / P._11` 并清零 `cbFlare2[3]`（`LensHaloInfo0`，`[rcx+0x30..+0x3C]`）；2D 平面态完全不介入。
 
-### 3.5 全链路单位头显视锥剔除逆向详解
+### 3.5 全链路单位与特效头显视锥剔除逆向详解
 
-打通了全部 4 条独立于主渲染相机的单位可见性管线（实现位于 `src/katana_head_culling.cpp`）：
+打通了全部 7 条独立于主渲染相机的单位/弹道/特效可见性管线（实现位于 `src/katana_head_culling.cpp`）：
 
 1. **逐单位模型视锥与遮挡剔除上下文 `cullCtx`（主因）**：`0x1810930`（唯一写入者）通过 `0x1810A94` / `0x1810DD4` 配对守卫临时替换栈上无头相机 `[rbp-0x80]`（1.35× 并集视野），离开后无条件还原原 2D 相机并把 `headEye` 写回 `cullCtx+0x50`，避免污染主相机 `[0x3BF4B10]`。
-2. **武将/单位同屏优先级与显示预算（`0x1E6380`）**：在 `0x1E6517` 重定向 `GetCamera_9EE0D0` 返回指针，防止视野外单位被写 `0x4B0`（离屏）。
-3. **障碍物相机-主角间淡出层（`BattleObjVis` Layer-4）**：`0xFC7F45` 与 `0x1811345` 重定向至头显眼位。
-4. **1024 项战场特效/物件可见性管理器（`0x42AD10`）**：`0x42AD1F` 重定向至头显剔除相机。
+2. **场景裁剪管理器双槽拷贝 `[cullMgr+0x30 / +0x1F0]`（`0x3617E0`）**：28 处直接 `call 0x3617E0` 返回点外，其中 6 处核心场景相机更新器（`0x36BFA0`/`0x3E84E0`/`0x3EE8B0`/`0x9E3640`/`0x9E5C30`/`0x108AE90`）在写完 `[cullMgr+0x30]` 后立刻用**尾调用 `jmp 0x3617E0`** 写入 `[cullMgr+0x1F0]`（栈顶为祖父返回地址）。现通过线程局部 `(dst+0x1C0, origSrc)` 锁存一并接管 `[cullMgr+0x1F0]`，零新增 Hook。
+3. **武将/单位同屏优先级与显示预算（`0x1E6380`）**：在 `0x1E6517` 重定向 `GetCamera_9EE0D0` 返回指针，防止视野外单位被写 `0x4B0`（离屏）。
+4. **障碍物相机-主角间淡出层（`BattleObjVis` Layer-4）**：`0xFC7F45` 与 `0x1811345` 重定向至头显眼位。
+5. **1024 项战场特效/物件可见性管理器（`0x42AD10`）**：`0x42AD1F` 重定向至头显剔除相机。
+6. **`EffectInstance` 视角淡出/裁剪（`0x431790 -> 0x431A20`）**：`0x4317EF` 重定向 `[scene+0xB0]->vfunc(+0x38)` 至头显剔除相机，防止脱离 2D 视角后调用 `0x4411A0` 将特效透明度淡出隐藏。
+7. **战场弹道/箭雨 VFX 视锥与距离裁剪及缩放（`0x51DB2` & `0x57AA8`）**：`0x51DB2` 在 `0x52025` 取 2D 相机 `[scene+0xB0]->vfunc(+0x40)(0)`，用相机前向与 `vfov (+0x148)` 做圆锥夹角判定（`0x521EC: ja 0x525AB`），一旦箭雨/弹道飞出 2D 游戏视角即跳过生成并主动销毁其 `EffectInstance`（表现为“飞到一半突然消失”）；随后在 `0x52637 -> 0x52644` 按相机眼距缩放特效矩阵，`0x57AA8 (0x57AD9)` 判定弹道距离与高度可见门限。现挂接 `0x52028`、`0x52644`（避开 `0x52630 -> 0x52644` 分支落点）与 `0x57ADC` 全部切至头显 1.35× 宽视野剔除相机。
 
 **显式排除的调用点（禁止挂接）**：
 - `0x80FA1` / `0xFF51E` / `0xFC9E6`：手柄摇杆朝向、移动方向与技能向量（必须保持原 2D 逻辑相机）。
@@ -234,10 +237,10 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 13. **`plLensFlare`（`LensFlare2`）太阳光晕双目错位根治（`0x28948C1` & `0x2893D53`）**：详见 3.4 节；在 VR 立体下抑制以屏幕中心 `(0, 0)` 对称散射的 `ScatterLensGhostFromFunc*` / `ScatterLensGhostFromImage*` 鬼影与 `LensHaloInfo0` 圆形光环，保留精确锁在各眼太阳投影位置上的 `DrawStarBurstPS` 星芒并将 `cbFlare2[2].xy` 校正为单眼角纵横比 `P._22 / P._11`。
 14. **大地图“按 A 进入城镇 / 进入小战斗”及战场互动提示防反向跟随头显（`0x15F1E4D` & `0x128ADFA`）**：两处提示共用同一 `#334` 2D HUD 控件类（`0x14E2E60`，其 `0x14E389B`/`0x14E3977` 无条件清零 `SslInstance+0x194` bit 1，始终绘制在世界锁定的正前方 4:3 弧面 HUD 上而非 `#328`）。此前 `TrackWorldToScreenOverheadUi (0x184FDF0)` 将这两路 `WorldToScreen` 替换为头显追踪相机，导致头向右转时角色投影向左移，使固定 `#334` 面板上的提示随头显反方向移动/旋转。现对 `0x15F1E4D` 与 `0x128ADFA` 保留原生无头显旋转的 2D 游戏相机（仅用 `NormalizeKatanaFlat2dAspect` 归一化至 16:9 画布比例）并移除失效的 `0x15F1EB9` `#328` 挂接点，使提示稳稳固定在正前方 4:3 弧面 HUD 上。
 15. **DLC 旅店任务标识及大地图/旅店靠近展开大 UI 保留在 `#328` 3D 立体世界空间（`0x15CF327` & `0x15E6270`）**：平面版为了防止被墙体/人物深度遮挡，有两套世界投影控件会在特定状态下清除 `SslInstance+0x194` bit 1（把原本在 `#328` 的世界图标强制切到固定 `#334` 2D HUD，同时 `MiscB` 仍持续喂入头显追踪坐标，导致图标瞬间跳到 HUD 上并随头显反向滑动）：① `Helper_15cf2d0 (0x15CF2D0)`（由 `0x1608E83`/`0x16094A7` 为旅店与大地图 NPC/任务/靠近展开标识调用）在 `[rdi+0x20D] != 0`（任务/展开态）或 `[rdi+0x210] != 0`（`0x1609494` 选中的最近交互目标）时清 `bl = 0`、清零 `xmm7 (sortZ)` 并在 `0x15CF38C` 切 `#334`；② `WorldMapTownWidget::UpdatePos (0x15E6270)` 在靠近或聚焦城镇/设施（`[TownData+0x98] & 0x180`）时由 `0x15E54ED` 清零 `[rcx+0x4A9]` 并在 `0x15E62B7` 切 `#334`。由于 VR 立体下 `#328` 已在 `0x1EEE9B9` 关闭场景硬件深度遮挡（`depthOff=1/1`），现通过 `KeepMiscBHelperWorldSpace (0x15CF327 -> 0x15CF342)` 保留 `bl = 1` 与真实 `sortZ`，并在 `RecordWorldMapTownMarker (0x15E6270)` 中对未居中缩放（`[rcx+0x490] <= 1e-4f`）且拥有合法前方 3D 投影与 `sortZ` 的控件恢复 `[rcx+0x4A9] = 1`，使旅店任务标识与靠近展开的大号交互 UI 均留在物体正上方的 `#328` 3D 立体空间中平滑展开，不再跳到 HUD 或随头显反向移动。
-16. **全场景 3D 云雾/烟尘/火光公告牌世界朝向稳定化（大地图全锁 + 战场竖直圆柱方案 A）与转头火光暗影扫动根因**：
+16. **全场景 3D 云雾/烟尘/火光公告牌世界朝向稳定化（全场景统一与大地图一致全锁）与转头火光暗影扫动根因**：
     - **已排除假说**：`StaticNature::CloudParticle`（`Flag & 0x10-4`，`0x25E4210`）通过实测解码 `SYS DB 0x908AB6E2`（全 73 套环境预设）确认 `0/73` 的 `CloudParticleNum (0xE56E804B)` 非零，且为曲面 XZ 网格而非面朝相机公告牌；`OldEffect` 的 `0x245A287`（`[r8+0x100]`）与 `OE_DepthColl (0x2445BB4)` 读取 `[EffectMgr+0x3CF0/+0x3D30]` / `[CameraFields+0x70]` 而非 `[OldEffectCamera+0x80]`；`#28 LightPass`（`0x1FAA2C0`）渲染世界对齐 6 面立方体贴图且不读 `View+0x3980`；`VolumetricFog`（`#131`）与 `ClusteredDeferredShading2Pass`（`sSslShadow`）均已核实无转头裁剪缺陷。
-    - **全引擎公告牌链路与火光暗影扫动根因**：`S080_CONTINENTMAP` 含 237 处 `Stage Effect (0xE736B039)`（64.5 MB `2FTK0000` `OldEffect` 包 `0x9E367C8C`），赤壁之战等全部战场与大地图共用同一套引擎公告牌管线，且朝向矩阵与 `ViewProj`（`mW2P`/`matW2C`）完全解耦：① `OldEffect` CPU 帧构建（`0x2465541 -> 0xD89A40` 写 `invView` 至 `[rbx+0x60]`，再经 `PackBillboard 0x246B8C0` 打包法线/切线）与 GPU Compute Shader（`OldEffect::SetCamera 0x246A670` 先用真实立体 `view` 与非对称 `proj`/`proj2` 算完 `[rbx+0x100]` `viewProj` 与 `[rbx+0x1B0]` `viewProj2`，随后 `0x2422878..0x2424A4B` 共 20 处对 `[rbx+0x80]` 调 `Mat4_InvertRigid 0xD89A40` 上传 `matLookAt` 与相机轴）；② Katana `Billboard` 网格材质三处理器：`0x2270330`（全向公告牌）、`0x22705B0`（LookAt 公告牌）、`0x2270900`（Y 轴公告牌）。经反汇编 `OldEffect_CS_672946eb3b8cfa84` 与 `OldEffect_PS`（`sDepth` 软粒子深度混合 + `sShadow` 阴影采样）核实：此前战场模式采用的“下倾 25° 游戏相机俯仰 + `35°..75°` 2.8× 甩头偏航死区”会让宽幅加色火光卡片在转头时猛然甩转并斜插进船身/甲板/火盆深度后方，触发硬件深度裁剪与 `sDepth` 淡出形成“黑影扫过火光闪烁”，叠加上游阴影相机 `15°..30°`（2.75×）急促追随共同导致转头火光闪烁。
-    - **全场景自适应实现**：`PrepareView` 每帧通过 `DeriveKatanaHeadToWorld` 计算双眼一致的中心头显前向 `cyclopeanHeadForward` 并存入 `KatanaPostBuildLightCameraCache`；5 处挂接点（`0x2465546`、`0x246A88B`、`0x22703BD`、`0x22706A1`、`0x2270999`）在命中主 3D 立体眼时调用 `BuildKatanaStabilizedBillboardViewPair`：大地图（`IsKatanaContinentMapActive()`）保持原 2D 游戏相机 100% 锁死；赤壁之战等全部战场/旅店/过场改为与 `#328` 头顶 UI 相同的**竖直圆柱方案 A**（`up = (0, 1, 0)` 零横滚、严格竖直零俯仰、平滑 1:1 水平中心偏航、低头/仰头极点平滑回退水平游戏前向），同时保留每眼真实立体 `ViewProj`，兼顾自然视野朝向并根治甩头裁切与歪头/下倾插穿。
+    - **全引擎公告牌链路与火光暗影扫动根因**：`S080_CONTINENTMAP` 含 237 处 `Stage Effect (0xE736B039)`（64.5 MB `2FTK0000` `OldEffect` 包 `0x9E367C8C`），赤壁之战等全部战场与大地图共用同一套引擎公告牌管线，且朝向矩阵与 `ViewProj`（`mW2P`/`matW2C`）完全解耦：① `OldEffect` CPU 帧构建（`0x2465541 -> 0xD89A40` 写 `invView` 至 `[rbx+0x60]`，再经 `PackBillboard 0x246B8C0` 打包法线/切线）与 GPU Compute Shader（`OldEffect::SetCamera 0x246A670` 先用真实立体 `view` 与非对称 `proj`/`proj2` 算完 `[rbx+0x100]` `viewProj` 与 `[rbx+0x1B0]` `viewProj2`，随后 `0x2422878..0x2424A4B` 共 20 处对 `[rbx+0x80]` 调 `Mat4_InvertRigid 0xD89A40` 上传 `matLookAt` 与相机轴）；② Katana `Billboard` 网格材质三处理器：`0x2270330`（全向公告牌）、`0x22705B0`（LookAt 公告牌）、`0x2270900`（Y 轴公告牌）。此前战场模式采用的“35°..75° 2.8× 甩头偏航死区”会让宽幅加色火光卡片在转头时猛然甩转并斜插进船身/甲板/火盆深度后方，触发硬件深度裁剪与 `sDepth` 淡出形成“黑影扫过火光闪烁”，叠加上游阴影相机 `15°..30°`（2.75×）急促追随共同导致转头火光闪烁。
+    - **全场景统一实现**：5 处挂接点（`0x2465546`、`0x246A88B`、`0x22703BD`、`0x22706A1`、`0x2270999`）在命中主 3D 立体眼时统一以 `fullLock = true` 调用 `BuildKatanaStabilizedBillboardViewPair`，大地图、赤壁之战等全部战场与旅店均 100% 锁定原 2D 游戏逻辑相机朝向（转头 0° 旋转、零甩头插穿），同时保留每眼真实立体 `ViewProj`，并配合 `StabilizeKatanaShadowCamera` 的 `15°..60°` C¹ Hermite 缓坡与 `1.80×` 水平余量消除转头阴影闪烁。
 17. **运行期取消 EXE 固定版本/SHA-256 强拦截（`src/game_build.cpp`）**：`GetSupportedGame()` 仍核对当前进程名为 `DWORIGINS.exe`，不再按固定文件大小（`66,051,064`）与 SHA-256 硬拦截启动；各 Hook 安装器继续严格校验每处指令字节签名（`memcmp`），确保游戏微调/无偏移小更新可直接生效，同时若大更新移动了函数偏移仍会安全跳过而不崩溃。
 
 ---
@@ -278,7 +281,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 330 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
+## 6. 附录：全部 334 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -328,15 +331,19 @@ python tools/sync_re_catalog.py --check
 | --- | --- | --- | ---: |
 | `0x22509A0` | `drawFlush` | `EyeOutputDrawFlush` | 18 |
 
-### `katana_head_culling.cpp`（13 处）
+### `katana_head_culling.cpp`（17 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
+| `0x52028` | `kProjectileVfxConeCamBytes` | `ApplyHeadTrackedProjectileVfxCull` | 16 |
+| `0x52644` | `kProjectileVfxScaleCamBytes` | `ApplyHeadTrackedProjectileVfxScale` | 16 |
+| `0x57ADC` | `kProjectileVfxRangeCamBytes` | `ApplyHeadTrackedProjectileVfxCull` | 16 |
 | `0x1E6517` | `kCharPrioGetCamBytes` | `ApplyHeadTrackedCharPriority` | 16 |
 | `0x28AF32` | `kMasterFrustumPrimaryBytes` | `ApplyHeadTrackedMasterSoldierFrustum` | 16 |
 | `0x28AFFE` | `kMasterFrustumSecondaryBytes` | `ApplyHeadTrackedMasterSoldierFrustum` | 16 |
 | `0x3617E0` | `kFrustumCopyEntryBytes` | `ApplyHeadTrackedCullingFrustum` | 16 |
 | `0x42AD1F` | `kEffectsVisGetCamBytes` | `ApplyHeadTrackedEffectsVisibility` | 16 |
+| `0x4317EF` | `kEffectInstanceFadeCamBytes` | `ApplyHeadTrackedEffectInstanceFade` | 16 |
 | `0xD90DBF` | `kSceneSecondaryFrustumBytes` | `ApplyHeadTrackedSceneSecondaryFrustum` | 16 |
 | `0xFC7C12` | `kBattleObjVisGetCamBytes` | `ApplyHeadTrackedBattleObjectVis` | 16 |
 | `0xFC7F45` | `kBattleObjFadeABytes` | `ApplyHeadTrackedBattleObjFade` | 16 |
