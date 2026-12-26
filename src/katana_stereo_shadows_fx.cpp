@@ -323,13 +323,17 @@ void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
     }
     const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
     lastVolFogStates[eye] = ReadAt<const void*>(ctx.rbx + 0x28);
-    // Apply Katana's native fresh-frame sentinel (-1.0f in xmm12) unconditionally
-    // in VR stereo. Even when per-eye froxel volumes exist, Katana's 90-95% temporal
-    // blend is tuned for slow gamepad turns and leaves volumetric window sunbeams /
-    // light shafts smearing and flashing during rapid VR head rotation.
+    // Apply Katana's native fresh-frame sentinel (-1.0f in xmm12 -> cb1[11].y)
+    // AND disable Katana's 4x4 sub-froxel spatial jitter (ebp = 0xffffffff ->
+    // cvtdq2ps -> -1.0f in [rbx+0x1e0] -> cb1[11].x, matching 0x2661b9d / 0x2662182).
+    // In VolumetricFogScatter CS (0xA9910DB8.g1s L219-L235), the 16-entry icb[0..15]
+    // 4x4 spatial jitter assumes 90-95% temporal accumulation (cb1[11].y > 0) to smooth
+    // out shadow-edge offsets; leaving jitter active while temporal blending is disabled
+    // exposes a raw frustum-locked 4x4 froxel shadow grid across fire/point-light glow.
     ctx.xmm12.f32[0] = -1.0f;
+    ctx.rbp = 0xffffffffu;
     if (FirstReport(Stage::VolumetricFogStereoFresh)) {
-        Log("Katana disabled volumetric fog temporal history blending in VR to prevent stereo/fast-turn light ghosting.");
+        Log("Katana disabled volumetric fog temporal blending and 4x4 sub-froxel jitter in VR to prevent light ghosting and shadow grid artifacts.");
     }
 }
 
