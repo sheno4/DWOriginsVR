@@ -202,13 +202,15 @@ bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEy
                                        std::span<std::byte, 64> outInvView) noexcept;
 
 // Builds a stabilized right-handed rigid View, InvView, and (eye, at, up) triple
-// for 3D mist/cloud/smoke billboards across all scenes:
-// - Pitch & roll are always locked to gameplayEyeAtUp (zero head-tilt roll and
-//   zero head-nod pitch flip), and origin stays anchored to gameplayEye (exact L/R parity).
-// - fullLock == true (World Map): yaw is also completely locked (0 deg spin).
-// - fullLock == false (battlefields like Red Cliffs, inns, cutscenes): yaw stays
-//   locked inside +/-35 deg deadzone and smoothly tracks cyclopeanHeadForward by
-//   75 deg so large 90 deg side glances never flatten 2D mist/smoke/fire edge-on.
+// for 3D mist/cloud/smoke/fire billboards across all scenes:
+// - Origin stays anchored to gameplayEye (exact L/R eye parity).
+// - fullLock == true (World Map): orientation is completely locked to
+//   gameplayEyeAtUp (stationary clouds, 0 deg spin).
+// - fullLock == false (battlefields like Red Cliffs, inns, cutscenes): upright
+//   cylindrical Plan-A billboarding matching #328 overhead UI — roll locked to
+//   0 deg, pitch locked strictly upright (up = +Y, horizontal forward), and
+//   smooth 1:1 cyclopean horizontal yaw so head turns never whip additive fire
+//   glow cards into nearby geometry or tilt smoke sideways/into the ground.
 bool BuildKatanaStabilizedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
                                             std::span<const float, 3> cyclopeanHeadForward,
                                             bool fullLock,

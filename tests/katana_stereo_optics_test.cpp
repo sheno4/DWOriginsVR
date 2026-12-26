@@ -1471,7 +1471,7 @@ bool TestStabilizeKatanaShadowCamera() {
     const float stabTanY = 1.0f / baseProj._22;
     const float rawMaxTanX = std::tan(52.0f * kDeg);
     const float rawMaxTanY = std::tan(50.0f * kDeg);
-    if (stabTanX < rawMaxTanX * 1.55f || stabTanY < rawMaxTanY * 1.35f) {
+    if (stabTanX < rawMaxTanX * 1.70f || stabTanY < rawMaxTanY * 1.35f) {
         std::fprintf(stderr, "FAIL: stabilized shadow frustum too narrow: tan=(%g,%g) raw=(%g,%g)\n",
                      stabTanX, stabTanY, rawMaxTanX, rawMaxTanY);
         return false;
@@ -1515,19 +1515,39 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // 4. Full roomscale horizontal turn (90 deg yaw + 35 deg pitch) tracks yaw
-    //    while keeping pitch strictly locked to gameplayPitch.
+    // 4. Mid-ramp (37.5 deg yaw, t=0.5 of 15..60 deg Hermite ramp) smoothly
+    //    tracks without the old 2.75x 15..30 deg whip, and full 90 deg turn
+    //    tracks 100% horizontally while keeping pitch locked to gameplayPitch.
+    auto midTurn = makeExtendedEyeCam(+20.0f, +37.5f, -15.0f, {0.0f, 0.0f, 0.0f}, false);
+    if (!StabilizeKatanaShadowCamera(midTurn, gameplayEyeAtUp)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 37.5 deg mid-ramp\n");
+        return false;
+    }
+    XMFLOAT4 gpEye{}, gpAt{}, midEye{}, midAt{}, turnEye{}, turnAt{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), 16);
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, 16);
+    std::memcpy(&midEye, midTurn.data() + 0x10, 16);
+    std::memcpy(&midAt, midTurn.data() + 0x20, 16);
+    const XMVECTOR gpFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&gpAt), XMLoadFloat4(&gpEye)));
+    const XMVECTOR midFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&midAt), XMLoadFloat4(&midEye)));
+    const float midDotH = XMVectorGetX(gpFwd) * XMVectorGetX(midFwd) +
+                          XMVectorGetZ(gpFwd) * XMVectorGetZ(midFwd);
+    const float midCrossH = XMVectorGetZ(gpFwd) * XMVectorGetX(midFwd) -
+                            XMVectorGetX(gpFwd) * XMVectorGetZ(midFwd);
+    const float midAppliedDeg = std::fabs(std::atan2(midCrossH, midDotH)) / kDeg;
+    // t=0.5 of C1 Hermite on [15, 60] => 0.25 * (135 - 37.5) = 24.375 deg.
+    if (!Near(midAppliedDeg, 24.375f, 0.15f)) {
+        std::fprintf(stderr, "FAIL: shadow mid-ramp yaw=%g deg expected 24.375 deg\n", midAppliedDeg);
+        return false;
+    }
+
     auto turned = makeExtendedEyeCam(+35.0f, +90.0f, -20.0f, {0.0f, 0.0f, 0.0f}, false);
     if (!StabilizeKatanaShadowCamera(turned, gameplayEyeAtUp)) {
         std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 90 deg turn\n");
         return false;
     }
-    XMFLOAT4 gpEye{}, gpAt{}, turnEye{}, turnAt{};
-    std::memcpy(&gpEye, gameplayEyeAtUp.data(), 16);
-    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, 16);
     std::memcpy(&turnEye, turned.data() + 0x10, 16);
     std::memcpy(&turnAt, turned.data() + 0x20, 16);
-    const XMVECTOR gpFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&gpAt), XMLoadFloat4(&gpEye)));
     const XMVECTOR turnFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&turnAt), XMLoadFloat4(&turnEye)));
     const float gpY = XMVectorGetY(gpFwd);
     const float turnY = XMVectorGetY(turnFwd);
@@ -1915,21 +1935,23 @@ bool TestBuildKatanaFixedBillboardViewPair() {
         return false;
     }
 
-    // Battle-mode stabilization (fullLock=false): pitch & roll stay locked while yaw
-    // stays 100% locked inside +/-35 deg deadzone and catches up cleanly by 75..90 deg.
+    // Battle-mode stabilization (fullLock=false): upright cylindrical Plan-A
+    // (matching #328 overhead UI) — strictly zero roll (right.y == 0), strictly
+    // upright zero pitch (up == (0,1,0), back.y == 0 even when gameplay camera
+    // or HMD is pitched steeply), and smooth 1:1 horizontal cyclopean yaw.
     const auto battleGp = packEyeAtUp({0.0f, 200.0f, 500.0f, 1.0f}, {0.0f, 150.0f, 0.0f, 1.0f},
                                       {0.0f, 1.0f, 0.0f, 0.0f});
     std::array<std::byte, 64> bView0{}, bInv0{}, bView25{}, bInv25{}, bView55{}, bInv55{}, bView90{}, bInv90{};
     std::array<std::byte, 48> bEye0{}, bEye25{}, bEye55{}, bEye90{};
-    // Head turned 25 deg left + pitched steeply 45 deg up -> still strictly inside +/-35 deg deadzone!
+    const std::array<float, 3> head0{0.0f, 0.0f, -1.0f};
+    // Head turned 25 deg left + pitched steeply 45 deg up -> 1:1 horizontal yaw (25 deg), strictly upright!
     const std::array<float, 3> head25Up{-std::sin(25.0f * kDeg) * std::cos(45.0f * kDeg),
                                         std::sin(45.0f * kDeg),
                                         -std::cos(25.0f * kDeg) * std::cos(45.0f * kDeg)};
-    // Head turned 55 deg left (midpoint of smooth 35..75 deg catch-up ramp)
+    // Head turned 55 deg left -> 1:1 horizontal yaw (55 deg), zero deadzone whip!
     const std::array<float, 3> head55{-std::sin(55.0f * kDeg), 0.3f, -std::cos(55.0f * kDeg)};
-    // Head turned 90 deg left (full horizontal yaw follow; pitch & roll still locked!)
+    // Head turned 90 deg left + pitched down -> 1:1 horizontal yaw (90 deg), strictly upright!
     const std::array<float, 3> head90{-1.0f, -0.5f, 0.0f};
-    const std::array<float, 3> head0{0.0f, 0.0f, -1.0f};
     if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head0, false, bView0, bInv0, bEye0) ||
         !BuildKatanaStabilizedBillboardViewPair(battleGp, head25Up, false, bView25, bInv25, bEye25) ||
         !BuildKatanaStabilizedBillboardViewPair(battleGp, head55, false, bView55, bInv55, bEye55) ||
@@ -1937,37 +1959,48 @@ bool TestBuildKatanaFixedBillboardViewPair() {
         std::fprintf(stderr, "FAIL: BuildKatanaStabilizedBillboardViewPair failed in battle mode\n");
         return false;
     }
-    if (bView0 != bView25 || bInv0 != bInv25 || bEye0 != bEye25) {
-        std::fprintf(stderr, "FAIL: battle billboard moved inside +/-35 deg yaw deadzone or under pitch\n");
-        return false;
-    }
-    XMFLOAT4X4 iv0{}, iv55{}, iv90{};
+    XMFLOAT4X4 iv0{}, iv25{}, iv55{}, iv90{};
     std::memcpy(&iv0, bInv0.data(), sizeof(iv0));
+    std::memcpy(&iv25, bInv25.data(), sizeof(iv25));
     std::memcpy(&iv55, bInv55.data(), sizeof(iv55));
     std::memcpy(&iv90, bInv90.data(), sizeof(iv90));
-    // Pitch (back.y) and zero-roll (right.y == 0) must stay strictly locked across all turns!
-    if (!Near(iv55._12, 0.0f, 1.0e-5f) || !Near(iv90._12, 0.0f, 1.0e-5f) ||
-        !Near(iv55._32, iv0._32, 1.0e-4f) || !Near(iv90._32, iv0._32, 1.0e-4f)) {
-        std::fprintf(stderr, "FAIL: battle billboard lost pitch/roll lock during yaw turn\n");
-        return false;
+    // Strictly upright (up == (0,1,0), right.y == 0, back.y == 0) across ALL head poses!
+    for (const auto* ivPtr : {&iv0, &iv25, &iv55, &iv90}) {
+        if (!Near(ivPtr->_12, 0.0f, 1.0e-5f) || !Near(ivPtr->_21, 0.0f, 1.0e-5f) ||
+            !Near(ivPtr->_22, 1.0f, 1.0e-5f) || !Near(ivPtr->_23, 0.0f, 1.0e-5f) ||
+            !Near(ivPtr->_32, 0.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: battle billboard lost upright cylindrical basis (roll/pitch leak)\n");
+            return false;
+        }
     }
-    // At 55 deg (midpoint of [35, 75]), smoothstep(0.5) == 0.5 -> appliedYaw == 27.5 deg left (back.x > 0, back.z > 0).
+    // Smooth 1:1 horizontal yaw at 25 deg, 55 deg, and 90 deg.
+    const float yaw25 = std::atan2(iv25._31, iv25._33);
     const float yaw55 = std::atan2(iv55._31, iv55._33);
-    if (!Near(yaw55, 27.5f * kDeg, 1.0e-3f)) {
-        std::fprintf(stderr, "FAIL: battle billboard 55 deg ramp yaw=%g deg expected 27.5 deg\n", yaw55 / kDeg);
+    if (!Near(yaw25, 25.0f * kDeg, 1.0e-3f) || !Near(yaw55, 55.0f * kDeg, 1.0e-3f)) {
+        std::fprintf(stderr, "FAIL: battle billboard 1:1 yaw mismatch: got (%g, %g) deg expected (25, 55)\n",
+                     yaw25 / kDeg, yaw55 / kDeg);
         return false;
     }
-    // At 90 deg left, back axis must point along +X (back.x > 0, back.z ~= 0) so forward points along -X.
-    if (iv90._31 <= 0.9f || !Near(iv90._33, 0.0f, 1.0e-4f)) {
+    if (iv90._31 <= 0.99f || !Near(iv90._33, 0.0f, 1.0e-4f)) {
         std::fprintf(stderr, "FAIL: battle billboard did not follow 90 deg side turn: back=(%g,%g,%g)\n",
                      iv90._31, iv90._32, iv90._33);
         return false;
     }
-    // World Map fullLock=true must stay completely stationary even at 90 deg head turn!
-    std::array<std::byte, 64> wmView90{}, wmInv90{};
-    std::array<std::byte, 48> wmEye90{};
-    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head90, true, wmView90, wmInv90, wmEye90) ||
-        wmView90 != bView0 || wmInv90 != bInv0) {
+    // Looking straight up (zero horizontal HMD vector) falls back cleanly to horizontal gameplay forward.
+    const std::array<float, 3> headStraightUp{0.0f, 1.0f, 0.0f};
+    std::array<std::byte, 64> bViewUp{}, bInvUp{};
+    std::array<std::byte, 48> bEyeUp{};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, headStraightUp, false, bViewUp, bInvUp, bEyeUp) ||
+        bViewUp != bView0 || bInvUp != bInv0) {
+        std::fprintf(stderr, "FAIL: battle billboard straight-up fallback did not match horizontal gpFwd\n");
+        return false;
+    }
+    // World Map fullLock=true stays 100% locked to gameplay camera (including gameplay pitch) even at 90 deg head turn!
+    std::array<std::byte, 64> wmView0{}, wmInv0{}, wmView90{}, wmInv90{};
+    std::array<std::byte, 48> wmEye0{}, wmEye90{};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head0, true, wmView0, wmInv0, wmEye0) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head90, true, wmView90, wmInv90, wmEye90) ||
+        wmView90 != wmView0 || wmInv90 != wmInv0) {
         std::fprintf(stderr, "FAIL: World Map fullLock billboard moved under 90 deg head turn\n");
         return false;
     }

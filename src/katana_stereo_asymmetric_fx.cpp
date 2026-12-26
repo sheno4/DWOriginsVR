@@ -633,11 +633,12 @@ void FixStereoLensFlareCb(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Category 9: All-scenes 3D mist/cloud/smoke billboard orientation stabilization
+// Category 9: All-scenes 3D mist/cloud/smoke/fire billboard stabilization
 // - World Map (ContinentMap / ContinentMapStrategy): full gameplay camera lock.
 // - All other 3D scenes (battlefields like Red Cliffs, inns, cutscenes):
-//   pitch & roll locked to gameplay camera + +/-35 deg cyclopean yaw deadzone
-//   (smooth catch-up by 75 deg) while preserving true per-eye stereo ViewProj.
+//   upright cylindrical Plan-A billboarding (matching #328 overhead UI: 0 deg
+//   roll, strictly upright 0 deg pitch, smooth 1:1 cyclopean horizontal yaw)
+//   while preserving each eye's true stereo ViewProj.
 // ---------------------------------------------------------------------------
 
 bool ResolveStereoStabilizedBillboard(std::uintptr_t camViewAddress,
@@ -680,7 +681,7 @@ void LockWorldMapOldEffectCpuBillboard(SafetyHookContext& ctx) noexcept {
     std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x60), fixedInvView.data(), fixedInvView.size());
     stereo_perf::wmMistLocked.Add();
     LogOnce(loggedWorldMapOldEffectCpuLock,
-            "Katana stabilized 3D OldEffect CPU mist/cloud billboard orientation (World Map full lock; battle pitch/roll lock + yaw deadzone).");
+            "Katana stabilized 3D OldEffect CPU mist/cloud billboard orientation (World Map full lock; battle upright yaw-only Plan-A).");
 }
 
 void LockWorldMapOldEffectGpuBillboard(SafetyHookContext& ctx) noexcept {
@@ -703,7 +704,7 @@ void LockWorldMapOldEffectGpuBillboard(SafetyHookContext& ctx) noexcept {
     std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x80), fixedView.data(), fixedView.size());
     stereo_perf::wmMistLocked.Add();
     LogOnce(loggedWorldMapOldEffectGpuLock,
-            "Katana stabilized 3D OldEffect GPU CS mist/cloud matLookAt orientation (World Map full lock; battle pitch/roll lock + yaw deadzone).");
+            "Katana stabilized 3D OldEffect GPU CS mist/cloud matLookAt orientation (World Map full lock; battle upright yaw-only Plan-A).");
 }
 
 void LockWorldMapKatanaBillboardFull(SafetyHookContext& ctx) noexcept {
@@ -724,7 +725,7 @@ void LockWorldMapKatanaBillboardFull(SafetyHookContext& ctx) noexcept {
     ctx.rdi = reinterpret_cast<std::uintptr_t>(tlFixedView.data());
     stereo_perf::wmMistLocked.Add();
     LogOnce(loggedWorldMapKatanaBillboardLock,
-            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle pitch/roll lock + yaw deadzone).");
+            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle upright yaw-only Plan-A).");
 }
 
 void LockWorldMapKatanaBillboardLookAt(SafetyHookContext& ctx) noexcept {
@@ -746,7 +747,7 @@ void LockWorldMapKatanaBillboardLookAt(SafetyHookContext& ctx) noexcept {
     ctx.rax = reinterpret_cast<std::uintptr_t>(tlFixedEyeAtUp.data() + 16);
     stereo_perf::wmMistLocked.Add();
     LogOnce(loggedWorldMapKatanaBillboardLock,
-            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle pitch/roll lock + yaw deadzone).");
+            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle upright yaw-only Plan-A).");
 }
 
 void LockWorldMapKatanaBillboardYAxis(SafetyHookContext& ctx) noexcept {
@@ -767,7 +768,7 @@ void LockWorldMapKatanaBillboardYAxis(SafetyHookContext& ctx) noexcept {
     ctx.rbx = reinterpret_cast<std::uintptr_t>(tlFixedYAxisEye.data());
     stereo_perf::wmMistLocked.Add();
     LogOnce(loggedWorldMapKatanaBillboardLock,
-            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle pitch/roll lock + yaw deadzone).");
+            "Katana stabilized 3D Katana Billboard mesh orientation (World Map full lock; battle upright yaw-only Plan-A).");
 }
 
 // ---------------------------------------------------------------------------

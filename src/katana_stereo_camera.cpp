@@ -563,9 +563,11 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR hmdFwd = XMVectorScale(hmdFwdRaw, 1.0f / hmdDist);
 
-    // Follow horizontal HMD yaw beyond a 15 deg deadzone, catching up cleanly by
-    // 30 deg so normal seated viewing keeps CSM cascades 100% stationary while
-    // side-to-side turns never lag far enough to clip distant shadows.
+    // Follow horizontal HMD yaw beyond a 15 deg deadzone via a gentle C1 cubic
+    // Hermite ramp (15..60 deg, max slope 1.80x instead of the old 2.75x snap
+    // over 15..30 deg) so normal seated glances keep CSM & VolumetricFog
+    // TertiaryShadow (+0x50) 100% stationary while wider turns sweep smoothly
+    // without flashing shadows across fire smoke/glow or clipping outer edges.
     float appliedYaw = 0.0f;
     const float gpHx = XMVectorGetX(gpFwd);
     const float gpHz = XMVectorGetZ(gpFwd);
@@ -579,14 +581,16 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         const float deltaYaw = std::atan2(crossH, dotH);
         constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
         constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
-        constexpr float kYawFullTrackRad = 30.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 60.0f * kDegToRad;
+        constexpr float kYawSpanRad = kYawFullTrackRad - kYawDeadzoneRad;
         const float absYaw = std::fabs(deltaYaw);
         if (absYaw >= kYawFullTrackRad) {
             appliedYaw = deltaYaw;
         } else if (absYaw > kYawDeadzoneRad) {
-            const float t = (absYaw - kYawDeadzoneRad) / (kYawFullTrackRad - kYawDeadzoneRad);
-            const float smooth = t * t * (3.0f - 2.0f * t);
-            appliedYaw = deltaYaw * smooth;
+            const float t = (absYaw - kYawDeadzoneRad) / kYawSpanRad;
+            const float mag = t * t * ((3.0f * kYawFullTrackRad - kYawSpanRad) -
+                                       (2.0f * kYawFullTrackRad - kYawSpanRad) * t);
+            appliedYaw = (deltaYaw < 0.0f) ? -mag : mag;
         }
     }
 
@@ -620,9 +624,9 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
         return false;
     }
-    constexpr float kShadowHorizPad = 1.65f;
+    constexpr float kShadowHorizPad = 1.80f;
     constexpr float kShadowVertPad = 1.45f;
-    constexpr float kMaxShadowTan = 2.75f;
+    constexpr float kMaxShadowTan = 2.95f;
     const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
     const float shadowTanY = std::fmin(maxTanY * kShadowVertPad, kMaxShadowTan);
 
@@ -701,41 +705,37 @@ bool BuildKatanaStabilizedBillboardViewPair(std::span<const std::byte, 48> gamep
                            ? XMVectorScale(gpUpRaw, 1.0f / gpUpLen)
                            : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
 
-    float appliedYaw = 0.0f;
-    if (!fullLock && std::isfinite(cyclopeanHeadForward[0]) &&
-        std::isfinite(cyclopeanHeadForward[1]) && std::isfinite(cyclopeanHeadForward[2])) {
-        const float gpHx = XMVectorGetX(gpFwd);
-        const float gpHz = XMVectorGetZ(gpFwd);
-        const float hmdHx = cyclopeanHeadForward[0];
-        const float hmdHz = cyclopeanHeadForward[2];
-        const float gpHLen = std::hypot(gpHx, gpHz);
-        const float hmdHLen = std::hypot(hmdHx, hmdHz);
-        if (std::isfinite(gpHLen) && gpHLen > 1.0e-3f && std::isfinite(hmdHLen) && hmdHLen > 1.0e-3f) {
-            const float dotH = gpHx * hmdHx + gpHz * hmdHz;
-            const float crossH = gpHz * hmdHx - gpHx * hmdHz;
-            const float deltaYaw = std::atan2(crossH, dotH);
-            constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
-            constexpr float kYawDeadzoneRad = 35.0f * kDegToRad;
-            constexpr float kYawFullTrackRad = 75.0f * kDegToRad;
-            const float absYaw = std::fabs(deltaYaw);
-            if (absYaw >= kYawFullTrackRad) {
-                appliedYaw = deltaYaw;
-            } else if (absYaw > kYawDeadzoneRad) {
-                const float t = (absYaw - kYawDeadzoneRad) / (kYawFullTrackRad - kYawDeadzoneRad);
-                const float smooth = t * t * (3.0f - 2.0f * t);
-                appliedYaw = deltaYaw * smooth;
-            }
-        }
-    }
-
     XMVECTOR stabFwd = gpFwd;
     XMVECTOR stabUp = gpUpVec;
-    if (appliedYaw != 0.0f) {
-        const XMMATRIX rotY = XMMatrixRotationY(appliedYaw);
-        stabFwd = XMVector3Normalize(XMVector3TransformNormal(gpFwd, rotY));
-        stabUp = XMVector3Normalize(XMVector3TransformNormal(gpUpVec, rotY));
-    }
-    if (std::fabs(XMVectorGetX(XMVector3Dot(stabFwd, stabUp))) > 0.999f) {
+    if (!fullLock) {
+        // Upright cylindrical Plan-A billboarding (matching #328 overhead UI):
+        // strictly zero roll, strictly zero pitch (up = +Y, horizontal forward),
+        // and smooth 1:1 cyclopean horizontal yaw. This prevents both head-tilt
+        // spin / downward deck-clipping pitch and sudden deadzone yaw whips that
+        // sliced soft-particle fire-glow quads behind nearby geometry.
+        stabUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        float fwdX = 0.0f;
+        float fwdZ = -1.0f;
+        bool resolved = false;
+        if (std::isfinite(cyclopeanHeadForward[0]) && std::isfinite(cyclopeanHeadForward[2])) {
+            const float hmdHLen = std::hypot(cyclopeanHeadForward[0], cyclopeanHeadForward[2]);
+            if (std::isfinite(hmdHLen) && hmdHLen > 1.0e-3f) {
+                fwdX = cyclopeanHeadForward[0] / hmdHLen;
+                fwdZ = cyclopeanHeadForward[2] / hmdHLen;
+                resolved = true;
+            }
+        }
+        if (!resolved) {
+            const float gpHx = XMVectorGetX(gpFwd);
+            const float gpHz = XMVectorGetZ(gpFwd);
+            const float gpHLen = std::hypot(gpHx, gpHz);
+            if (std::isfinite(gpHLen) && gpHLen > 1.0e-3f) {
+                fwdX = gpHx / gpHLen;
+                fwdZ = gpHz / gpHLen;
+            }
+        }
+        stabFwd = XMVectorSet(fwdX, 0.0f, fwdZ, 0.0f);
+    } else if (std::fabs(XMVectorGetX(XMVector3Dot(stabFwd, stabUp))) > 0.999f) {
         stabUp = std::fabs(XMVectorGetY(stabFwd)) < 0.99f
                      ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
                      : XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
