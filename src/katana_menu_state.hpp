@@ -16,6 +16,8 @@ enum class KatanaAppStateKind : std::uint8_t {
 constexpr std::uintptr_t kKatanaTitleStateVtableRva = 0x33ED768u;
 constexpr std::uintptr_t kKatanaResetStateVtableRva = 0x33ED908u;
 constexpr std::uintptr_t kKatanaInitializeStateVtableRva = 0x33ED978u;
+constexpr std::uintptr_t kKatanaContinentMapStateVtableRva = 0x33EE228u;
+constexpr std::uintptr_t kKatanaContinentMapStrategyStateVtableRva = 0x33EE1C0u;
 constexpr std::uint32_t kKatanaFullscreenBoundMovieId = 0x2Du;
 
 struct KatanaPresentationState {
@@ -60,6 +62,11 @@ constexpr bool IsKatanaBootOrResetState(std::uintptr_t topStateVtableRva) noexce
            topStateVtableRva == kKatanaResetStateVtableRva;
 }
 
+constexpr bool IsKatanaContinentMapVtable(std::uintptr_t topStateVtableRva) noexcept {
+    return topStateVtableRva == kKatanaContinentMapStateVtableRva ||
+           topStateVtableRva == kKatanaContinentMapStrategyStateVtableRva;
+}
+
 // Pure anchor recenter policy shared by NativeStereoCoordinator and unit tests.
 // Uses one unified leveled yaw anchor for 3D stereo, curved HUD, and 2D menus.
 struct AnchorRecenterInput {
@@ -97,5 +104,6 @@ KatanaPresentationState BuildKatanaPresentationState(std::uintptr_t topStateVtab
 std::uintptr_t GetTopKatanaStateVtable(HMODULE game) noexcept;
 KatanaPresentationState InspectKatanaPresentationState(HMODULE game) noexcept;
 bool IsKatanaFullScreenMenu(HMODULE game) noexcept;
+bool IsKatanaContinentMapActive() noexcept;
 
 }  // namespace dwvr

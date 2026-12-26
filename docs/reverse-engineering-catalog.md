@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 325 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 330 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 325 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 330 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -30,6 +30,7 @@
 | **海面/河流左右眼波浪不同步或性能高** | `#205 StaticNature`（`OceanSim`） | `0x26B9119` 种子、`0x2665EF2`/`0x2666456`/`0x266746F` 跳过右眼 FFT、`0x2668610`/`0x26697A4` 只读共享 | `katana_stereo_water_fx.cpp`、`katana_water_parity.hpp` |
 | **右眼闪白 / 左右眼亮度与曝光不一致** | `#319 Apply`（`plEyeAdaptation2` + `LensSimulate`） | `0x1FD2F4D`/`0x1FD305E`/`0x28A34A0` 共享 `2x1` EA2、`0x1FD4E04` 禁清、`0x1EC27F4` 预曝光同步 | `katana_stereo_exposure_fx.cpp`、`katana_scene_registration.cpp` |
 | **3D 头顶血条/锁定框/大地图城镇 UI/战场信标归属与倾角** | `#328 StaticScreenLayout`（`Flag & 0xF != 0`） | `0x1FE3556`、`0x1EEE9B9`、`0x2261983`、`0x184FDF0`、`0x15E6270`（大地图城镇）、`0x17E8980`、`0x11CD2F0`（含 7 路 `SetRootPos` 归属提交） | `katana_stereo_ui_ssl.cpp`、`katana_stereo_ui_overhead.cpp`、`katana_stereo_ui_packets.cpp` |
+| **大地图云雾公告牌随头显转动** | `#079`/`#313 OldEffect` 与 Katana `Billboard` 材质（`ContinentMap` 专属） | `0x2465546`（CPU `invView`）、`0x246A88B`（GPU CS `matLookAt`）、`0x22703BD`/`0x22706A1`/`0x2270999`（Katana `Billboard`） | `katana_stereo_asymmetric_fx.cpp`、`katana_stereo_camera.cpp`、`katana_menu_state.cpp` |
 | **常驻 2D HUD / 菜单透明与弧面显示** | `#334 StaticScreenLayout`（`Flag & 0xF == 0`） | `SSL_Dispatch 0x1EEE600`（黑/灰双底无损差值抠图）→ `XrCompositionLayerCylinderKHR` | `katana_stereo_ui.cpp`、`xr_curved_hud.cpp` |
 | **DLSS 抖动/糊屏/分辨率不匹配** | `#001 ViewSetting`、`#319 Apply`、Decode Worker | `0x189DE70..0x189E933`、`0x189FADF` 禁 FG、`0xCC337A..0xCC34E8` 分辨率覆盖 | `katana_dlss_stereo.cpp`、`katana_xr_resolution.cpp` |
 
@@ -102,13 +103,13 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 325 处二进制挂接点按子系统分布总览
+## 2. 全部 330 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与 OldEffect 合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
 | `src/katana_stereo_shadows_fx.cpp` | 44 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
-| `src/katana_stereo_asymmetric_fx.cpp` | 35 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
+| `src/katana_stereo_asymmetric_fx.cpp` | 40 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
 | `src/katana_stereo_sky.cpp` | 26 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_stereo_water_fx.cpp` | 18 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
 | `src/katana_dlss_stereo.cpp` | 17 | Streamline DLSS 双视口隔离（左 `VP0`/右 `VP1`）、3 组内部平面切换、64 槽在途命令 token/extent 快照（`0x189E3B2`/`0x189E700`/`0x189E8FE`/`0x189E933`）、每眼抖动与切镜重置传播、强制关闭 DLSS FG（`0x189FADF`） |
@@ -126,7 +127,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **325** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **330** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -233,6 +234,10 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 13. **`plLensFlare`（`LensFlare2`）太阳光晕双目错位根治（`0x28948C1` & `0x2893D53`）**：详见 3.4 节；在 VR 立体下抑制以屏幕中心 `(0, 0)` 对称散射的 `ScatterLensGhostFromFunc*` / `ScatterLensGhostFromImage*` 鬼影与 `LensHaloInfo0` 圆形光环，保留精确锁在各眼太阳投影位置上的 `DrawStarBurstPS` 星芒并将 `cbFlare2[2].xy` 校正为单眼角纵横比 `P._22 / P._11`。
 14. **大地图“按 A 进入城镇 / 进入小战斗”及战场互动提示防反向跟随头显（`0x15F1E4D` & `0x128ADFA`）**：两处提示共用同一 `#334` 2D HUD 控件类（`0x14E2E60`，其 `0x14E389B`/`0x14E3977` 无条件清零 `SslInstance+0x194` bit 1，始终绘制在世界锁定的正前方 4:3 弧面 HUD 上而非 `#328`）。此前 `TrackWorldToScreenOverheadUi (0x184FDF0)` 将这两路 `WorldToScreen` 替换为头显追踪相机，导致头向右转时角色投影向左移，使固定 `#334` 面板上的提示随头显反方向移动/旋转。现对 `0x15F1E4D` 与 `0x128ADFA` 保留原生无头显旋转的 2D 游戏相机（仅用 `NormalizeKatanaFlat2dAspect` 归一化至 16:9 画布比例）并移除失效的 `0x15F1EB9` `#328` 挂接点，使提示稳稳固定在正前方 4:3 弧面 HUD 上。
 15. **DLC 旅店任务标识及大地图/旅店靠近展开大 UI 保留在 `#328` 3D 立体世界空间（`0x15CF327` & `0x15E6270`）**：平面版为了防止被墙体/人物深度遮挡，有两套世界投影控件会在特定状态下清除 `SslInstance+0x194` bit 1（把原本在 `#328` 的世界图标强制切到固定 `#334` 2D HUD，同时 `MiscB` 仍持续喂入头显追踪坐标，导致图标瞬间跳到 HUD 上并随头显反向滑动）：① `Helper_15cf2d0 (0x15CF2D0)`（由 `0x1608E83`/`0x16094A7` 为旅店与大地图 NPC/任务/靠近展开标识调用）在 `[rdi+0x20D] != 0`（任务/展开态）或 `[rdi+0x210] != 0`（`0x1609494` 选中的最近交互目标）时清 `bl = 0`、清零 `xmm7 (sortZ)` 并在 `0x15CF38C` 切 `#334`；② `WorldMapTownWidget::UpdatePos (0x15E6270)` 在靠近或聚焦城镇/设施（`[TownData+0x98] & 0x180`）时由 `0x15E54ED` 清零 `[rcx+0x4A9]` 并在 `0x15E62B7` 切 `#334`。由于 VR 立体下 `#328` 已在 `0x1EEE9B9` 关闭场景硬件深度遮挡（`depthOff=1/1`），现通过 `KeepMiscBHelperWorldSpace (0x15CF327 -> 0x15CF342)` 保留 `bl = 1` 与真实 `sortZ`，并在 `RecordWorldMapTownMarker (0x15E6270)` 中对未居中缩放（`[rcx+0x490] <= 1e-4f`）且拥有合法前方 3D 投影与 `sortZ` 的控件恢复 `[rcx+0x4A9] = 1`，使旅店任务标识与靠近展开的大号交互 UI 均留在物体正上方的 `#328` 3D 立体空间中平滑展开，不再跳到 HUD 或随头显反向移动。
+16. **大地图云雾公告牌世界朝向锁定（方案 A，仅限 `ContinentMap` `0x33EE228` / `ContinentMapStrategy` `0x33EE1C0`）**：
+    - **已排除假说**：`StaticNature::CloudParticle`（`Flag & 0x10-4`，`0x25E4210`）通过实测解码 `SYS DB 0x908AB6E2`（全 73 套环境预设）确认 `0/73` 的 `CloudParticleNum (0xE56E804B)` 非零，且为曲面 XZ 网格而非面朝相机公告牌；`OldEffect` 的 `0x245A287`（`[r8+0x100]`）用于材质深度线性化与软粒子混合，禁止改写。
+    - **已实测大地图资源与全引擎公告牌链路**：`S080_CONTINENTMAP`（`0x71E4A49E` / `0x8D873C45` / `0xB7EFA6B7`）含 237 处 `Stage Effect (0xE736B039)`，对应 64.5 MB `2FTK0000` `OldEffect` 包（`0x9E367C8C`）。全引擎面向相机公告牌仅两条路径，且均与 `ViewProj`（`mW2P`/`matW2C`）完全解耦：① `OldEffect` CPU 帧构建（`0x2465541 -> 0xD89A40` 写 `invView` 至 `[rbx+0x60]`，再经 `PackBillboard 0x246B8C0` 打包法线/切线）与 GPU Compute Shader（`OldEffect::SetCamera 0x246A670` 先用真实立体 `view` 与非对称 `proj`/`proj2` 算完 `[rbx+0x100]` `viewProj` 与 `[rbx+0x1B0]` `viewProj2`，随后 `0x2422878..0x2424A4B` 共 20 处对 `[rbx+0x80]` 调 `Mat4_InvertRigid 0xD89A40` 上传 `matLookAt` 与相机轴，而 `OldEffect` 全部 VS/PS 均不读 `mView`）；② Katana `Billboard` 网格材质三处理器：`0x2270330`（全向公告牌）、`0x22705B0`（LookAt 公告牌）、`0x2270900`（Y 轴公告牌）。
+    - **方案 A 精确实现**：`katana_menu_state.cpp` 每帧无锁缓存 `IsKatanaContinentMapActive()`；5 处挂接点（`0x2465546`、`0x246A88B`、`0x22703BD`、`0x22706A1`、`0x2270999`）在确认处于大地图且 `TryGetKatanaGameplayEyeAtUpForCamera` 精确命中主 3D 立体眼（天然排除 `View 1` `#322`、阴影与反射）后，经 `BuildKatanaFixedBillboardViewPair` 用无头显俯仰/横滚/偏航与无 IPD 的原游戏逻辑相机 `(eye, at, up)` 构造刚体 `fixedView`/`fixedInvView` 替换公告牌朝向，同时完整保留每眼真实立体 `ViewProj`，实现大地图云雾在 3D 空间中完全静止且左右眼零视差错位，对战场/旅店/过场零影响。
 
 ---
 
@@ -272,7 +277,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 325 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
+## 6. 附录：全部 330 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -437,7 +442,7 @@ python tools/sync_re_catalog.py --check
 | `0x1F554DE` | `kStaticTerrainMaskBytes` | `RegisterRightStaticTerrain` | 9 |
 | `0x1F56A81` | `kFrustumR15Bytes` | `ExtendFrustumCheckR15` | 12 |
 
-### `katana_stereo_asymmetric_fx.cpp`（35 处）
+### `katana_stereo_asymmetric_fx.cpp`（40 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -451,6 +456,9 @@ python tools/sync_re_catalog.py --check
 | `0x1DE3D63` | `kApplySubInvView1de3d63Bytes` | `ShearApplySubInvView` | 16 |
 | `0x1E8C62A` | `kApplyVRadialBlurBytes` | `FixApplyVRadialBlurCenter` | 16 |
 | `0x1E8C9F7` | `kAtmosRampInvViewBytes` | `ShearAtmosRampInvView` | 16 |
+| `0x22703BD` | `kKatanaBillboardFullBytes` | `LockWorldMapKatanaBillboardFull` | 16 |
+| `0x22706A1` | `kKatanaBillboardLookAtBytes` | `LockWorldMapKatanaBillboardLookAt` | 16 |
+| `0x2270999` | `kKatanaBillboardYAxisBytes` | `LockWorldMapKatanaBillboardYAxis` | 16 |
 | `0x236B2A0` | `kHeightFogInvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::HeightFogInvView>` | 16 |
 | `0x236C3AA` | `kFog2InvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::HeightFogInvView>` | 16 |
 | `0x236ECE7` | `kSsaoRadiusScaleBytes` | `FixSsaoRadiusScale` | 16 |
@@ -466,8 +474,10 @@ python tools/sync_re_catalog.py --check
 | `0x23AE36C` | `kFrustumWiden23ae36cBytes` | `WidenFrustumCornerTwin<CamReg::Rbx` | 16 |
 | `0x23AFF0B` | `kFrustumWiden23aff0bBytes` | `WidenFrustumClampRegs` | 16 |
 | `0x24166F1` | `kOldEffectFrustumBytes` | `WidenOldEffectFrustum` | 16 |
+| `0x2465546` | `kOldEffectCpuBillboardBytes` | `LockWorldMapOldEffectCpuBillboard` | 16 |
 | `0x246A744` | `kOldEffectProj1Bytes` | `PreserveOldEffectProj1` | 16 |
 | `0x246A877` | `kOldEffectProj2Bytes` | `PreserveOldEffectProj2` | 16 |
+| `0x246A88B` | `kOldEffectGpuBillboardBytes` | `LockWorldMapOldEffectGpuBillboard` | 16 |
 | `0x264DB68` | `kStaticNature264ProjBytes` | `PreserveStaticNature264Proj` | 16 |
 | `0x2661B5E` | `kVolFogAInvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::VolFogInvView>` | 16 |
 | `0x2662143` | `kVolFogBInvViewBytes` | `ShearCameraFieldsRsiInvView<asym_probe::AsymHookId::VolFogInvView>` | 16 |

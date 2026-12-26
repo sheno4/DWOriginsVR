@@ -193,6 +193,15 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
                                  std::span<const std::byte, 48> gameplayEyeAtUp,
                                  bool markDirty = true) noexcept;
 
+// Builds a head-independent right-handed rigid View (world-to-camera) and
+// InvView (camera-to-world) matrix pair from the pre-VR gameplay camera's
+// (eye, at, up) vectors (48 bytes = 3 x XMFLOAT4). Locks World Map mist/cloud
+// billboard orientation to a fixed world-space frame invariant to HMD yaw,
+// pitch, roll, and IPD while keeping each eye's true stereo ViewProj.
+bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                       std::span<std::byte, 64> outView,
+                                       std::span<std::byte, 64> outInvView) noexcept;
+
 // Recovers the pre-VR gameplay/anchor view matrix from a rendered stereo eye
 // view matrix and the OpenXR anchor + eye poses: nativeView = eyeView * eyePose * inv(anchorPose).
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,

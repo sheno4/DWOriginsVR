@@ -1830,6 +1830,93 @@ bool TestStereoLensFlareAspectAndHalo() {
     return true;
 }
 
+bool TestBuildKatanaFixedBillboardViewPair() {
+    auto packEyeAtUp = [](XMFLOAT4 eye, XMFLOAT4 at, XMFLOAT4 up) {
+        std::array<std::byte, 48> bytes{};
+        std::memcpy(bytes.data(), &eye, sizeof(eye));
+        std::memcpy(bytes.data() + 16, &at, sizeof(at));
+        std::memcpy(bytes.data() + 32, &up, sizeof(up));
+        return bytes;
+    };
+
+    // Realistic angled World Map gameplay camera (elevated, pitched ~45 deg downward, zero roll).
+    const XMFLOAT4 gpEye{1200.0f, 3500.0f, 4200.0f, 1.0f};
+    const XMFLOAT4 gpAt{1200.0f, 500.0f, 1200.0f, 1.0f};
+    const XMFLOAT4 gpUp{0.0f, 1.0f, 0.0f, 0.0f};
+    const auto gpBytes = packEyeAtUp(gpEye, gpAt, gpUp);
+
+    std::array<std::byte, 64> viewA{};
+    std::array<std::byte, 64> invViewA{};
+    if (!BuildKatanaFixedBillboardViewPair(gpBytes, viewA, invViewA)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaFixedBillboardViewPair failed on valid World Map camera\n");
+        return false;
+    }
+
+    // Verify exact View * InvView == Identity and InvView row 3 == gpEye.
+    XMFLOAT4X4 v{}, iv{};
+    std::memcpy(&v, viewA.data(), sizeof(v));
+    std::memcpy(&iv, invViewA.data(), sizeof(iv));
+    XMFLOAT4X4 prod{};
+    XMStoreFloat4x4(&prod, XMLoadFloat4x4(&v) * XMLoadFloat4x4(&iv));
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            if (!Near(prod.m[r][c], expected, 1.0e-4f)) {
+                std::fprintf(stderr, "FAIL: fixed billboard View*InvView[%d][%d]=%g expected %g\n",
+                             r, c, prod.m[r][c], expected);
+                return false;
+            }
+        }
+    }
+    if (!Near(iv._41, gpEye.x, 1.0e-3f) || !Near(iv._42, gpEye.y, 1.0e-3f) ||
+        !Near(iv._43, gpEye.z, 1.0e-3f) || !Near(iv._44, 1.0f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard InvView translation mismatch\n");
+        return false;
+    }
+    // Zero roll: right axis (row 0 of InvView) must be horizontal (y == 0).
+    if (!Near(iv._12, 0.0f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard right axis has roll y=%g\n", iv._12);
+        return false;
+    }
+    // Back axis (row 2 of InvView) must align with normalize(eye - at).
+    const float invLen = 1.0f / std::sqrt(3000.0f * 3000.0f + 3000.0f * 3000.0f);
+    if (!Near(iv._31, 0.0f, 1.0e-5f) || !Near(iv._32, 3000.0f * invLen, 1.0e-4f) ||
+        !Near(iv._33, 3000.0f * invLen, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard back axis mismatch (%g,%g,%g)\n",
+                     iv._31, iv._32, iv._33);
+        return false;
+    }
+
+    // Strict L/R eye parity and HMD invariance: calling for both eyes yields bit-identical output.
+    std::array<std::byte, 64> viewB{};
+    std::array<std::byte, 64> invViewB{};
+    if (!BuildKatanaFixedBillboardViewPair(gpBytes, viewB, invViewB) ||
+        viewA != viewB || invViewA != invViewB) {
+        std::fprintf(stderr, "FAIL: fixed billboard view pair not bit-identical across calls\n");
+        return false;
+    }
+
+    // Straight-down camera (fwd parallel to up) must fall back cleanly to valid orthonormal basis.
+    const auto straightDown = packEyeAtUp({0.0f, 5000.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f},
+                                          {0.0f, 1.0f, 0.0f, 0.0f});
+    std::array<std::byte, 64> downView{};
+    std::array<std::byte, 64> downInvView{};
+    if (!BuildKatanaFixedBillboardViewPair(straightDown, downView, downInvView)) {
+        std::fprintf(stderr, "FAIL: straight-down camera should fall back to valid orthonormal basis\n");
+        return false;
+    }
+
+    // Degenerate (eye == at) and NaN inputs must be rejected cleanly.
+    const auto degenerate = packEyeAtUp(gpEye, gpEye, gpUp);
+    const auto nanInput = packEyeAtUp({std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f}, gpAt, gpUp);
+    if (BuildKatanaFixedBillboardViewPair(degenerate, downView, downInvView) ||
+        BuildKatanaFixedBillboardViewPair(nanInput, downView, downInvView)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaFixedBillboardViewPair accepted degenerate/NaN input\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1856,6 +1943,7 @@ int main() {
     if (!TestPreservedProjectionOldEffectMaxTan()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionOldEffectMaxTan\n"); return 1; }
     if (!TestComposite2LimbDarkenningParity()) { std::fprintf(stderr, "FAIL: TestComposite2LimbDarkenningParity\n"); return 1; }
     if (!TestStereoLensFlareAspectAndHalo()) { std::fprintf(stderr, "FAIL: TestStereoLensFlareAspectAndHalo\n"); return 1; }
+    if (!TestBuildKatanaFixedBillboardViewPair()) { std::fprintf(stderr, "FAIL: TestBuildKatanaFixedBillboardViewPair\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

@@ -1,7 +1,11 @@
 #include "katana_menu_state.hpp"
 
+#include <atomic>
+
 namespace dwvr {
 namespace {
+
+std::atomic<bool> cachedContinentMapActive{false};
 
 constexpr std::uintptr_t kAppGlobalRva = 0x3C16290u;
 constexpr std::uintptr_t kEventManagerGlobalRva = 0x3C162A8u;
@@ -202,11 +206,17 @@ std::uintptr_t GetTopKatanaStateVtable(HMODULE game) noexcept {
 }
 
 KatanaPresentationState InspectKatanaPresentationState(HMODULE game) noexcept {
-    return BuildKatanaPresentationState(GetTopKatanaStateVtable(game), ReadSystemOverlays(game));
+    const auto topStateVtable = GetTopKatanaStateVtable(game);
+    cachedContinentMapActive.store(IsKatanaContinentMapVtable(topStateVtable), std::memory_order_release);
+    return BuildKatanaPresentationState(topStateVtable, ReadSystemOverlays(game));
 }
 
 bool IsKatanaFullScreenMenu(HMODULE game) noexcept {
     return InspectKatanaPresentationState(game).UseMenuQuad();
+}
+
+bool IsKatanaContinentMapActive() noexcept {
+    return cachedContinentMapActive.load(std::memory_order_acquire);
 }
 
 }  // namespace dwvr

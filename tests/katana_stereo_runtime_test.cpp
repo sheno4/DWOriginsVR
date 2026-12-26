@@ -1071,6 +1071,32 @@ bool TestStereoHotpathCaches() {
         std::fprintf(stderr, "FAIL: PostBuildLightCameraCache Clear() did not reset entries\n");
         return false;
     }
+
+    // 5. Matrix-keyed lookup (used by OldEffect & Katana Billboard hooks receiving
+    // copied CameraFields) + ContinentMap state vtable classification.
+    std::array<std::byte, 64> leftViewMat{};
+    std::array<std::byte, 64> rightViewMat{};
+    std::array<std::byte, 64> shadowViewMat{};
+    leftViewMat[0] = std::byte{0x11};
+    rightViewMat[0] = std::byte{0x22};
+    shadowViewMat[0] = std::byte{0x33};
+    pbCache.RecordView(kViewL, kPkgRing0, true, camFrame1, leftViewMat);
+    pbCache.RecordView(kViewR, kPkgRing0, false, camFrame1, rightViewMat);
+    constexpr std::uintptr_t kCopiedCamera = 0x90001000u;
+    if (!pbCache.TryLookupViewOrMatrix(kCopiedCamera, leftViewMat, outCam) || outCam != camFrame1 ||
+        !pbCache.TryLookupViewOrMatrix(kCopiedCamera, rightViewMat, outCam) || outCam != camFrame1 ||
+        pbCache.TryLookupViewOrMatrix(kCopiedCamera, shadowViewMat, outCam)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache matrix lookup mismatch\n");
+        return false;
+    }
+    if (!IsKatanaContinentMapVtable(kKatanaContinentMapStateVtableRva) ||
+        !IsKatanaContinentMapVtable(kKatanaContinentMapStrategyStateVtableRva) ||
+        IsKatanaContinentMapVtable(0x33EE4E0u) ||  // BattleMain
+        IsKatanaContinentMapVtable(kKatanaTitleStateVtableRva) ||
+        IsKatanaContinentMapVtable(0u)) {
+        std::fprintf(stderr, "FAIL: IsKatanaContinentMapVtable classification mismatch\n");
+        return false;
+    }
     return true;
 }
 

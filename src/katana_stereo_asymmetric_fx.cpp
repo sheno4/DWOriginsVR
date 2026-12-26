@@ -1,7 +1,9 @@
 #include "katana_stereo_state.hpp"
 
+#include "katana_menu_state.hpp"
 #include "katana_stereo_sky_math.hpp"
 #include "log.hpp"
+#include "stereo_perf.hpp"
 
 #include <array>
 #include <atomic>
@@ -26,6 +28,9 @@ std::atomic<bool> loggedRadialLimbDarkenning{};
 std::atomic<bool> loggedVerticalLimbDarkenning{};
 std::atomic<bool> loggedLensFlareGhosts{};
 std::atomic<bool> loggedLensFlareCb{};
+std::atomic<bool> loggedWorldMapOldEffectCpuLock{};
+std::atomic<bool> loggedWorldMapOldEffectGpuLock{};
+std::atomic<bool> loggedWorldMapKatanaBillboardLock{};
 
 void LogOnce(std::atomic<bool>& flag, const char* message) noexcept {
     if (!flag.exchange(true, std::memory_order_acq_rel)) {
@@ -628,7 +633,139 @@ void FixStereoLensFlareCb(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (35 audited sites)
+// Category 9: World Map (ContinentMap / ContinentMapStrategy) mist/cloud
+// billboard fixed orientation (Plan A: head-independent world orientation
+// derived from gameplay camera while preserving true per-eye stereo ViewProj)
+// ---------------------------------------------------------------------------
+
+bool ResolveWorldMapFixedBillboard(std::uintptr_t camViewAddress,
+                                   std::uintptr_t viewMatrixAddress,
+                                   std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                   std::array<std::byte, 64>& outFixedView,
+                                   std::array<std::byte, 64>& outFixedInvView) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !IsKatanaContinentMapActive() ||
+        camViewAddress < 0x10000u || viewMatrixAddress < 0x10000u) {
+        return false;
+    }
+    const std::span<const std::byte, 64> viewMatrix{
+        reinterpret_cast<const std::byte*>(viewMatrixAddress), 64};
+    if (!TryGetKatanaGameplayEyeAtUpForCamera(camViewAddress, viewMatrix, outGameplayEyeAtUp)) {
+        return false;
+    }
+    return BuildKatanaFixedBillboardViewPair(outGameplayEyeAtUp, outFixedView, outFixedInvView);
+}
+
+void LockWorldMapOldEffectCpuBillboard(SafetyHookContext& ctx) noexcept {
+    // 0x2465546 (OldEffect_CPU_FrameSetup): immediately after Mat4_InvertRigid
+    // (0xD89A40) wrote invView into [rbx+0x60..0x9F] from [r14+0x70] and right
+    // before PackBillboard (0x246B8C0) packs CPU billboard axes from [rbx+0x60].
+    // Leave r14 and [rbx+0xF0] untouched so OldEffect::SetCamera still builds
+    // true per-eye stereo ViewProj (+0x100) and ViewProj2 (+0x1B0).
+    if (ctx.rbx < 0x10000u || ctx.r14 < 0x10000u) {
+        return;
+    }
+    std::array<std::byte, 48> gpEyeAtUp{};
+    std::array<std::byte, 64> fixedView{};
+    std::array<std::byte, 64> fixedInvView{};
+    if (!ResolveWorldMapFixedBillboard(ctx.r14 - 0x10u, ctx.r14 + 0x70u,
+                                       gpEyeAtUp, fixedView, fixedInvView)) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x60), fixedInvView.data(), fixedInvView.size());
+    stereo_perf::wmMistLocked.Add();
+    LogOnce(loggedWorldMapOldEffectCpuLock,
+            "Katana locked World Map OldEffect CPU mist/cloud billboard orientation to fixed gameplay frame.");
+}
+
+void LockWorldMapOldEffectGpuBillboard(SafetyHookContext& ctx) noexcept {
+    // 0x246A88B (OldEffect::SetCamera epilogue): [rbx+0x100] (viewProj) and
+    // xmm0..xmm3 (viewProj2, about to store to [rbx+0x1B0..0x1EF]) are ALREADY
+    // computed from each eye's true stereo view & asymmetric projection, while
+    // rdi still points to the original CameraFields* ([rdi+0x70] == View+0x80).
+    // Overwriting [rbx+0x80..0xBF] with fixedView locks all 20 GPU CS matLookAt
+    // & camera-axis uploads (0x2422878..0x2424A4B) to the fixed gameplay frame.
+    if (ctx.rbx < 0x10000u || ctx.rdi < 0x10000u) {
+        return;
+    }
+    std::array<std::byte, 48> gpEyeAtUp{};
+    std::array<std::byte, 64> fixedView{};
+    std::array<std::byte, 64> fixedInvView{};
+    if (!ResolveWorldMapFixedBillboard(ctx.rdi - 0x10u, ctx.rdi + 0x70u,
+                                       gpEyeAtUp, fixedView, fixedInvView)) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rbx + 0x80), fixedView.data(), fixedView.size());
+    stereo_perf::wmMistLocked.Add();
+    LogOnce(loggedWorldMapOldEffectGpuLock,
+            "Katana locked World Map OldEffect GPU CS mist/cloud matLookAt orientation to fixed gameplay frame.");
+}
+
+void LockWorldMapKatanaBillboardFull(SafetyHookContext& ctx) noexcept {
+    // 0x22703BD (Katana Billboard full-facing mesh handler 0x2270330): rdi points
+    // to &cam->view (CameraFields+0x70) right before 0xD89A40 and 0x3BE230.
+    if (ctx.rdi < 0x10000u) {
+        return;
+    }
+    std::array<std::byte, 48> gpEyeAtUp{};
+    std::array<std::byte, 64> fixedView{};
+    std::array<std::byte, 64> fixedInvView{};
+    if (!ResolveWorldMapFixedBillboard(ctx.rdi - 0x80u, ctx.rdi,
+                                       gpEyeAtUp, fixedView, fixedInvView)) {
+        return;
+    }
+    thread_local alignas(16) std::array<std::byte, 64> tlFixedView{};
+    tlFixedView = fixedView;
+    ctx.rdi = reinterpret_cast<std::uintptr_t>(tlFixedView.data());
+    stereo_perf::wmMistLocked.Add();
+    LogOnce(loggedWorldMapKatanaBillboardLock,
+            "Katana locked World Map Katana Billboard mesh orientation to fixed gameplay frame.");
+}
+
+void LockWorldMapKatanaBillboardLookAt(SafetyHookContext& ctx) noexcept {
+    // 0x22706A1 (Katana Billboard LookAt mesh handler 0x22705B0): rcx = &cam->eye
+    // (CameraFields), rax = &cam->at (CameraFields+0x10).
+    if (ctx.rcx < 0x10000u || ctx.rax != ctx.rcx + 0x10u) {
+        return;
+    }
+    std::array<std::byte, 48> gpEyeAtUp{};
+    std::array<std::byte, 64> fixedView{};
+    std::array<std::byte, 64> fixedInvView{};
+    if (!ResolveWorldMapFixedBillboard(ctx.rcx - 0x10u, ctx.rcx + 0x70u,
+                                       gpEyeAtUp, fixedView, fixedInvView)) {
+        return;
+    }
+    thread_local alignas(16) std::array<std::byte, 48> tlFixedEyeAtUp{};
+    tlFixedEyeAtUp = gpEyeAtUp;
+    ctx.rcx = reinterpret_cast<std::uintptr_t>(tlFixedEyeAtUp.data());
+    ctx.rax = reinterpret_cast<std::uintptr_t>(tlFixedEyeAtUp.data() + 16);
+    stereo_perf::wmMistLocked.Add();
+    LogOnce(loggedWorldMapKatanaBillboardLock,
+            "Katana locked World Map Katana Billboard mesh orientation to fixed gameplay frame.");
+}
+
+void LockWorldMapKatanaBillboardYAxis(SafetyHookContext& ctx) noexcept {
+    // 0x2270999 (Katana Billboard Y-Axis mesh handler 0x2270900): rbx = CameraFields*
+    // (subsequently read ONLY at [rbx+0x00/+0x04/+0x08] for eye position).
+    if (ctx.rbx < 0x10000u) {
+        return;
+    }
+    std::array<std::byte, 48> gpEyeAtUp{};
+    std::array<std::byte, 64> fixedView{};
+    std::array<std::byte, 64> fixedInvView{};
+    if (!ResolveWorldMapFixedBillboard(ctx.rbx - 0x10u, ctx.rbx + 0x70u,
+                                       gpEyeAtUp, fixedView, fixedInvView)) {
+        return;
+    }
+    thread_local alignas(16) std::array<std::byte, 48> tlFixedYAxisEye{};
+    tlFixedYAxisEye = gpEyeAtUp;
+    ctx.rbx = reinterpret_cast<std::uintptr_t>(tlFixedYAxisEye.data());
+    stereo_perf::wmMistLocked.Add();
+    LogOnce(loggedWorldMapKatanaBillboardLock,
+            "Katana locked World Map Katana Billboard mesh orientation to fixed gameplay frame.");
+}
+
+// ---------------------------------------------------------------------------
+// Build 21711288 byte signatures (40 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -736,6 +873,21 @@ constexpr std::uint8_t kLensFlareGhostGateBytes[]{
 constexpr std::uint8_t kLensFlareCbAspectBytes[]{
     0xf3, 0x0f, 0x11, 0x61, 0x20, 0xf3, 0x44, 0x0f, 0x11, 0x49, 0x28, 0xf3, 0x0f, 0x11, 0x79, 0x2c,
 };
+constexpr std::uint8_t kOldEffectCpuBillboardBytes[]{
+    0x48, 0x8d, 0x4b, 0x50, 0xe8, 0x71, 0x63, 0x00, 0x00, 0x48, 0x8d, 0x8f, 0xc0, 0x00, 0x00, 0x00,
+};
+constexpr std::uint8_t kOldEffectGpuBillboardBytes[]{
+    0x0f, 0x29, 0x83, 0xb0, 0x01, 0x00, 0x00, 0x0f, 0x29, 0x8b, 0xc0, 0x01, 0x00, 0x00, 0x0f, 0x29,
+};
+constexpr std::uint8_t kKatanaBillboardFullBytes[]{
+    0x48, 0x8d, 0x4c, 0x24, 0x30, 0x48, 0x8b, 0xd7, 0xe8, 0x76, 0x96, 0xb1, 0xfe, 0xf3, 0x41, 0x0f,
+};
+constexpr std::uint8_t kKatanaBillboardLookAtBytes[]{
+    0xf3, 0x0f, 0x10, 0x46, 0x04, 0x4c, 0x8d, 0x45, 0x97, 0xf3, 0x0f, 0x10, 0x4e, 0x14, 0x48, 0x8d,
+};
+constexpr std::uint8_t kKatanaBillboardYAxisBytes[]{
+    0xf3, 0x41, 0x0f, 0x10, 0x76, 0x04, 0xf3, 0x41, 0x0f, 0x10, 0x7e, 0x14, 0x0f, 0x28, 0xce, 0xf3,
+};
 
 constexpr std::array kAsymmetricFxSites{
     Site{0x236ece7, kSsaoRadiusScaleBytes, &FixSsaoRadiusScale},
@@ -773,6 +925,11 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x1cb2229, kHdrVRadialBlurBytes, &FixHdrVRadialBlurCenter},
     Site{0x28948c1, kLensFlareGhostGateBytes, &SuppressStereoLensFlareGhosts},
     Site{0x2893d53, kLensFlareCbAspectBytes, &FixStereoLensFlareCb},
+    Site{0x2465546, kOldEffectCpuBillboardBytes, &LockWorldMapOldEffectCpuBillboard},
+    Site{0x246a88b, kOldEffectGpuBillboardBytes, &LockWorldMapOldEffectGpuBillboard},
+    Site{0x22703bd, kKatanaBillboardFullBytes, &LockWorldMapKatanaBillboardFull},
+    Site{0x22706a1, kKatanaBillboardLookAtBytes, &LockWorldMapKatanaBillboardLookAt},
+    Site{0x2270999, kKatanaBillboardYAxisBytes, &LockWorldMapKatanaBillboardYAxis},
 };
 
 }  // namespace

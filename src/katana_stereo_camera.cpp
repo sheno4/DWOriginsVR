@@ -670,6 +670,58 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     return true;
 }
 
+bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                       std::span<std::byte, 64> outView,
+                                       std::span<std::byte, 64> outInvView) noexcept {
+    XMFLOAT4 gpEye{};
+    XMFLOAT4 gpAt{};
+    XMFLOAT4 gpUp{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), sizeof(gpEye));
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, sizeof(gpAt));
+    std::memcpy(&gpUp, gameplayEyeAtUp.data() + 32, sizeof(gpUp));
+    if (!IsFinite(gpEye) || !IsFinite(gpAt) || !IsFinite(gpUp)) {
+        return false;
+    }
+
+    const XMVECTOR gpEyeVec = XMVectorSet(gpEye.x, gpEye.y, gpEye.z, 1.0f);
+    const XMVECTOR gpAtVec = XMVectorSet(gpAt.x, gpAt.y, gpAt.z, 1.0f);
+    const XMVECTOR gpFwdRaw = XMVectorSubtract(gpAtVec, gpEyeVec);
+    const float gpDist = XMVectorGetX(XMVector3Length(gpFwdRaw));
+    if (!std::isfinite(gpDist) || gpDist <= 1.0e-3f) {
+        return false;
+    }
+    const XMVECTOR gpFwd = XMVectorScale(gpFwdRaw, 1.0f / gpDist);
+
+    const XMVECTOR gpUpRaw = XMVectorSet(gpUp.x, gpUp.y, gpUp.z, 0.0f);
+    const float gpUpLen = XMVectorGetX(XMVector3Length(gpUpRaw));
+    XMVECTOR gpUpVec = (std::isfinite(gpUpLen) && gpUpLen > 1.0e-3f)
+                           ? XMVectorScale(gpUpRaw, 1.0f / gpUpLen)
+                           : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    if (std::fabs(XMVectorGetX(XMVector3Dot(gpFwd, gpUpVec))) > 0.999f) {
+        gpUpVec = std::fabs(XMVectorGetY(gpFwd)) < 0.99f
+                      ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                      : XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+    }
+
+    const XMMATRIX fixedViewMat = XMMatrixLookAtRH(gpEyeVec, gpAtVec, gpUpVec);
+    XMFLOAT4X4 fixedView{};
+    XMStoreFloat4x4(&fixedView, fixedViewMat);
+    if (!IsRigid(fixedView, fixedViewMat)) {
+        return false;
+    }
+
+    const XMMATRIX fixedInvViewMat = InvertRigid(fixedViewMat);
+    XMFLOAT4X4 fixedInvView{};
+    XMStoreFloat4x4(&fixedInvView, fixedInvViewMat);
+    if (!IsRigid(fixedInvView, fixedInvViewMat)) {
+        return false;
+    }
+
+    std::memcpy(outView.data(), &fixedView, sizeof(fixedView));
+    std::memcpy(outInvView.data(), &fixedInvView, sizeof(fixedInvView));
+    return true;
+}
+
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
                             const XrPosef& anchor, const XrPosef& eyePose,
                             float unitsPerMeter,
