@@ -39,14 +39,19 @@ constexpr std::uintptr_t kOverworldMapCall1RetRva = 0x13853da;
 constexpr std::uintptr_t kOverworldMapCall2RetRva = 0x13854e7;
 constexpr std::uintptr_t kMiscACall1RetRva = 0x128b8c6;
 constexpr std::uintptr_t kMiscACall2RetRva = 0x128d67d;
-constexpr std::uintptr_t kMiscBCall1RetRva = 0x15f1e4d;
 
-// Remaining MiscA (0x128e020) and MiscB (0x17c5090) widget-positioning callers
+// #334 2D HUD interact-prompt callers (widget class 0x14e2e60, whose 0x14e389b and
+// 0x14e3977 unconditionally clear SslInstance+0x194 bit 1 to force #334 2D HUD):
+// - 0x15f1e4d: World Map "按 A 进入城镇 / 进入小战斗" proximity prompt (MiscB)
+// - 0x128adfa: Battlefield interact prompt twin (MiscA)
+constexpr std::uintptr_t kMiscAFixedHudPromptRetRva = 0x128adfa;
+constexpr std::uintptr_t kMiscBFixedHudPromptRetRva = 0x15f1e4d;
+
+// Remaining #328 MiscA (0x128e020) and MiscB (0x17c5090) widget-positioning callers
 // that forward into SetRootPos (0x17e3890) -> BindUnitLayout (0x11cd2f0).
 constexpr std::uintptr_t kMiscASetRootCall1RetRva = 0x1289615;
 constexpr std::uintptr_t kMiscASetRootCall2RetRva = 0x1289761;
 constexpr std::uintptr_t kMiscASetRootCall3RetRva = 0x1289d5b;
-constexpr std::uintptr_t kMiscASetRootCall4RetRva = 0x128adfa;
 constexpr std::uintptr_t kMiscBSetRootCall1RetRva = 0x1605e96;
 constexpr std::uintptr_t kMiscBSetRootCall2RetRva = 0x1608e72;
 constexpr std::uintptr_t kMiscBSetRootCall3RetRva = 0x1609382;
@@ -54,7 +59,6 @@ constexpr std::uintptr_t kMiscBSetRootCall3RetRva = 0x1609382;
 constexpr std::uintptr_t kHelper1282c90SetRootRetRva = 0x1282d00;
 constexpr std::uintptr_t kHelper1286350SetRootRetRva = 0x12863cc;
 constexpr std::uintptr_t kHelper15cf2d0SetRootRetRva = 0x15cf358;
-constexpr std::uintptr_t kSetRootPosWrapRetRva = 0x17e3869;
 
 
 struct UnitProjection {
@@ -90,10 +94,15 @@ ULONGLONG MarkerTtlMs(const OverheadMarker& marker) noexcept {
     return marker.owner != 0u ? kOverheadOwnedMarkerTtlMs : kOverheadAnonMarkerTtlMs;
 }
 
+bool IsFixed2dHudPromptCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    return (sourceRva == kW2sMiscAnchorBReturnRva && callerRva == kMiscBFixedHudPromptRetRva) ||
+           (sourceRva == kW2sMiscAnchorAReturnRva && callerRva == kMiscAFixedHudPromptRetRva);
+}
+
 bool IsSetRootPosPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
     if (sourceRva == kW2sMiscAnchorAReturnRva) {
         return callerRva == kMiscASetRootCall1RetRva || callerRva == kMiscASetRootCall2RetRva ||
-               callerRva == kMiscASetRootCall3RetRva || callerRva == kMiscASetRootCall4RetRva;
+               callerRva == kMiscASetRootCall3RetRva;
     }
     if (sourceRva == kW2sMiscAnchorBReturnRva) {
         return callerRva == kMiscBSetRootCall1RetRva || callerRva == kMiscBSetRootCall2RetRva ||
@@ -112,8 +121,6 @@ bool MatchesSetRootPosHelperRet(std::uintptr_t pendingCallerRva, std::uintptr_t 
         case kMiscASetRootCall3RetRva:
             return setRootPosCallerRva == kHelper1282c90SetRootRetRva ||
                    setRootPosCallerRva == kHelper1286350SetRootRetRva;
-        case kMiscASetRootCall4RetRva:
-            return setRootPosCallerRva == kSetRootPosWrapRetRva;
         case kMiscBSetRootCall2RetRva:
         case kMiscBSetRootCall3RetRva:
             return setRootPosCallerRva == kHelper15cf2d0SetRootRetRva;
@@ -139,9 +146,6 @@ bool IsVerifiedPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t calle
     }
     if (sourceRva == kW2sMiscAnchorAReturnRva) {
         return callerRva == kMiscACall1RetRva || callerRva == kMiscACall2RetRva;
-    }
-    if (sourceRva == kW2sMiscAnchorBReturnRva) {
-        return callerRva == kMiscBCall1RetRva;
     }
     return false;
 }
@@ -463,28 +467,6 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
         }
         return;
     }
-    XrPosef anchor{};
-    std::array<XrView, 2> eyes{};
-    std::uintptr_t scene{};
-    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene)) {
-        return;
-    }
-    // Officer draw-priority uses conservative visibility padding; UI callers
-    // project against the 16:9-aspect cyclopean union HMD FOV so all visible
-    // units stay in-bounds and maintain 1:1 square UI pixels on portrait HMDs.
-    const bool isOverheadUiCaller = IsOverheadAnchorReturn(returnRva);
-    // W2S only reads the VP and near/far fields through camera+0x144.
-    thread_local alignas(16) KatanaCameraBasis scratch{};
-    auto& headW2sCam = pairedDepthReturn ? unit.camera : scratch;
-    std::memcpy(headW2sCam.data(), reinterpret_cast<const void*>(camPtr), headW2sCam.size());
-    const bool appliedHeadCam =
-        isOverheadUiCaller
-            ? ApplyKatanaHeadOverheadW2sCamera(headW2sCam, anchor, eyes, kUnitsPerMeter, kKatanaOverheadCanvasAspect)
-            : ApplyKatanaHeadCullingCamera(headW2sCam, anchor, eyes, kUnitsPerMeter,
-                                           returnRva == kW2sDrawPriorityReturnRva ? 1.25f : 1.0f);
-    if (!appliedHeadCam) {
-        return;
-    }
     std::uintptr_t callerRva{};
     std::uintptr_t callerRsp{};
     if (isOverworldMap) {
@@ -497,6 +479,45 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
         const auto callerAddr = ReadAt<std::uintptr_t>(ctx.rsp + 0xd0);
         if (callerAddr >= image) callerRva = callerAddr - image;
         callerRsp = ctx.rsp + 0xd8;
+    }
+
+    // W2S only reads the VP and near/far fields through camera+0x144.
+    thread_local alignas(16) KatanaCameraBasis scratch{};
+    if (IsFixed2dHudPromptCaller(returnRva, callerRva)) {
+        // Keep Katana's head-independent 2D gameplay camera (normalized to 16:9
+        // for the #334 HUD canvas) so turning/tilting the HMD never shifts the
+        // fixed #334 "Enter Town / Skirmish" prompt in the opposite direction.
+        std::memcpy(scratch.data(), reinterpret_cast<const void*>(camPtr), scratch.size());
+        if (NormalizeKatanaFlat2dAspect(scratch, kKatanaOverheadCanvasAspect)) {
+            const auto replacement = reinterpret_cast<std::uintptr_t>(scratch.data());
+            std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x28), &replacement, sizeof(replacement));
+        }
+        static std::atomic<bool> loggedFixedHudPrompt{};
+        if (!loggedFixedHudPrompt.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept #334 2D HUD interact prompt (World Map / battle) on fixed gameplay camera.");
+        }
+        return;
+    }
+
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    std::uintptr_t scene{};
+    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene)) {
+        return;
+    }
+    // Officer draw-priority uses conservative visibility padding; UI callers
+    // project against the 16:9-aspect cyclopean union HMD FOV so all visible
+    // units stay in-bounds and maintain 1:1 square UI pixels on portrait HMDs.
+    const bool isOverheadUiCaller = IsOverheadAnchorReturn(returnRva);
+    auto& headW2sCam = pairedDepthReturn ? unit.camera : scratch;
+    std::memcpy(headW2sCam.data(), reinterpret_cast<const void*>(camPtr), headW2sCam.size());
+    const bool appliedHeadCam =
+        isOverheadUiCaller
+            ? ApplyKatanaHeadOverheadW2sCamera(headW2sCam, anchor, eyes, kUnitsPerMeter, kKatanaOverheadCanvasAspect)
+            : ApplyKatanaHeadCullingCamera(headW2sCam, anchor, eyes, kUnitsPerMeter,
+                                           returnRva == kW2sDrawPriorityReturnRva ? 1.25f : 1.0f);
+    if (!appliedHeadCam) {
+        return;
     }
     if (pairedDepthReturn) {
         unit.owner = isUnit ? ctx.rsi : isOverworld ? ctx.rbp : 0u;
@@ -561,7 +582,6 @@ constexpr std::uint8_t kMiscBDoneBytes[]{0xf3, 0x0f, 0x11, 0x84, 0x24, 0xd0, 0x0
 constexpr std::uint8_t kOverworldMapCommitBytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xd8, 0xf3, 0x41, 0x0f, 0x5e, 0xc9, 0xf3, 0x0f};
 constexpr std::uint8_t kMiscACommit1Bytes[]{0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x0f, 0x28, 0xde, 0xf3, 0x0f, 0x5c};
 constexpr std::uint8_t kMiscACommit2Bytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xcb, 0xf3, 0x0f, 0x11, 0x7c, 0x24, 0x20, 0xf3};
-constexpr std::uint8_t kMiscBCommit1Bytes[]{0x33, 0xd2, 0xf3, 0x0f, 0x59, 0xc5, 0xf3, 0x0f, 0x5c, 0xc7, 0xf3, 0x0f};
 constexpr std::uint8_t kWorldMapTownUpdateBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xec, 0x50, 0x48, 0x8b, 0x41, 0x60, 0x48, 0x8b,
@@ -582,7 +602,6 @@ constexpr std::array kStereoUiOverheadSites{
     Site{0x1385548, kOverworldMapCommitBytes, &CommitPendingOwnerMarker<kOverworldMapCall2RetRva>},
     Site{0x128b8f3, kMiscACommit1Bytes, &CommitPendingOwnerMarker<kMiscACall1RetRva>},
     Site{0x128d6b2, kMiscACommit2Bytes, &CommitPendingOwnerMarker<kMiscACall2RetRva>},
-    Site{0x15f1eb9, kMiscBCommit1Bytes, &CommitPendingOwnerMarker<kMiscBCall1RetRva>},
     Site{0x17b24a9, kUnitDepthMapBytes, &ReadUnitDepthMap},
     Site{kWorldToScreenRva, kWorldToScreenBytes, &TrackWorldToScreenOverheadUi},
 };
