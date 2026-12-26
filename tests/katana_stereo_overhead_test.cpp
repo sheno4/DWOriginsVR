@@ -1108,26 +1108,46 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
     vp._22 = vp._44 / 540.0f;
     vp._33 = 1.0f;
 
-    // 2) Battlefield vertical objective beacon (elevation = 20 deg <= 30 deg):
-    //    stem & top icon MUST stand strictly vertical along world +Y (0, 1, 0)
-    //    and never lean toward the camera across arbitrary HMD pitch/yaw/roll.
+    // 2) Battlefield vertical objective beacon (elevation = 20 deg <= 30 deg),
+    //    modeled as TWO sibling widgets ([rbx+0x88] lower beam + [rbx+0x90] upper cap)
+    //    sharing one MiscB worldPos (0x1605e96) with a sortZ layer offset:
+    //    - Both widgets MUST stand strictly vertical along world +Y (0, 1, 0);
+    //    - Top of lower segment and bottom of upper segment MUST meet with ZERO gap;
+    //    - Zero HMD rotation coupling across arbitrary pitch/yaw/roll.
     const std::array<float, 3> headPos{500.0f, 700.0f, 1200.0f};
     const float horizDist = 2000.0f;
     const float beaconDrop = horizDist * std::tan(20.0f * kDeg);
     const std::array<float, 3> beaconWorld{headPos[0] + 600.0f, headPos[1] - beaconDrop,
                                            headPos[2] - std::sqrt(horizDist * horizDist - 600.0f * 600.0f)};
-    const KatanaOverheadAnchor beacon{0.15f, -0.25f, 2000.0f, -955.0f, beaconWorld, true};
-    XMFLOAT4X4 baseElem{}, topElem{};
-    XMStoreFloat4x4(&baseElem, XMMatrixIdentity());
-    XMStoreFloat4x4(&topElem, XMMatrixIdentity());
-    baseElem._11 = 24.0f;
-    baseElem._22 = 24.0f;
-    baseElem._41 = beacon.x * vp._44 / vp._11;
-    baseElem._42 = beacon.y * vp._44 / vp._22;
-    topElem = baseElem;
-    topElem._42 += 120.0f;  // Vertical beacon icon 120px directly above stem base.
+    const float beaconSortZ = -955.0f;
+    const std::array<float, 3> lowerRootCanvas{0.15f * (vp._44 - beaconSortZ) / vp._11,
+                                               -0.25f * (vp._44 - beaconSortZ) / vp._22,
+                                               beaconSortZ};
+    const float upperSortZ = beaconSortZ + 0.004384f;  // sibling sortZ offset > old 0.003f cache tolerance
+    const std::array<float, 3> upperRootCanvas{0.15f * (vp._44 - upperSortZ) / vp._11,
+                                               -0.25f * (vp._44 - upperSortZ) / vp._22,
+                                               upperSortZ};
+    const KatanaOverheadAnchor beaconLower{0.15f, -0.25f, 2000.0f, beaconSortZ, beaconWorld, true, true, lowerRootCanvas};
+    const KatanaOverheadAnchor beaconUpper{0.15f, -0.25f, 2000.0f, upperSortZ, beaconWorld, true, true, upperRootCanvas};
+    const auto makePerspElem = [&](const std::array<float, 3>& root, float dxPx, float dyPx, float sizePx, float dz) {
+        XMFLOAT4X4 e{};
+        XMStoreFloat4x4(&e, XMMatrixIdentity());
+        const float z = root[2] + dz;
+        const float w = vp._44 - z;
+        const float s = w / vp._44;
+        e._11 = sizePx * s;
+        e._22 = sizePx * s;
+        e._41 = root[0] * (w / (vp._44 - root[2])) + dxPx * s;
+        e._42 = root[1] * (w / (vp._44 - root[2])) + dyPx * s;
+        e._43 = z;
+        return e;
+    };
+    const XMFLOAT4X4 lowerBaseElem = makePerspElem(lowerRootCanvas, 0.0f, 0.0f, 24.0f, 0.0f);
+    const XMFLOAT4X4 lowerTopElem = makePerspElem(lowerRootCanvas, 0.0f, 60.0f, 24.0f, 0.0f);
+    const XMFLOAT4X4 upperJoinElem = makePerspElem(upperRootCanvas, 0.0f, 60.0f, 24.0f, 0.0f);
+    const XMFLOAT4X4 upperTipElem = makePerspElem(upperRootCanvas, 0.0f, 120.0f, 24.0f, 0.0f);
 
-    XMFLOAT4X4 refBase{}, refTop{};
+    XMFLOAT4X4 refBase{}, refTip{};
     bool hasRef = false;
     struct PoseAngles { float pitchDeg, yawDeg, rollDeg; };
     const std::array<PoseAngles, 4> headPoses{{
@@ -1141,11 +1161,15 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
                               XMMatrixTranslation(headPos[0], headPos[1], headPos[2]);
         XMFLOAT4X4 h{};
         XMStoreFloat4x4(&h, head);
-        XMFLOAT4X4 outBase{}, outTop{};
-        if (!BuildKatanaOverheadRayElement(bytes(baseElem), bytes(vp), bytes(h), 1.95f, 1.10f,
-                beacon.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outBase, 1}), &beacon) ||
-            !BuildKatanaOverheadRayElement(bytes(topElem), bytes(vp), bytes(h), 1.95f, 1.10f,
-                beacon.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outTop, 1}), &beacon)) {
+        XMFLOAT4X4 outBase{}, outLowerTop{}, outUpperJoin{}, outTip{};
+        if (!BuildKatanaOverheadRayElement(bytes(lowerBaseElem), bytes(vp), bytes(h), 1.95f, 1.10f,
+                beaconLower.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outBase, 1}), &beaconLower) ||
+            !BuildKatanaOverheadRayElement(bytes(lowerTopElem), bytes(vp), bytes(h), 1.95f, 1.10f,
+                beaconLower.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outLowerTop, 1}), &beaconLower) ||
+            !BuildKatanaOverheadRayElement(bytes(upperJoinElem), bytes(vp), bytes(h), 1.95f, 1.10f,
+                beaconUpper.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outUpperJoin, 1}), &beaconUpper) ||
+            !BuildKatanaOverheadRayElement(bytes(upperTipElem), bytes(vp), bytes(h), 1.95f, 1.10f,
+                beaconUpper.depth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outTip, 1}), &beaconUpper)) {
             std::fprintf(stderr, "FAIL: objective beacon BuildKatanaOverheadRayElement failed\n");
             return false;
         }
@@ -1153,23 +1177,26 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
         const float upX = outBase._21 / upLen;
         const float upY = outBase._22 / upLen;
         const float upZ = outBase._23 / upLen;
-        // Strictly vertical up == (0, 1, 0), zero right.y, top icon straight above base in XZ.
+        // Strictly vertical up == (0, 1, 0), zero right.y, and exact zero-gap seam between lower & upper sibling widgets!
         if (!Near(outBase._12, 0.0f, 1.0e-5f) ||
             !Near(upX, 0.0f, 1.0e-5f) || !Near(upY, 1.0f, 1.0e-5f) || !Near(upZ, 0.0f, 1.0e-5f) ||
-            !Near(outTop._41, outBase._41, 1.0e-3f) || !Near(outTop._43, outBase._43, 1.0e-3f) ||
-            !(outTop._42 > outBase._42 + 10.0f)) {
-            std::fprintf(stderr, "FAIL: objective beacon leaned off vertical up=(%g,%g,%g)\n", upX, upY, upZ);
+            !Near(outLowerTop._41, outUpperJoin._41, 1.0e-2f) ||
+            !Near(outLowerTop._42, outUpperJoin._42, 1.0e-2f) ||
+            !Near(outLowerTop._43, outUpperJoin._43, 1.0e-2f) ||
+            !Near(outTip._41, outBase._41, 1.0e-2f) || !Near(outTip._43, outBase._43, 1.0e-2f) ||
+            !(outTip._42 > outBase._42 + 10.0f)) {
+            std::fprintf(stderr, "FAIL: objective beacon split or leaned off vertical up=(%g,%g,%g)\n", upX, upY, upZ);
             return false;
         }
         if (!hasRef) {
             refBase = outBase;
-            refTop = outTop;
+            refTip = outTip;
             hasRef = true;
         } else {
             for (unsigned r : {0u, 1u, 3u}) {
                 for (unsigned c = 0; c < 4; ++c) {
                     if (!Near(outBase.m[r][c], refBase.m[r][c], 1.0e-3f) ||
-                        !Near(outTop.m[r][c], refTop.m[r][c], 1.0e-3f)) {
+                        !Near(outTip.m[r][c], refTip.m[r][c], 1.0e-3f)) {
                         std::fprintf(stderr, "FAIL: objective beacon moved with HMD orientation\n");
                         return false;
                     }
@@ -1178,11 +1205,11 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
         }
     }
 
-    // 3) World Map steep top-down view (elevation = 55 deg >= 45 deg) with unowned
-    //    decodedZ town markers via KatanaUnownedSortZAnchorCache:
-    //    - Exact 3D world reconstruction invariant to HMD pitch/yaw/roll;
-    //    - Cohesive multi-part town badge (icon + name) sharing one anchor;
-    //    - Distinct far-apart towns sharing the same sortZ stay separate;
+    // 3) World Map steep top-down view (elevation = 55 deg >= 45 deg) with a true
+    //    engine-owned WorldMapTownWidget (0x15e6270 -> slot 0 root + multi-layer sub-slots
+    //    0x21..0x33 carrying +0.00219..+0.00819 sortZ offsets for icon, drop shadow, and text):
+    //    - All sub-slots & drop shadows MUST stay 100% locked together on ONE plane with
+    //      exact 2D-faithful pixel offsets and identical scale (ZERO explosion/split!);
     //    - Fixed 22 deg upward world-space tilt with 0% HMD rotation wobble.
     constexpr float kTanX = 1.95f;
     constexpr float kTanY = 1.95f / kKatanaOverheadCanvasAspect;
@@ -1191,9 +1218,9 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
     const float mapDrop = mapHoriz * std::tan(55.0f * kDeg);
     const std::array<float, 3> townAWorld{mapHeadPos[0] + 1200.0f, mapHeadPos[1] - mapDrop,
                                           mapHeadPos[2] - std::sqrt(mapHoriz * mapHoriz - 1200.0f * 1200.0f)};
-    const std::array<float, 3> townBWorld{mapHeadPos[0] - 4200.0f, townAWorld[1], townAWorld[2]};
+    constexpr float kTownSortZ = -978.500f;
 
-    XMFLOAT4X4 refTownIcon{}, refTownName{};
+    XMFLOAT4X4 refTownIcon{}, refTownShadow{}, refTownName{};
     bool hasTownRef = false;
     const std::array<PoseAngles, 3> mapPoses{{
         {-52.0f, 0.0f, 0.0f},
@@ -1206,62 +1233,34 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
         XMFLOAT4X4 h{};
         XMStoreFloat4x4(&h, head);
         const XMMATRIX invHead = XMMatrixInverse(nullptr, head);
-        const auto projectW2s = [&](const std::array<float, 3>& worldPt, float& outX, float& outY, float& outDepth) {
-            const XMVECTOR local = XMVector3TransformCoord(XMVectorSet(worldPt[0], worldPt[1], worldPt[2], 1.0f), invHead);
-            outDepth = -XMVectorGetZ(local);
-            outX = XMVectorGetX(local) / (kTanX * outDepth);
-            outY = XMVectorGetY(local) / (kTanY * outDepth);
-        };
-        float ax{}, ay{}, adepth{};
-        float bx{}, by{}, bdepth{};
-        projectW2s(townAWorld, ax, ay, adepth);
-        projectW2s(townBWorld, bx, by, bdepth);
+        const XMVECTOR local = XMVector3TransformCoord(
+            XMVectorSet(townAWorld[0], townAWorld[1], townAWorld[2], 1.0f), invHead);
+        const float adepth = -XMVectorGetZ(local);
+        const float ax = XMVectorGetX(local) / (kTanX * adepth);
+        const float ay = XMVectorGetY(local) / (kTanY * adepth);
+        const float wRoot = vp._44 - kTownSortZ;
+        const std::array<float, 3> townRootCanvas{ax * wRoot / vp._11, ay * wRoot / vp._22, kTownSortZ};
+        const KatanaOverheadAnchor ownedTown{ax, ay, adepth, kTownSortZ, townAWorld, true, true, townRootCanvas};
 
-        KatanaUnownedSortZAnchorCache cache{};
-        constexpr float kTownSortZ = -978.500f;
-        const auto* anchorA0 = cache.ResolveOrCreate(kTownSortZ, ax, ay, adepth, bytes(h), kTanX, kTanY);
-        // Sub-part 2 (town name text +0.06 X, +0.04 Y, slight layer offset +0.0015) MUST share anchorA0!
-        const auto* anchorA1 = cache.ResolveOrCreate(kTownSortZ + 0.0015f, ax + 0.06f, ay + 0.04f,
-                                                     adepth, bytes(h), kTanX, kTanY);
-        // Eye 1 lookup of the same element MUST hit the exact same anchorA0!
-        const auto* anchorA0Eye1 = cache.ResolveOrCreate(kTownSortZ, ax, ay, adepth, bytes(h), kTanX, kTanY);
-        // Distant Town B with identical sortZ MUST create its own distinct anchor!
-        const auto* anchorB = cache.ResolveOrCreate(kTownSortZ, bx, by, bdepth, bytes(h), kTanX, kTanY);
-        if (!anchorA0 || anchorA1 != anchorA0 || anchorA0Eye1 != anchorA0 ||
-            !anchorB || anchorB == anchorA0 || cache.Count() != 2u) {
-            std::fprintf(stderr, "FAIL: KatanaUnownedSortZAnchorCache clustering/separation mismatch (count=%zu)\n",
-                         cache.Count());
-            return false;
-        }
-        // Reconstructed 3D world position must match true townAWorld across all HMD poses.
-        if (!Near(anchorA0->world[0], townAWorld[0], 0.05f) ||
-            !Near(anchorA0->world[1], townAWorld[1], 0.05f) ||
-            !Near(anchorA0->world[2], townAWorld[2], 0.05f)) {
-            std::fprintf(stderr, "FAIL: reconstructed World Map town pos (%g,%g,%g) != (%g,%g,%g)\n",
-                         anchorA0->world[0], anchorA0->world[1], anchorA0->world[2],
-                         townAWorld[0], townAWorld[1], townAWorld[2]);
-            return false;
-        }
+        // Sub-slots from WorldMapTownWidget::UpdatePos: icon (dz=0), drop shadow (dz=+0.00219, +4px/-4px),
+        // town name banner (dz=+0.00819, +48px/+22px) — all well past old 0.003f sortZ clustering tolerance!
+        const XMFLOAT4X4 iconElem = makePerspElem(townRootCanvas, 0.0f, 0.0f, 32.0f, 0.0f);
+        const XMFLOAT4X4 shadowElem = makePerspElem(townRootCanvas, 4.0f, -4.0f, 32.0f, 0.002192f);
+        const XMFLOAT4X4 nameElem = makePerspElem(townRootCanvas, 48.0f, 22.0f, 32.0f, 0.008192f);
 
-        XMFLOAT4X4 iconElem{}, nameElem{};
-        XMStoreFloat4x4(&iconElem, XMMatrixIdentity());
-        iconElem._11 = 32.0f;
-        iconElem._22 = 32.0f;
-        iconElem._41 = ax * vp._44 / vp._11;
-        iconElem._42 = ay * vp._44 / vp._22;
-        nameElem = iconElem;
-        nameElem._41 += 0.06f * vp._44 / vp._11;
-        nameElem._42 += 0.04f * vp._44 / vp._22;
-
-        XMFLOAT4X4 outIcon{}, outName{};
+        XMFLOAT4X4 outIcon{}, outShadow{}, outName{};
         if (!BuildKatanaOverheadRayElement(bytes(iconElem), bytes(vp), bytes(h), kTanX, kTanY,
-                adepth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outIcon, 1}), anchorA0) ||
+                adepth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outIcon, 1}), &ownedTown) ||
+            !BuildKatanaOverheadRayElement(bytes(shadowElem), bytes(vp), bytes(h), kTanX, kTanY,
+                adepth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outShadow, 1}), &ownedTown) ||
             !BuildKatanaOverheadRayElement(bytes(nameElem), bytes(vp), bytes(h), kTanX, kTanY,
-                adepth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outName, 1}), anchorA1)) {
-            std::fprintf(stderr, "FAIL: World Map Plan-A billboard failed\n");
+                adepth, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outName, 1}), &ownedTown)) {
+            std::fprintf(stderr, "FAIL: World Map Plan-A owned town billboard failed\n");
             return false;
         }
-        // Check exact 22 deg world-space tilt and zero right.y.
+        // Check exact 22 deg world-space tilt, zero right.y, and exact coplanar relative offsets.
+        const float sx0 = std::hypot(outIcon._11, std::hypot(outIcon._12, outIcon._13));
+        const float sy0 = std::hypot(outIcon._21, std::hypot(outIcon._22, outIcon._23));
         const XMVECTOR rightV = XMVector3Normalize(XMVectorSet(outIcon._11, outIcon._12, outIcon._13, 0.0f));
         const XMVECTOR upV = XMVector3Normalize(XMVectorSet(outIcon._21, outIcon._22, outIcon._23, 0.0f));
         const XMVECTOR normalV = XMVector3Cross(rightV, upV);
@@ -1272,15 +1271,32 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
                          XMVectorGetY(upV), XMVectorGetY(normalV));
             return false;
         }
+        const float pxWorld = sy0 / 32.0f;
+        const XMVECTOR iconPos = XMVectorSet(outIcon._41, outIcon._42, outIcon._43, 0.0f);
+        const XMVECTOR shadowDelta = XMVectorSubtract(XMVectorSet(outShadow._41, outShadow._42, outShadow._43, 0.0f), iconPos);
+        const XMVECTOR nameDelta = XMVectorSubtract(XMVectorSet(outName._41, outName._42, outName._43, 0.0f), iconPos);
+        if (!Near(std::hypot(outShadow._11, std::hypot(outShadow._12, outShadow._13)), sx0, 1.0e-2f) ||
+            !Near(std::hypot(outName._11, std::hypot(outName._12, outName._13)), sx0, 1.0e-2f) ||
+            !Near(XMVectorGetX(XMVector3Dot(shadowDelta, rightV)), 4.0f * pxWorld, 0.25f) ||
+            !Near(XMVectorGetX(XMVector3Dot(shadowDelta, upV)), -4.0f * pxWorld, 0.25f) ||
+            !Near(XMVectorGetX(XMVector3Dot(shadowDelta, normalV)), 0.0f, 0.1f) ||
+            !Near(XMVectorGetX(XMVector3Dot(nameDelta, rightV)), 48.0f * pxWorld, 0.25f) ||
+            !Near(XMVectorGetX(XMVector3Dot(nameDelta, upV)), 22.0f * pxWorld, 0.25f) ||
+            !Near(XMVectorGetX(XMVector3Dot(nameDelta, normalV)), 0.0f, 0.1f)) {
+            std::fprintf(stderr, "FAIL: World Map town sub-slots/shadow split apart\n");
+            return false;
+        }
         // Exact HMD-rotation invariance across wild roll/pitch/yaw!
         if (!hasTownRef) {
             refTownIcon = outIcon;
+            refTownShadow = outShadow;
             refTownName = outName;
             hasTownRef = true;
         } else {
             for (unsigned r : {0u, 1u, 3u}) {
                 for (unsigned c = 0; c < 4; ++c) {
                     if (!Near(outIcon.m[r][c], refTownIcon.m[r][c], 0.1f) ||
+                        !Near(outShadow.m[r][c], refTownShadow.m[r][c], 0.1f) ||
                         !Near(outName.m[r][c], refTownName.m[r][c], 0.1f)) {
                         std::fprintf(stderr, "FAIL: World Map town UI tilted/wobbled with HMD rotation\n");
                         return false;
@@ -1288,6 +1304,28 @@ bool TestPlanAUprightWorldMapAndObjectiveBeacons() {
                 }
             }
         }
+    }
+
+    // 4) Unowned fallback (group == nullptr) must NEVER shrink parts around synthetic
+    //    per-part centers: two adjacent parts at +32px stay exactly 1 icon-width apart!
+    XMFLOAT4X4 hId{};
+    XMStoreFloat4x4(&hId, XMMatrixIdentity());
+    const std::array<float, 3> unownedOrigin{0.0f, 0.0f, -950.0f};
+    const XMFLOAT4X4 partA = makePerspElem(unownedOrigin, 0.0f, 0.0f, 32.0f, 0.0f);
+    const XMFLOAT4X4 partB = makePerspElem(unownedOrigin, 32.0f, 0.0f, 32.0f, 0.005f);
+    XMFLOAT4X4 outA{}, outB{};
+    if (!BuildKatanaOverheadRayElement(bytes(partA), bytes(vp), bytes(hId), kTanX, kTanY,
+            1500.0f, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outA, 1}), nullptr) ||
+        !BuildKatanaOverheadRayElement(bytes(partB), bytes(vp), bytes(hId), kTanX, kTanY,
+            1500.0f, std::as_writable_bytes(std::span<XMFLOAT4X4, 1>{&outB, 1}), nullptr)) {
+        std::fprintf(stderr, "FAIL: unowned fallback ray element failed\n");
+        return false;
+    }
+    const float partWidth = std::hypot(outA._11, std::hypot(outA._12, outA._13));
+    const float partGap = outB._41 - outA._41;
+    if (!Near(partGap, partWidth, 1.0e-2f)) {
+        std::fprintf(stderr, "FAIL: unowned adjacent parts split (%g != width %g)\n", partGap, partWidth);
+        return false;
     }
     return true;
 }

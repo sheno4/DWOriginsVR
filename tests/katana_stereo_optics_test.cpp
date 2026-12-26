@@ -1772,6 +1772,64 @@ bool TestComposite2LimbDarkenningParity() {
     return true;
 }
 
+bool TestStereoLensFlareAspectAndHalo() {
+    auto makeProj = [](float degLeft, float degRight, float degUp, float degDown) {
+        const float l = std::tan(degLeft * kDeg);
+        const float r = std::tan(degRight * kDeg);
+        const float t = std::tan(degUp * kDeg);
+        const float b = std::tan(degDown * kDeg);
+        XMFLOAT4X4 p{};
+        p._11 = 2.0f / (r - l);
+        p._22 = 2.0f / (t - b);
+        p._31 = (r + l) / (r - l);
+        p._32 = (t + b) / (t - b);
+        p._33 = 16.0f / (250000.0f - 16.0f);
+        p._34 = -1.0f;
+        p._43 = (16.0f * 250000.0f) / (250000.0f - 16.0f);
+        std::array<std::byte, 64> bytes{};
+        std::memcpy(bytes.data(), &p, sizeof(p));
+        return bytes;
+    };
+
+    // Portrait asymmetric VR eye (e.g. Left eye: L=-52, R=40, U=48, D=-52).
+    const auto vrLeft = makeProj(-52.0f, 40.0f, 48.0f, -52.0f);
+    const float expectedVrAspect =
+        (std::tan(40.0f * kDeg) - std::tan(-52.0f * kDeg)) /
+        (std::tan(48.0f * kDeg) - std::tan(-52.0f * kDeg));
+    float aspect = 0.0f;
+    if (!ComputeKatanaStereoLensFlareAspect(vrLeft, aspect) || !Near(aspect, expectedVrAspect, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaStereoLensFlareAspect mismatch (%g vs %g)\n",
+                     aspect, expectedVrAspect);
+        return false;
+    }
+
+    // Invalid/zero projection must fail cleanly without modifying outAspect.
+    std::array<std::byte, 64> badProj{};
+    float preserved = 1.7777f;
+    if (ComputeKatanaStereoLensFlareAspect(badProj, preserved) || preserved != 1.7777f) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaStereoLensFlareAspect accepted invalid projection\n");
+        return false;
+    }
+
+    // NeutralizeKatanaStereoLensHalo zeroes active LensHaloInfo0 and ignores already-zero / invalid inputs.
+    std::array<float, 4> halo{0.35f, 1.2f, 0.8f, 0.05f};
+    if (!NeutralizeKatanaStereoLensHalo(vrLeft, halo) ||
+        halo[0] != 0.0f || halo[1] != 0.0f || halo[2] != 0.0f || halo[3] != 0.0f) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo did not zero active halo\n");
+        return false;
+    }
+    if (NeutralizeKatanaStereoLensHalo(vrLeft, halo)) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo returned true on already-zero halo\n");
+        return false;
+    }
+    halo = {0.2f, 0.4f, 0.6f, 0.8f};
+    if (NeutralizeKatanaStereoLensHalo(badProj, halo) || halo[0] != 0.2f) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo mutated halo on invalid projection\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1797,6 +1855,7 @@ int main() {
     if (!TestStabilizeKatanaShadowCamera()) { std::fprintf(stderr, "FAIL: TestStabilizeKatanaShadowCamera\n"); return 1; }
     if (!TestPreservedProjectionOldEffectMaxTan()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionOldEffectMaxTan\n"); return 1; }
     if (!TestComposite2LimbDarkenningParity()) { std::fprintf(stderr, "FAIL: TestComposite2LimbDarkenningParity\n"); return 1; }
+    if (!TestStereoLensFlareAspectAndHalo()) { std::fprintf(stderr, "FAIL: TestStereoLensFlareAspectAndHalo\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

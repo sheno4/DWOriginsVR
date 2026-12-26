@@ -59,64 +59,6 @@ float ComputeKatanaPlanAOverheadTiltRad(float elevationRad) noexcept {
     return kMaxTiltRad * smooth;
 }
 
-const KatanaOverheadAnchor* KatanaUnownedSortZAnchorCache::ResolveOrCreate(
-    float sortZ, float ndcX, float ndcY, float depth,
-    std::span<const std::byte, 64> headToWorldBytes, float tanX, float tanY) noexcept {
-    if (!std::isfinite(sortZ) || !std::isfinite(ndcX) || !std::isfinite(ndcY) ||
-        !std::isfinite(depth) || depth <= 0.0f ||
-        !std::isfinite(tanX) || tanX <= 0.0f || !std::isfinite(tanY) || tanY <= 0.0f) {
-        return nullptr;
-    }
-    std::size_t bestIndex = kCapacity;
-    float bestDistSq = 1.0e30f;
-    for (std::size_t i = 0; i < count_; ++i) {
-        const auto& entry = entries_[i];
-        if (!entry.sortZ || std::fabs(*entry.sortZ - sortZ) > kSortZTolerance) {
-            continue;
-        }
-        const float dx = ndcX - entry.x;
-        const float dy = ndcY - entry.y;
-        if (std::fabs(dx) > kMaxNdcDeltaX || std::fabs(dy) > kMaxNdcDeltaY) {
-            continue;
-        }
-        const float distSq = dx * dx + dy * dy;
-        if (distSq < bestDistSq) {
-            bestDistSq = distSq;
-            bestIndex = i;
-        }
-    }
-    if (bestIndex < count_) {
-        return &entries_[bestIndex];
-    }
-    if (count_ >= kCapacity) {
-        return nullptr;
-    }
-    XMFLOAT4X4 h{};
-    std::memcpy(&h, headToWorldBytes.data(), sizeof(h));
-    const XMMATRIX head = XMLoadFloat4x4(&h);
-    if (!IsRigid(h, head)) {
-        return nullptr;
-    }
-    // Reconstruct the exact 3D world point that projected to (ndcX, ndcY) at
-    // forward depth under the head-tracked W2S camera:
-    //   P_world = headPos + depth * (ndcX*tanX*headRight + ndcY*tanY*headUp - headBack).
-    const XMVECTOR rayOffset = XMVectorAdd(
-        XMVectorAdd(XMVectorScale(head.r[0], ndcX * tanX * depth),
-                    XMVectorScale(head.r[1], ndcY * tanY * depth)),
-        XMVectorScale(head.r[2], -depth));
-    const XMVECTOR worldVec = XMVectorAdd(head.r[3], rayOffset);
-    XMFLOAT3 worldF{};
-    XMStoreFloat3(&worldF, worldVec);
-    if (!std::isfinite(worldF.x) || !std::isfinite(worldF.y) || !std::isfinite(worldF.z)) {
-        return nullptr;
-    }
-    auto& slot = entries_[count_++];
-    slot = KatanaOverheadAnchor{
-        ndcX, ndcY, depth, sortZ, {worldF.x, worldF.y, worldF.z}, false, false, {},
-    };
-    return &slot;
-}
-
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<const std::byte, 64> anchorViewBytes,
                                     std::span<const std::byte, 64> headToWorldBytes,

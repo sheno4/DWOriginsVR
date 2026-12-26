@@ -2,7 +2,7 @@
 
 `DWOriginsVR` 是面向《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）的 Windows x64 **原生同帧双眼 OpenXR VR Mod**。
 
-该项目完全基于对光荣特库摩自研 **Katana Engine（Direct3D 12）** 可执行文件 `DWORIGINS.exe` 的深度二进制逆向工程实现——不依赖 UEVR 等外部通用注入框架，而是通过 322 处经静态反汇编校验的二进制挂接点，直接扩展引擎原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层（`XR_KHR_composition_layer_depth`）与原生 4:3 圆柱 HUD 合成层（`XR_KHR_composition_layer_cylinder`）、6DoF 头部自由观察、全链路头显视锥单位剔除、太阳定向光 CSM 阴影共享与世界空间静态阴影缓存、天空预计算与水面 GPU FFT 只读共享、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
+该项目完全基于对光荣特库摩自研 **Katana Engine（Direct3D 12）** 可执行文件 `DWORIGINS.exe` 的深度二进制逆向工程实现——不依赖 UEVR 等外部通用注入框架，而是通过 325 处经静态反汇编校验的二进制挂接点，直接扩展引擎原生双视图渲染管线，实现同一帧内的真实立体双目渲染、OpenXR 深度层（`XR_KHR_composition_layer_depth`）与原生 4:3 圆柱 HUD 合成层（`XR_KHR_composition_layer_cylinder`）、6DoF 头部自由观察、全链路头显视锥单位剔除、太阳定向光 CSM 阴影共享与世界空间静态阴影缓存、天空预计算与水面 GPU FFT 只读共享、双目 DLSS 立体超分、3D 世界空间单位头顶 UI 以及 4:3 弧面悬浮透明 HUD。
 
 > **核心定位与交互方式**
 > - 保持原版第三人称跟随视角 + **6DoF 头部自由观察**（头显平移与旋转直接驱动左右眼相机、全场景与全单位视野剔除）。
@@ -35,7 +35,7 @@
 flowchart TD
     A["InitializeASI (src/mod.cpp)"] --> B["Build SHA-256 校验 (game_build.cpp) + 启动模式判定 (vr_launch_mode.cpp)"]
     B -->|未激活 VR / 非目标构建| Z["直接返回（平面游玩零 Hook / 零开销）"]
-    B -->|激活 VR| C["安装 322 处校验挂接点（MinHook / SafetyHook）"]
+    B -->|激活 VR| C["安装 325 处校验挂接点（MinHook / SafetyHook）"]
     C --> D["DXGI 与 Present 队列接管<br/>dxgi_hooks.cpp / katana_present_source.cpp"]
     D --> E["OpenXR 会话、推荐单眼分辨率与帧同步<br/>xr_session.cpp / katana_xr_resolution.cpp / native_stereo_session.cpp"]
     E --> F["预测显示时刻采样 6DoF 位姿与双目非对称视锥"]
@@ -128,7 +128,7 @@ DWOriginsVR/
 ├── docs/                                # 逆向分析与项目文档
 │   ├── project-overview.md              # 本文档：完整架构、子系统、构建、测试与维护手册
 │   ├── maintenance-guide.md             # 维护与故障排查指南：模块边界、故障定位表、已知边界与发版流程
-│   ├── reverse-engineering-catalog.md   # 322 处完整 Hook RVA 附录、引擎内存布局、单位剔除与版本迁移手册
+│   ├── reverse-engineering-catalog.md   # 325 处完整 Hook RVA 附录、引擎内存布局、单位剔除与版本迁移手册
 │   ├── katana-camera.md                 # 游戏相机结构体偏移、矩阵约定与资产解包分析
 │   ├── katana-render-pipeline.md        # Katana 原版渲染管线深度逆向记录
 │   ├── katana-sky-overhead.md           # 双眼天空、体积云、3D 头顶 UI 与日志字段手册
@@ -206,7 +206,7 @@ DWOriginsVR/
 │   ├── katana_eye_adaptation_parity_test.cpp # EA2 2x1 UAV、右眼安全清屏、4KCB 与 LensSimulate 重置单测
 │   └── katana_asymmetric_probe_test.cpp # 原生非对称投影/视锥/探针离线回归测试
 └── tools/                               # 离线二进制逆向、静态审计与发版打包工具
-    ├── audit_stereo_hooks.py            # 322 处 Hook 签名、重叠与内部分支静态审计门禁
+    ├── audit_stereo_hooks.py            # 325 处 Hook 签名、重叠与内部分支静态审计门禁
     ├── sync_re_catalog.py               # 逆向知识库自动同步、一致性校验与 RVA/症状秒级查询工具
     ├── package_release.py               # 生成直接分发的 dist/<ver>/DWOriginsVR-<ver>.zip
     ├── native_view_pe.py                # PE 解析与代码引用扫描
@@ -243,7 +243,7 @@ cmake --build build/native-stereo
 ### 5.3 全套静态审计与离线单元测试
 
 ```powershell
-# 1. 静态校验全部 322 处二进制 Hook（签名、间距、内部分支）并核验逆向知识库同步
+# 1. 静态校验全部 325 处二进制 Hook（签名、间距、内部分支）并核验逆向知识库同步
 python tools/audit_stereo_hooks.py `
   "<游戏目录>\DWORIGINS.exe" `
   "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
@@ -303,7 +303,7 @@ python tools/package_release.py --version 1.0.0 `
 3. **实机验证原则**：离线单元测试与日志只能证明代码路径和数值自洽，最终画面表现必须以头显实机游玩为准。
 4. **完整文档索引**：
    - [维护与故障排查指南](maintenance-guide.md)
-   - [逆向知识库与 322 处 Hook 全景清单](reverse-engineering-catalog.md)
+   - [逆向知识库与 325 处 Hook 全景清单](reverse-engineering-catalog.md)
    - [双目 DLSS 与关升频 UI 对齐](stereo-dlss-21711288.md)
    - [游戏相机静态分析](katana-camera.md)
    - [Katana 原版渲染管线逆向记录](katana-render-pipeline.md)

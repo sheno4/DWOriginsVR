@@ -215,6 +215,18 @@ bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> 
 bool NeutralizeKatanaStereoLimbDarkenningWeight(std::span<const std::byte> projection,
                                                 float& inOutWeight) noexcept;
 
+// Computes the exact angular screen width/height aspect ratio (P._22 / P._11)
+// from an active VR eye projection for plLensFlare cbFlare2[2].xy (0x2893D53),
+// keeping sun-centered DrawStarBurstPS diffraction rays circular on portrait VR eyes.
+bool ComputeKatanaStereoLensFlareAspect(std::span<const std::byte> projection,
+                                        float& outAspect) noexcept;
+
+// Zeroes plLensFlare cbFlare2[3] (LensHaloInfo0 at [rcx+0x30..0x3C]) in stereo VR
+// so screen-center circular lens halos cannot split into misaligned L/R double rings
+// under asymmetric VR projection.
+bool NeutralizeKatanaStereoLensHalo(std::span<const std::byte> projection,
+                                    std::span<float, 4> inOutHaloInfo) noexcept;
+
 // Remaps Composite2's VerticalLimbDarkenningTopInfo/BottomInfo (cb2[25..26],
 // [rbx+0x190..+0x1AF]) from asymmetric eye vertical UV space into symmetric
 // bounding-frustum vertical angle space so top/bottom gradients evaluate at

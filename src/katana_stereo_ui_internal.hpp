@@ -173,6 +173,8 @@ bool SyncSslGpuViewProj(std::uintptr_t sslCtx, std::span<const std::byte, 64> de
 std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> outMarkers,
                                     std::span<UnitLayouts> outLayouts, const void* scene) noexcept;
 bool IsOwnerBoundSource(std::uintptr_t sourceRva) noexcept;
+void CommitPendingOwnerAtSetRootPos(std::uintptr_t owner, std::uint32_t slot,
+                                    std::uintptr_t bindRsp, std::uintptr_t setRootPosCallerRva) noexcept;
 
 bool IsPlausibleUserPtr(std::uintptr_t ptr) noexcept;
 bool TryReadPtr(std::uintptr_t address, std::uintptr_t& out) noexcept;

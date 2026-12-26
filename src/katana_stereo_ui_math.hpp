@@ -136,30 +136,6 @@ KatanaOverheadPlacement ResolveKatanaOverheadDepth(std::span<const KatanaOverhea
                                                    float x, float y, float sortZ, float fallback,
                                                    const KatanaUiDepthMap& map = {}) noexcept;
 
-// Per-frame synthetic world-anchor cache for unowned #328 elements whose true
-// forward depth was decoded from SSL sortZ (e.g. World Map town/unit icons and
-// unowned battlefield objective beacons). Reconstructs the exact world position
-// from (x, y, depth, headToWorld, tanX, tanY) and shares one anchor per
-// (sortZ, spatial cluster) across all sub-parts and across both VR eyes so every
-// icon, label, and beacon renders with rock-steady Plan-A world-locked axes.
-class KatanaUnownedSortZAnchorCache {
-public:
-    static constexpr std::size_t kCapacity = 128;
-    static constexpr float kSortZTolerance = 0.003f;
-    static constexpr float kMaxNdcDeltaX = 0.14f;
-    static constexpr float kMaxNdcDeltaY = 0.20f;
-
-    void Clear() noexcept { count_ = 0; }
-    std::size_t Count() const noexcept { return count_; }
-    const KatanaOverheadAnchor* ResolveOrCreate(float sortZ, float ndcX, float ndcY, float depth,
-                                                std::span<const std::byte, 64> headToWorldBytes,
-                                                float tanX, float tanY) noexcept;
-
-private:
-    std::array<KatanaOverheadAnchor, kCapacity> entries_{};
-    std::size_t count_{};
-};
-
 // Project the complete native element through one layout plane. Unowned
 // parts retain the native NDC of every vertex, independent of draw order.
 bool BuildKatanaOverheadRayElement(std::span<const std::byte, 64> elem,

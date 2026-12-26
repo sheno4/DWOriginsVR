@@ -18,6 +18,7 @@ namespace {
 
 using namespace ui_detail;
 
+constexpr std::size_t kWorldMapTownUpdatePosRva = 0x15e6270;
 constexpr std::size_t kUnitApplyScreenPosRva = 0x17e8980;
 constexpr std::size_t kWorldToScreenRva = 0x184fdf0;
 
@@ -40,6 +41,21 @@ constexpr std::uintptr_t kMiscACall1RetRva = 0x128b8c6;
 constexpr std::uintptr_t kMiscACall2RetRva = 0x128d67d;
 constexpr std::uintptr_t kMiscBCall1RetRva = 0x15f1e4d;
 
+// Remaining MiscA (0x128e020) and MiscB (0x17c5090) widget-positioning callers
+// that forward into SetRootPos (0x17e3890) -> BindUnitLayout (0x11cd2f0).
+constexpr std::uintptr_t kMiscASetRootCall1RetRva = 0x1289615;
+constexpr std::uintptr_t kMiscASetRootCall2RetRva = 0x1289761;
+constexpr std::uintptr_t kMiscASetRootCall3RetRva = 0x1289d5b;
+constexpr std::uintptr_t kMiscASetRootCall4RetRva = 0x128adfa;
+constexpr std::uintptr_t kMiscBSetRootCall1RetRva = 0x1605e96;
+constexpr std::uintptr_t kMiscBSetRootCall2RetRva = 0x1608e72;
+constexpr std::uintptr_t kMiscBSetRootCall3RetRva = 0x1609382;
+
+constexpr std::uintptr_t kHelper1282c90SetRootRetRva = 0x1282d00;
+constexpr std::uintptr_t kHelper1286350SetRootRetRva = 0x12863cc;
+constexpr std::uintptr_t kHelper15cf2d0SetRootRetRva = 0x15cf358;
+constexpr std::uintptr_t kSetRootPosWrapRetRva = 0x17e3869;
+
 
 struct UnitProjection {
     KatanaCameraBasis camera{};
@@ -54,8 +70,19 @@ struct PendingOwnerMarker {
     std::uintptr_t callerReturn{};
     std::uintptr_t callerStack{};
     bool active{};
+    bool viaSetRootPos{};
+    std::uint8_t commits{};
 };
 thread_local PendingOwnerMarker pendingOwner{};
+
+struct OverheadHeadVpCache {
+    std::uintptr_t scene{};
+    std::array<std::byte, 64> viewProj{};
+    ULONGLONG tickMs{};
+    bool valid{};
+};
+SRWLOCK headVpLock = SRWLOCK_INIT;
+OverheadHeadVpCache cachedHeadVp{};
 
 
 
@@ -63,7 +90,50 @@ ULONGLONG MarkerTtlMs(const OverheadMarker& marker) noexcept {
     return marker.owner != 0u ? kOverheadOwnedMarkerTtlMs : kOverheadAnonMarkerTtlMs;
 }
 
+bool IsSetRootPosPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    if (sourceRva == kW2sMiscAnchorAReturnRva) {
+        return callerRva == kMiscASetRootCall1RetRva || callerRva == kMiscASetRootCall2RetRva ||
+               callerRva == kMiscASetRootCall3RetRva || callerRva == kMiscASetRootCall4RetRva;
+    }
+    if (sourceRva == kW2sMiscAnchorBReturnRva) {
+        return callerRva == kMiscBSetRootCall1RetRva || callerRva == kMiscBSetRootCall2RetRva ||
+               callerRva == kMiscBSetRootCall3RetRva;
+    }
+    return false;
+}
+
+bool MatchesSetRootPosHelperRet(std::uintptr_t pendingCallerRva, std::uintptr_t setRootPosCallerRva) noexcept {
+    switch (pendingCallerRva) {
+        case kMiscASetRootCall1RetRva:
+        case kMiscBSetRootCall1RetRva:
+            return setRootPosCallerRva == kHelper1282c90SetRootRetRva;
+        case kMiscASetRootCall2RetRva:
+            return setRootPosCallerRva == kHelper1286350SetRootRetRva;
+        case kMiscASetRootCall3RetRva:
+            return setRootPosCallerRva == kHelper1282c90SetRootRetRva ||
+                   setRootPosCallerRva == kHelper1286350SetRootRetRva;
+        case kMiscASetRootCall4RetRva:
+            return setRootPosCallerRva == kSetRootPosWrapRetRva;
+        case kMiscBSetRootCall2RetRva:
+        case kMiscBSetRootCall3RetRva:
+            return setRootPosCallerRva == kHelper15cf2d0SetRootRetRva;
+        default:
+            return false;
+    }
+}
+
+std::uint8_t MaxSetRootPosCommits(std::uintptr_t pendingCallerRva) noexcept {
+    // 0x1605e96 positions two sibling widgets ([rbx+0x88] and [rbx+0x90]) from one
+    // MiscB projection, and 0x1289d5b can dispatch to both 0x1282c90 and 0x1286350.
+    return (pendingCallerRva == kMiscBSetRootCall1RetRva || pendingCallerRva == kMiscASetRootCall3RetRva)
+               ? std::uint8_t{2}
+               : std::uint8_t{1};
+}
+
 bool IsVerifiedPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    if (IsSetRootPosPendingOwnerCaller(sourceRva, callerRva)) {
+        return true;
+    }
     if (sourceRva == kW2sOverworldMapReturnRva) {
         return callerRva == kOverworldMapCall1RetRva || callerRva == kOverworldMapCall2RetRva;
     }
@@ -269,7 +339,8 @@ void FinishMiscProjection(SafetyHookContext& ctx) noexcept {
     if (!std::isfinite(z)) return;
     marker->sortZ = z;
     if (IsVerifiedPendingOwnerCaller(marker->source, callerRva)) {
-        pendingOwner = {*marker, callerRva, callerRsp, true};
+        const bool viaSetRootPos = IsSetRootPosPendingOwnerCaller(marker->source, callerRva);
+        pendingOwner = {*marker, callerRva, callerRsp, true, viaSetRootPos, 0u};
     } else {
         RecordOverheadMarker(*marker);
     }
@@ -277,7 +348,7 @@ void FinishMiscProjection(SafetyHookContext& ctx) noexcept {
 
 template <std::uintptr_t ExpectedCallerRet>
 void CommitPendingOwnerMarker(SafetyHookContext& ctx) noexcept {
-    if (!pendingOwner.active) return;
+    if (!pendingOwner.active || pendingOwner.viaSetRootPos) return;
     const bool matched =
         pendingOwner.callerReturn == ExpectedCallerRet &&
         pendingOwner.callerStack == ctx.rsp &&
@@ -286,6 +357,64 @@ void CommitPendingOwnerMarker(SafetyHookContext& ctx) noexcept {
     pendingOwner = {};
     if (!matched) return;
     marker.owner = ctx.rcx;
+    RecordOverheadMarker(marker);
+}
+
+void RecordWorldMapTownMarker(SafetyHookContext& ctx) noexcept {
+    // 0x15e6270 (WorldMapTownWidget::UpdatePos): RCX = WorldMapTownWidget* (owner),
+    // RDX = TownData* ([+0x10..+0x18] = worldPos, [+0x20] = heightOffset, [+0x38] = sortZ).
+    // [RCX + 0x4a9] != 0 gates #328 depth-tested world icons (0 == #334 2D HUD).
+    // Immediately at 0x15e633d Katana calls SetRootPos(slot=0) -> BindUnitLayout,
+    // binding the entire widget Layout* (root + all sub-slots 0x21..0x33, icons, text,
+    // and drop shadows) to this single exact 3D world anchor.
+    if (!ready.load(std::memory_order_acquire) || !ctx.rcx || !ctx.rdx) {
+        return;
+    }
+    std::uint8_t depthTested = 0u;
+    if (!TryReadU8(ctx.rcx + 0x4a9, depthTested) || depthTested == 0u) {
+        return;
+    }
+    std::array<float, 3> worldPos{};
+    float yOffset = 0.0f;
+    if (!TryReadFloat3(ctx.rdx + 0x10, worldPos) ||
+        !TryReadFloat(ctx.rdx + 0x20, yOffset) || !std::isfinite(yOffset)) {
+        return;
+    }
+    worldPos[1] += yOffset;
+    if (!std::isfinite(worldPos[1])) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    std::uintptr_t scene{};
+    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene) || !scene) {
+        return;
+    }
+    std::array<std::byte, 64> headVp{};
+    const auto now = GetTickCount64();
+    AcquireSRWLockShared(&headVpLock);
+    const bool validVp = cachedHeadVp.valid && cachedHeadVp.scene == scene &&
+                         now - cachedHeadVp.tickMs <= kOverheadOwnedMarkerTtlMs;
+    if (validVp) {
+        headVp = cachedHeadVp.viewProj;
+    }
+    ReleaseSRWLockShared(&headVpLock);
+    if (!validVp) {
+        return;
+    }
+    float ndcX{};
+    float ndcY{};
+    if (!ProjectKatanaWorldToNdc(worldPos, headVp, ndcX, ndcY) ||
+        std::fabs(ndcX) > 4.0f || std::fabs(ndcY) > 4.0f) {
+        return;
+    }
+    OverheadMarker marker{worldPos, ndcX, ndcY, now, kW2sMiscAnchorBReturnRva, ctx.rcx, scene};
+    float sortZ = 0.0f;
+    if (TryReadFloat(ctx.rdx + 0x38, sortZ)) {
+        if (const auto clamped = ClampKatanaUiSortZ(sortZ)) {
+            marker.sortZ = *clamped;
+        }
+    }
     RecordOverheadMarker(marker);
 }
 
@@ -388,6 +517,15 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     std::array<float, 3> worldPos{};
     std::memcpy(worldPos.data(), reinterpret_cast<const void*>(ctx.r9), sizeof(worldPos));
     const std::span<const std::byte, 64> headVp{headW2sCam.data() + 0x100, 64};
+    const auto now = GetTickCount64();
+    if (scene) {
+        AcquireSRWLockExclusive(&headVpLock);
+        cachedHeadVp.scene = scene;
+        std::memcpy(cachedHeadVp.viewProj.data(), headVp.data(), headVp.size());
+        cachedHeadVp.tickMs = now;
+        cachedHeadVp.valid = true;
+        ReleaseSRWLockExclusive(&headVpLock);
+    }
     float ndcX{};
     float ndcY{};
     const bool pendingOwned = IsVerifiedPendingOwnerCaller(returnRva, callerRva);
@@ -396,11 +534,11 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     if (ProjectKatanaWorldToNdc(worldPos, headVp, ndcX, ndcY) &&
         std::fabs(ndcX) <= ndcLimit && std::fabs(ndcY) <= ndcLimit) {
         const std::uintptr_t markerOwner = isUnit ? ctx.rsi : isOverworld ? ctx.rbp : 0u;
-        OverheadMarker marker{worldPos, ndcX, ndcY, GetTickCount64(), returnRva, markerOwner, scene};
+        OverheadMarker marker{worldPos, ndcX, ndcY, now, returnRva, markerOwner, scene};
         if (isUnit || isOverworld || isMiscA || isMiscB) {
             unit.marker = marker;
         } else if (isOverworldMap && pendingOwned) {
-            pendingOwner = {marker, callerRva, callerRsp, true};
+            pendingOwner = {marker, callerRva, callerRsp, true, false, 0u};
         } else {
             RecordOverheadMarker(marker);
         }
@@ -424,12 +562,17 @@ constexpr std::uint8_t kOverworldMapCommitBytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xd8, 
 constexpr std::uint8_t kMiscACommit1Bytes[]{0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x0f, 0x28, 0xde, 0xf3, 0x0f, 0x5c};
 constexpr std::uint8_t kMiscACommit2Bytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xcb, 0xf3, 0x0f, 0x11, 0x7c, 0x24, 0x20, 0xf3};
 constexpr std::uint8_t kMiscBCommit1Bytes[]{0x33, 0xd2, 0xf3, 0x0f, 0x59, 0xc5, 0xf3, 0x0f, 0x5c, 0xc7, 0xf3, 0x0f};
+constexpr std::uint8_t kWorldMapTownUpdateBytes[]{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xec, 0x50, 0x48, 0x8b, 0x41, 0x60, 0x48, 0x8b,
+};
 constexpr std::uint8_t kUnitApplyScreenPosBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xec, 0x40, 0x48, 0x83, 0xb9, 0x10, 0x02, 0x00,
 };
 
 constexpr std::array kStereoUiOverheadSites{
+    Site{kWorldMapTownUpdatePosRva, kWorldMapTownUpdateBytes, &RecordWorldMapTownMarker},
     Site{kUnitApplyScreenPosRva, kUnitApplyScreenPosBytes, &ForceUnitUiWorldSpace},
     Site{0x17e8914, kUnitDoneBytes, &FinishUnitProjection},
     Site{0x10b3747, kOverworldDoneBytes, &FinishOverworldProjection},
@@ -452,6 +595,27 @@ bool IsOwnerBoundSource(std::uintptr_t sourceRva) noexcept {
     return sourceRva == kW2sUnitAnchorReturnRva || sourceRva == kW2sOverworldReturnRva ||
            sourceRva == kW2sOverworldMapReturnRva || sourceRva == kW2sMiscAnchorAReturnRva ||
            sourceRva == kW2sMiscAnchorBReturnRva;
+}
+
+void CommitPendingOwnerAtSetRootPos(std::uintptr_t owner, std::uint32_t slot,
+                                    std::uintptr_t bindRsp, std::uintptr_t setRootPosCallerRva) noexcept {
+    if (!pendingOwner.active || !pendingOwner.viaSetRootPos) {
+        return;
+    }
+    if (bindRsp >= pendingOwner.callerStack) {
+        pendingOwner = {};
+        return;
+    }
+    if (slot != 0u || !owner || (pendingOwner.callerStack - bindRsp) > 0x300u ||
+        !MatchesSetRootPosHelperRet(pendingOwner.callerReturn, setRootPosCallerRva)) {
+        return;
+    }
+    auto marker = pendingOwner.marker;
+    marker.owner = owner;
+    RecordOverheadMarker(marker);
+    if (++pendingOwner.commits >= MaxSetRootPosCommits(pendingOwner.callerReturn)) {
+        pendingOwner = {};
+    }
 }
 
 std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> outMarkers,

@@ -74,7 +74,8 @@ enum class AsymHookId : std::uint8_t {
     RadialBlurCenter = 27,
     OldEffectFrustum = 28,
     LimbDarkenning = 29,
-    Count = 30,
+    LensFlare2 = 30,
+    Count = 31,
 };
 
 inline constexpr const char* AsymHookName(AsymHookId id) noexcept {
@@ -109,6 +110,7 @@ inline constexpr const char* AsymHookName(AsymHookId id) noexcept {
     case AsymHookId::RadialBlurCenter: return "RadialBlurCenter(4 sites)";
     case AsymHookId::OldEffectFrustum: return "OldEffectFrustum(24166f1)";
     case AsymHookId::LimbDarkenning: return "LimbDarkenning(28a675a/b4e)";
+    case AsymHookId::LensFlare2: return "LensFlare2(28948c1/3d53)";
     default: return "Unknown";
     }
 }

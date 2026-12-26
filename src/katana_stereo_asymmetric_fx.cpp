@@ -24,6 +24,8 @@ std::atomic<bool> loggedStaticNature264{};
 std::atomic<bool> loggedRadialBlurCenter{};
 std::atomic<bool> loggedRadialLimbDarkenning{};
 std::atomic<bool> loggedVerticalLimbDarkenning{};
+std::atomic<bool> loggedLensFlareGhosts{};
+std::atomic<bool> loggedLensFlareCb{};
 
 void LogOnce(std::atomic<bool>& flag, const char* message) noexcept {
     if (!flag.exchange(true, std::memory_order_acq_rel)) {
@@ -566,7 +568,67 @@ void FixHdrVRadialBlurCenter(SafetyHookContext& ctx) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Build 21711288 byte signatures (33 audited sites)
+// Category 8: plLensFlare (LensFlare2) binocular halo & starburst parity
+// ---------------------------------------------------------------------------
+
+void SuppressStereoLensFlareGhosts(SafetyHookContext& ctx) noexcept {
+    // 0x28948C1 (plLensFlare::vt[2]): DrawStarBurst* (0x20/0x100) has already been
+    // OR'd into [rcx+0x100], and r9d == GhostSpriteNum gates ScatterLensGhostFromFunc*
+    // (0x40/0x200) and ScatterLensGhostFromImage* (0x80/0x400), which place ghosts and
+    // circular lens halos across hardcoded screen center (0, 0) instead of each eye's
+    // asymmetric optical axis (-P._31, -P._32), causing 16-32 deg binocular double rings.
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!ActiveStereoEyeProjection(work)) {
+        return;
+    }
+    const bool hadGhosts = (ctx.r9 & 0xffffffffu) != 0u;
+    if (hadGhosts) {
+        ctx.r9 = 0;
+        LogOnce(loggedLensFlareGhosts,
+                "Katana suppressed screen-center LensFlare2 ghosts/halos for stereo VR while keeping sun-centered starburst.");
+    }
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::LensFlare2, hadGhosts, !hadGhosts);
+}
+
+void FixStereoLensFlareCb(SafetyHookContext& ctx) noexcept {
+    // 0x2893D53 (plLensFlare::UpdateCB): rcx = cbFlare2, xmm4.f32[0] = FlareScreenWhAspect
+    // (about to write [rcx+0x20] = aspect and [rcx+0x24] = 1/aspect), and [rcx+0x30..0x3C]
+    // holds LensHaloInfo0 (just written at 0x2893CD8..0x2893CF0).
+    // Update FlareScreenWhAspect to the active VR eye's exact angular aspect ratio so
+    // DrawStarBurstPS diffraction rays stay circular on portrait VR eyes, and zero
+    // LensHaloInfo0 as belt-and-suspenders protection against screen-center halo rings.
+    const auto& work = recording;
+    if (!ready.load(std::memory_order_acquire) || !ctx.rcx) {
+        return;
+    }
+    const auto* projection = ActiveStereoEyeProjection(work);
+    if (!projection) {
+        return;
+    }
+    bool applied = false;
+    float eyeAspect = 0.0f;
+    if (ComputeKatanaStereoLensFlareAspect({projection, 64}, eyeAspect)) {
+        ctx.xmm4.f32[0] = eyeAspect;
+        applied = true;
+    }
+    std::array<float, 4> haloInfo{};
+    std::memcpy(haloInfo.data(), reinterpret_cast<const void*>(ctx.rcx + 0x30), sizeof(haloInfo));
+    if (NeutralizeKatanaStereoLensHalo({projection, 64}, haloInfo)) {
+        std::memcpy(reinterpret_cast<void*>(ctx.rcx + 0x30), haloInfo.data(), sizeof(haloInfo));
+        applied = true;
+    }
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::LensFlare2, applied, !applied);
+    if (applied) {
+        LogOnce(loggedLensFlareCb,
+                "Katana updated LensFlare2 cbFlare2 eye aspect and neutralized stereo LensHaloInfo0.");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Build 21711288 byte signatures (35 audited sites)
 // ---------------------------------------------------------------------------
 
 constexpr std::uint8_t kSsaoRadiusScaleBytes[]{
@@ -668,6 +730,12 @@ constexpr std::uint8_t kApplyVRadialBlurBytes[]{
 constexpr std::uint8_t kHdrVRadialBlurBytes[]{
     0xf3, 0x0f, 0x11, 0x44, 0x24, 0x68, 0xf3, 0x44, 0x0f, 0x11, 0x54, 0x24, 0x6c, 0xe8, 0xb5, 0x5f,
 };
+constexpr std::uint8_t kLensFlareGhostGateBytes[]{
+    0x45, 0x85, 0xc9, 0x74, 0x2d, 0x83, 0x7b, 0x10, 0x00, 0x75, 0x0d, 0xb8, 0x40, 0x00, 0x00, 0x00,
+};
+constexpr std::uint8_t kLensFlareCbAspectBytes[]{
+    0xf3, 0x0f, 0x11, 0x61, 0x20, 0xf3, 0x44, 0x0f, 0x11, 0x49, 0x28, 0xf3, 0x0f, 0x11, 0x79, 0x2c,
+};
 
 constexpr std::array kAsymmetricFxSites{
     Site{0x236ece7, kSsaoRadiusScaleBytes, &FixSsaoRadiusScale},
@@ -703,6 +771,8 @@ constexpr std::array kAsymmetricFxSites{
     Site{0x289f864, kLegacyRadialBlurBytes, &FixLegacyRadialBlurCenter},
     Site{0x1e8c62a, kApplyVRadialBlurBytes, &FixApplyVRadialBlurCenter},
     Site{0x1cb2229, kHdrVRadialBlurBytes, &FixHdrVRadialBlurCenter},
+    Site{0x28948c1, kLensFlareGhostGateBytes, &SuppressStereoLensFlareGhosts},
+    Site{0x2893d53, kLensFlareCbAspectBytes, &FixStereoLensFlareCb},
 };
 
 }  // namespace

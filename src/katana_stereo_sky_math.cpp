@@ -678,6 +678,50 @@ bool NeutralizeKatanaStereoLimbDarkenningWeight(std::span<const std::byte> proje
     return true;
 }
 
+bool ComputeKatanaStereoLensFlareAspect(std::span<const std::byte> projection,
+                                        float& outAspect) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    const float aspect = p._22 / p._11;
+    if (!std::isfinite(aspect) || aspect < 0.25f || aspect > 4.0f) {
+        return false;
+    }
+    outAspect = aspect;
+    return true;
+}
+
+bool NeutralizeKatanaStereoLensHalo(std::span<const std::byte> projection,
+                                    std::span<float, 4> inOutHaloInfo) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    bool anyNonZero = false;
+    for (float v : inOutHaloInfo) {
+        if (!std::isfinite(v) || v != 0.0f) {
+            anyNonZero = true;
+            break;
+        }
+    }
+    if (!anyNonZero) {
+        return false;
+    }
+    for (float& v : inOutHaloInfo) {
+        v = 0.0f;
+    }
+    return true;
+}
+
 bool RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
     std::span<const std::byte> projection,
     float vOffset, float vScale,

@@ -43,8 +43,6 @@ constexpr std::uintptr_t kSslRenderRootReturnRva = 0x27f2ea7;
 constexpr std::uintptr_t kSslDrawListReturnRva = 0x27f3b6f;
 constexpr std::uintptr_t kSslSubPopReturnRva = 0x27f5fb1;
 
-thread_local std::unique_ptr<KatanaUnownedSortZAnchorCache> tlUnownedSortZGroups;
-
 
 void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
     uiPass = {};
@@ -107,8 +105,6 @@ void EnterStaticScreenLayout(SafetyHookContext& ctx) noexcept {
         else tlLayoutTable->Clear();
         if (!tlPacketAnchorCache) tlPacketAnchorCache.reset(new (std::nothrow) PacketAnchorFrameCache<KatanaOverheadAnchor>{});
         else tlPacketAnchorCache->Clear();
-        if (!tlUnownedSortZGroups) tlUnownedSortZGroups.reset(new (std::nothrow) KatanaUnownedSortZAnchorCache{});
-        else tlUnownedSortZGroups->Clear();
         tlFrameSnapshotCount = 0;
         // The canvas depth conversion is independent of individual units.
         // Bridge brief marker gaps, but never carry it across camera cuts.
@@ -266,28 +262,17 @@ bool BuildWorldUiElementMatrix(std::span<const std::byte, 64> elemMat,
     float sortZ = Read<float>(elemMat.data(), 0x38);
     if (originalZ) sortZ = *originalZ;
     KatanaOverheadPlacement placement{};
-    float elemX{}, elemY{};
-    bool hasElemNdc{};
     if (group) {
         placement = {group->depth, true, false, false, group};
     } else {
-        float w{};
-        if (!EvaluateKatanaUiElementWAndNdc(elemMat, uiPass.vpOrig, w, elemX, elemY)) return false;
-        hasElemNdc = true;
-        placement = ResolveKatanaOverheadDepth({tlAnchors.data(), tlFrameSnapshotCount}, elemX, elemY, sortZ,
+        float w{}, x{}, y{};
+        if (!EvaluateKatanaUiElementWAndNdc(elemMat, uiPass.vpOrig, w, x, y)) return false;
+        placement = ResolveKatanaOverheadDepth({tlAnchors.data(), tlFrameSnapshotCount}, x, y, sortZ,
             kOverheadFallbackDistanceMeters * kUnitsPerMeter, calibration.map);
     }
     auto& work = recording;
     const KatanaOverheadAnchor* effectiveGroup =
         group ? group : (placement.bySortZ && placement.anchor && placement.anchor->unit ? placement.anchor : nullptr);
-    if (!effectiveGroup && hasElemNdc && placement.matched && placement.decoded && tlUnownedSortZGroups) {
-        // Promote unowned decoded-depth #328 elements (World Map town/unit icons and
-        // unowned battlefield objective beacons) into shared per-frame world-space
-        // anchors so both eyes render them with Plan-A rock-steady upright orientation.
-        effectiveGroup = tlUnownedSortZGroups->ResolveOrCreate(
-            sortZ, elemX, elemY, placement.depth, uiPass.headToWorld,
-            work.overheadTanX, work.overheadTanY);
-    }
     const std::array<float, 3>* effectivePivot =
         (group && packetPivotCanvas) ? packetPivotCanvas : nullptr;
     if (!BuildKatanaOverheadRayElement(elemMat, uiPass.vpOrig, uiPass.headToWorld,
