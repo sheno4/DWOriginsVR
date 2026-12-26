@@ -19,6 +19,8 @@ namespace {
 using namespace ui_detail;
 
 constexpr std::size_t kWorldMapTownUpdatePosRva = 0x15e6270;
+constexpr std::size_t kMiscBHelperWorldGateRva = 0x15cf327;
+constexpr std::size_t kMiscBHelperWorldMergeRva = 0x15cf342;
 constexpr std::size_t kUnitApplyScreenPosRva = 0x17e8980;
 constexpr std::size_t kWorldToScreenRva = 0x184fdf0;
 
@@ -367,16 +369,26 @@ void CommitPendingOwnerMarker(SafetyHookContext& ctx) noexcept {
 void RecordWorldMapTownMarker(SafetyHookContext& ctx) noexcept {
     // 0x15e6270 (WorldMapTownWidget::UpdatePos): RCX = WorldMapTownWidget* (owner),
     // RDX = TownData* ([+0x10..+0x18] = worldPos, [+0x20] = heightOffset, [+0x38] = sortZ).
-    // [RCX + 0x4a9] != 0 gates #328 depth-tested world icons (0 == #334 2D HUD).
-    // Immediately at 0x15e633d Katana calls SetRootPos(slot=0) -> BindUnitLayout,
-    // binding the entire widget Layout* (root + all sub-slots 0x21..0x33, icons, text,
-    // and drop shadows) to this single exact 3D world anchor.
+    // In flatscreen, when walking near or focusing a World Map / DLC Inn marker
+    // ([TownData+0x98] & 0x180), 0x15e54ed clears [RCX+0x4a9] = 0 so 0x15e62b7
+    // demotes the expanded UI out of #328 onto #334 2D HUD (while still feeding
+    // HMD-tracked [TownData+0x30/+0x34] from 0x15fd280/0x15fe583, which makes it
+    // slide opposite to head turns). Since #328 already disables scene-depth
+    // clipping in VR stereo (0x1eee9b9), restore [RCX+0x4a9] = 1 whenever the
+    // widget is not center-lerping ([RCX+0x490] <= 0) and has valid in-front 3D
+    // world projection + sortZ, so it expands cleanly in place in 3D world space.
     if (!ready.load(std::memory_order_acquire) || !ctx.rcx || !ctx.rdx) {
         return;
     }
     std::uint8_t depthTested = 0u;
-    if (!TryReadU8(ctx.rcx + 0x4a9, depthTested) || depthTested == 0u) {
+    if (!TryReadU8(ctx.rcx + 0x4a9, depthTested)) {
         return;
+    }
+    if (depthTested == 0u) {
+        float centerLerp = 1.0f;
+        if (!TryReadFloat(ctx.rcx + 0x490, centerLerp) || !std::isfinite(centerLerp) || centerLerp > 1e-4f) {
+            return;
+        }
     }
     std::array<float, 3> worldPos{};
     float yOffset = 0.0f;
@@ -412,14 +424,56 @@ void RecordWorldMapTownMarker(SafetyHookContext& ctx) noexcept {
         std::fabs(ndcX) > 4.0f || std::fabs(ndcY) > 4.0f) {
         return;
     }
-    OverheadMarker marker{worldPos, ndcX, ndcY, now, kW2sMiscAnchorBReturnRva, ctx.rcx, scene};
     float sortZ = 0.0f;
+    std::optional<float> clampedSortZ;
     if (TryReadFloat(ctx.rdx + 0x38, sortZ)) {
-        if (const auto clamped = ClampKatanaUiSortZ(sortZ)) {
-            marker.sortZ = *clamped;
+        clampedSortZ = ClampKatanaUiSortZ(sortZ);
+    }
+    if (depthTested == 0u) {
+        if (!clampedSortZ || *clampedSortZ != sortZ) {
+            return;
+        }
+        constexpr std::uint8_t kDepthTested = 1u;
+        std::memcpy(reinterpret_cast<void*>(ctx.rcx + 0x4a9), &kDepthTested, sizeof(kDepthTested));
+        static std::atomic<bool> loggedTownExpandedReroute{};
+        if (!loggedTownExpandedReroute.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept proximity-expanded World Map / Inn town UI in #328 3D stereo world space.");
         }
     }
+    OverheadMarker marker{worldPos, ndcX, ndcY, now, kW2sMiscAnchorBReturnRva, ctx.rcx, scene};
+    if (clampedSortZ) {
+        marker.sortZ = *clampedSortZ;
+    }
     RecordOverheadMarker(marker);
+}
+
+void KeepMiscBHelperWorldSpace(SafetyHookContext& ctx) noexcept {
+    // 0x15cf327 (inside 0x15cf2d0, called by 0x1608e83 and 0x16094a7 for DLC Inn /
+    // World Map NPC, quest, and proximity-expanded markers): in flatscreen, when
+    // [rdi+0x20d] != 0 (quest/expanded layout flag) or [rdi+0x210] != 0 (focused
+    // closest interactable from 0x1609494), Katana clears bl=0, zeroes xmm7 (sortZ),
+    // and clears SslInstance+0x194 bit 1 at 0x15cf38c to dump the widget onto #334
+    // 2D HUD while still positioned by HMD-tracked MiscB coordinates. Keep valid
+    // in-front markers in #328 3D world space with their real sortZ so they remain
+    // anchored cleanly above the NPC/object in stereo.
+    if (!ready.load(std::memory_order_acquire) || !gameImage || !ctx.rdi) {
+        return;
+    }
+    std::uint8_t flag20d = 0u;
+    std::uint8_t flag210 = 0u;
+    if (!TryReadU8(ctx.rdi + 0x20d, flag20d) || !TryReadU8(ctx.rdi + 0x210, flag210) ||
+        (flag20d == 0u && flag210 == 0u)) {
+        return;
+    }
+    const float sortZ = ctx.xmm7.f32[0];
+    if (const auto clamped = ClampKatanaUiSortZ(sortZ); clamped && *clamped == sortZ) {
+        ctx.rbx = (ctx.rbx & ~std::uintptr_t{0xffu}) | 1u;
+        ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + kMiscBHelperWorldMergeRva);
+        static std::atomic<bool> loggedMiscBReroute{};
+        if (!loggedMiscBReroute.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept DLC Inn / World Map quest and proximity-expanded UI in #328 3D stereo world space.");
+        }
+    }
 }
 
 void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
@@ -586,6 +640,10 @@ constexpr std::uint8_t kWorldMapTownUpdateBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xec, 0x50, 0x48, 0x8b, 0x41, 0x60, 0x48, 0x8b,
 };
+constexpr std::uint8_t kMiscBHelperWorldGateBytes[]{
+    0x80, 0xbf, 0x0d, 0x02, 0x00, 0x00, 0x00, 0x75,
+    0x0d, 0x80, 0xbf, 0x10, 0x02, 0x00, 0x00, 0x00,
+};
 constexpr std::uint8_t kUnitApplyScreenPosBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xec, 0x40, 0x48, 0x83, 0xb9, 0x10, 0x02, 0x00,
@@ -593,6 +651,7 @@ constexpr std::uint8_t kUnitApplyScreenPosBytes[]{
 
 constexpr std::array kStereoUiOverheadSites{
     Site{kWorldMapTownUpdatePosRva, kWorldMapTownUpdateBytes, &RecordWorldMapTownMarker},
+    Site{kMiscBHelperWorldGateRva, kMiscBHelperWorldGateBytes, &KeepMiscBHelperWorldSpace},
     Site{kUnitApplyScreenPosRva, kUnitApplyScreenPosBytes, &ForceUnitUiWorldSpace},
     Site{0x17e8914, kUnitDoneBytes, &FinishUnitProjection},
     Site{0x10b3747, kOverworldDoneBytes, &FinishOverworldProjection},
