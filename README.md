@@ -41,13 +41,13 @@
 | **校验 SHA-256** | `5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9` |
 
 > [!NOTE]
-> 启动时会自动校验 `DWORIGINS.exe` 版本哈希；若官方后续更新导致哈希变化，插件会安全停用并回落原版平面模式，不会盲写内存导致崩溃。
+> 启动时会对各挂接点逐一校验精确字节签名；若后续官方更新导致二进制签名变化，插件会安全跳过不匹配项或回落原版平面模式，不会盲写内存导致崩溃。
 
 ---
 
 ## 安装与使用
 
-1. 从 [Releases](https://github.com/sheno4/DWOriginsVR/releases) 下载发布压缩包（`DWOriginsVR-<版本>.zip`，内置 `DWOriginsVR.asi`、`dinput8.dll` 与 `README.txt`），直接将 `DWOriginsVR.asi` 与 `dinput8.dll` 解压到游戏根目录（与 `DWORIGINS.exe` 同级）。
+1. 从 [Releases](https://github.com/sheno4/DWOriginsVR/releases) 下载发布压缩包（`DWOriginsVR-<版本>.zip`，内置 `DWOriginsVR.asi`、`dinput8.dll`、`LICENSE` 与 `README.txt`），直接将 `DWOriginsVR.asi` 与 `dinput8.dll` 解压到游戏根目录（与 `DWORIGINS.exe` 同级）。
 2. 先启动 OpenXR 运行时（VDXR / SteamVR / Meta Link 等）并连接头显，然后正常启动游戏即可自动进入 VR。
 
 > [!TIP]
@@ -82,17 +82,17 @@
 cmake -S . -B build/native-stereo -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native-stereo
 
-# 2. 编译并运行 9 组离线测试（含 D3D12 WARP 像素验证）
+# 2. 编译并运行 10 组离线测试（含 D3D12 WARP 像素验证）
 cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DOPENXR_INCLUDE_DIR=build/native-stereo/_deps/openxr-src/include
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 静态审计全部 263 处 Hook（签名、间距、内部分支）
+# 3. 静态审计全部 339 处 Hook（签名、间距、内部分支）
 python tools/audit_stereo_hooks.py "<游戏目录>\DWORIGINS.exe" "<MSVC路径>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 打包直接分发的 ZIP
-python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<路径>\dinput8.dll"
+python tools/package_release.py --version 1.1.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<路径>\dinput8.dll"
 ```
 
 </details>
@@ -105,7 +105,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [项目架构与开发文档](docs/project-overview.md) | 架构图、模块地图、构建与环境变量说明 |
 | [维护与故障排查指南](docs/maintenance-guide.md) | 现象定位矩阵、日志指标解读与发版流程 |
-| [Katana 逆向手册与 263 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 263 处 RVA 表与版本迁移手册 |
+| [Katana 逆向手册与 339 处 Hook 清单](docs/reverse-engineering-catalog.md) | 引擎内存布局、全部 339 处 RVA 表与版本迁移手册 |
 | 专项记录 | [双目 DLSS 与视口对齐](docs/stereo-dlss-21711288.md) · [天空与头顶 UI](docs/katana-sky-overhead.md) · [相机分析](docs/katana-camera.md) · [渲染管线](docs/katana-render-pipeline.md) · [原生渲染入口](docs/native-render-entry.md) |
 
 ---

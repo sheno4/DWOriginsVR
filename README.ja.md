@@ -41,13 +41,13 @@
 | **検証 SHA-256** | `5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9` |
 
 > [!NOTE]
-> 起動時に `DWORIGINS.exe` の SHA-256 を検証します。今後の公式アップデートでバイナリが変わった場合は安全に無効化され、クラッシュせず通常の 2D モードで起動します。
+> 起動時に各フック箇所のバイト署名を厳密に検証します。今後の公式アップデートでバイナリが変わった場合も、無断でメモリを書き換えずに安全に無効化されます。
 
 ---
 
 ## インストールと使い方
 
-1. [Releases](https://github.com/sheno4/DWOriginsVR/releases) からリリース ZIP（`DWOriginsVR-<バージョン>.zip`：`DWOriginsVR.asi`・`dinput8.dll`・`README.txt` 同梱）をダウンロードし、`DWOriginsVR.asi` と `dinput8.dll` をゲームルートフォルダ（`DWORIGINS.exe` と同じ場所）へそのまま展開します。
+1. [Releases](https://github.com/sheno4/DWOriginsVR/releases) からリリース ZIP（`DWOriginsVR-<バージョン>.zip`：`DWOriginsVR.asi`・`dinput8.dll`・`LICENSE`・`README.txt` 同梱）をダウンロードし、`DWOriginsVR.asi` と `dinput8.dll` をゲームルートフォルダ（`DWORIGINS.exe` と同じ場所）へそのまま展開します。
 2. OpenXR ランタイム（VDXR / SteamVR / Meta Link など）を起動し、HMD を接続した状態でゲームを起動してください。
 
 > [!TIP]
@@ -82,17 +82,17 @@
 cmake -S . -B build/native-stereo -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native-stereo
 
-# 2. 9 種のオフラインテストをビルド・実行（D3D12 WARP ピクセル検証を含む）
+# 2. 10 種のオフラインテストをビルド・実行（D3D12 WARP ピクセル検証を含む）
 cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DOPENXR_INCLUDE_DIR=build/native-stereo/_deps/openxr-src/include
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. 全 263 箇所のフックを静的監査（署名・間隔・内部分岐）
+# 3. 全 339 箇所のフックを静的監査（署名・間隔・内部分岐）
 python tools/audit_stereo_hooks.py "<ゲームフォルダ>\DWORIGINS.exe" "<MSVCパス>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. 配布用 ZIP を作成
-python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<パス>\dinput8.dll"
+python tools/package_release.py --version 1.1.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<パス>\dinput8.dll"
 ```
 
 </details>
@@ -107,7 +107,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [アーキテクチャ・開発ガイド](docs/project-overview.md) | 全体構成・モジュール一覧・ビルドと環境変数 |
 | [保守・トラブルシューティング](docs/maintenance-guide.md) | 症状別調査表・ログ指標の読み方・リリース手順 |
-| [Katana 解析カタログ（全 263 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 263 RVA 一覧・移行ガイド |
+| [Katana 解析カタログ（全 339 フック）](docs/reverse-engineering-catalog.md) | エンジンメモリ構造・全 339 RVA 一覧・移行ガイド |
 | 個別解析ノート | [両眼 DLSS とビューポート](docs/stereo-dlss-21711288.md) · [空と頭上 UI](docs/katana-sky-overhead.md) · [カメラ](docs/katana-camera.md) · [描画パイプライン](docs/katana-render-pipeline.md) · [ネイティブ入口](docs/native-render-entry.md) |
 
 ---

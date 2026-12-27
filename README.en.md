@@ -41,13 +41,13 @@ True same-frame stereoscopic VR built on Katana Engine's native dual-view pipeli
 | **Expected SHA-256** | `5B8599854143EF7483B272DFA28F7CAE616ADD6B2A8C31550C8A0C8EB1BD63D9` |
 
 > [!NOTE]
-> The mod verifies the exact `DWORIGINS.exe` SHA-256 on startup. If a future game update changes the binary, it safely disables itself and falls back to flatscreen instead of crashing.
+> The mod validates exact byte signatures at every hook site on startup. If a future game update changes the binary, mismatched sites fail safely instead of blindly patching memory.
 
 ---
 
 ## Installation
 
-1. Download the latest release ZIP (`DWOriginsVR-<version>.zip`, which includes `DWOriginsVR.asi`, `dinput8.dll`, and `README.txt`) from [Releases](https://github.com/sheno4/DWOriginsVR/releases), and extract `DWOriginsVR.asi` and `dinput8.dll` directly into the game root folder (next to `DWORIGINS.exe`).
+1. Download the latest release ZIP (`DWOriginsVR-<version>.zip`, which includes `DWOriginsVR.asi`, `dinput8.dll`, `LICENSE`, and `README.txt`) from [Releases](https://github.com/sheno4/DWOriginsVR/releases), and extract `DWOriginsVR.asi` and `dinput8.dll` directly into the game root folder (next to `DWORIGINS.exe`).
 2. Start your OpenXR runtime (VDXR / SteamVR / Meta Link, etc.) with the headset connected, then launch the game normally.
 
 > [!TIP]
@@ -82,17 +82,17 @@ No config file required. Precedence: **CLI arguments > `DWORIGINSVR_MODE` env va
 cmake -S . -B build/native-stereo -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native-stereo
 
-# 2. Build and run all 9 offline test suites (including D3D12 WARP pixel checks)
+# 2. Build and run all 10 offline test suites (including D3D12 WARP pixel checks)
 cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DOPENXR_INCLUDE_DIR=build/native-stereo/_deps/openxr-src/include
 cmake --build build/tests
 ctest --test-dir build/tests --output-on-failure
 
-# 3. Static binary audit across all 263 hooks (signatures, spacing, interior branches)
+# 3. Static binary audit across all 339 hooks (signatures, spacing, interior branches)
 python tools/audit_stereo_hooks.py "<game_dir>\DWORIGINS.exe" "<msvc_dir>\bin\Hostx64\x64\dumpbin.exe"
 
 # 4. Package release ZIP
-python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<path>\dinput8.dll"
+python tools/package_release.py --version 1.1.0 --asi build/native-stereo/DWOriginsVR.asi --asi-loader "<path>\dinput8.dll"
 ```
 
 </details>
@@ -107,7 +107,7 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 | --- | --- |
 | [Architecture & Developer Guide](docs/project-overview.md) | System architecture, module map, build & env vars |
 | [Maintenance & Troubleshooting](docs/maintenance-guide.md) | Issue lookup matrix, log telemetry & release checklist |
-| [Katana RE Catalog (263 Hooks)](docs/reverse-engineering-catalog.md) | Engine memory layout, full 263-RVA table & porting guide |
+| [Katana RE Catalog (339 Hooks)](docs/reverse-engineering-catalog.md) | Engine memory layout, full 339-RVA table & porting guide |
 | Deep Dives | [Stereo DLSS & Viewport](docs/stereo-dlss-21711288.md) · [Sky & Overhead UI](docs/katana-sky-overhead.md) · [Camera](docs/katana-camera.md) · [Render Pipeline](docs/katana-render-pipeline.md) · [Native Entry](docs/native-render-entry.md) |
 
 ---
