@@ -6,7 +6,7 @@ Usage (from repo root):
         [--asi-loader "<path>/dinput8.dll"]
 
 Outputs into dist/<version>/:
-    DWOriginsVR-<version>.zip      mod package (DWOriginsVR.asi, optional dinput8.dll, README.txt)
+    DWOriginsVR-<version>.zip      mod package (DWOriginsVR.asi, optional dinput8.dll, LICENSE, README.txt)
 """
 import argparse
 import hashlib
@@ -85,8 +85,13 @@ Supported Build:
 - アンインストール：DWOriginsVR.asi、DWOriginsVR.log、DWOriginsVR.prev.log（不要なら dinput8.dll）を削除。
 
 ================================================================================
-四、第三方开源许可声明与免责声明 / Third-Party Licenses & Disclaimer
+四、开源协议、第三方许可声明与免责声明 / License, Third-Party Notices & Disclaimer
 ================================================================================
+开源协议 / License:
+DWOriginsVR 基于 GNU General Public License v3.0 (GPLv3) 开源，完整协议全文见本压缩包内 LICENSE 文件。
+DWOriginsVR is licensed under the GNU General Public License v3.0 (GPLv3); see the bundled LICENSE file.
+源代码仓库 / Source Code: https://github.com/sheno4/DWOriginsVR
+
 本发行包使用或包含以下第三方开源组件：
 
 1. OpenXR SDK (1.1.65)
@@ -134,6 +139,10 @@ def main() -> None:
     out_dir = ROOT / "dist" / version
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    license_path = ROOT / "LICENSE"
+    if not license_path.is_file():
+        raise SystemExit(f"LICENSE not found: {license_path}")
+
     zip_name = f"DWOriginsVR-{version}.zip"
     zip_path = out_dir / zip_name
     readme_bytes = build_package_readme(version, args.asi_loader is not None).encode("utf-8")
@@ -141,6 +150,7 @@ def main() -> None:
         z.write(args.asi, "DWOriginsVR.asi")
         if args.asi_loader:
             z.write(args.asi_loader, "dinput8.dll")
+        z.write(license_path, "LICENSE")
         z.writestr("README.txt", readme_bytes)
 
     print(f"Package : {zip_path}")

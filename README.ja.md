@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/VR-OpenXR%201.1-6F42C1?style=flat-square" alt="OpenXR" />
   <img src="https://img.shields.io/badge/Steam%20Build-21711288-1B2838?style=flat-square" alt="Steam Build 21711288" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square" alt="C++20" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
 </p>
 
 オリジナルの三人称視点およびゲームパッド／キーボード・マウス操作を維持したまま、Katana Engine のネイティブ 2 ビュー経路で同一フレーム両眼 VR を実現します。
@@ -111,8 +112,14 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 ---
 
+## ライセンス
+
+本プロジェクトは **[GNU General Public License v3.0 (GPLv3)](LICENSE)** の下で公開されています。サードパーティ製コンポーネントのライセンスは [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) を参照してください。
+
+---
+
 <div align="center">
 
-[サードパーティライセンス](THIRD-PARTY-NOTICES.md)
+[GPL-3.0 ライセンス](LICENSE) · [サードパーティライセンス](THIRD-PARTY-NOTICES.md)
 
 </div>

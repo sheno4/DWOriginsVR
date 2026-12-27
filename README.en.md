@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/VR-OpenXR%201.1-6F42C1?style=flat-square" alt="OpenXR" />
   <img src="https://img.shields.io/badge/Steam%20Build-21711288-1B2838?style=flat-square" alt="Steam Build 21711288" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square" alt="C++20" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
 </p>
 
 True same-frame stereoscopic VR built on Katana Engine's native dual-view pipeline, keeping the original third-person camera and gamepad / keyboard+mouse controls.
@@ -111,8 +112,14 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 ---
 
+## License
+
+This project is licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party component licenses.
+
+---
+
 <div align="center">
 
-[Third-Party Notices](THIRD-PARTY-NOTICES.md)
+[GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD-PARTY-NOTICES.md)
 
 </div>

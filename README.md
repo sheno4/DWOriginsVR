@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/VR-OpenXR%201.1-6F42C1?style=flat-square" alt="OpenXR" />
   <img src="https://img.shields.io/badge/Steam%20Build-21711288-1B2838?style=flat-square" alt="Steam Build 21711288" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square" alt="C++20" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
 </p>
 
 保留原版第三人称跟随视角与手柄 / 键鼠操控，基于 Katana Engine 原生双视图管线实现同帧真实立体 VR。
@@ -109,8 +110,14 @@ python tools/package_release.py --version 1.0.0 --asi build/native-stereo/DWOrig
 
 ---
 
+## 开源协议
+
+本项目基于 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 开源；衍生作品与分发须遵守 GPLv3 条款并保留源代码开源义务。第三方依赖许可声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+---
+
 <div align="center">
 
-[第三方开源许可声明](THIRD-PARTY-NOTICES.md)
+[GPL-3.0 开源协议](LICENSE) · [第三方开源许可声明](THIRD-PARTY-NOTICES.md)
 
 </div>

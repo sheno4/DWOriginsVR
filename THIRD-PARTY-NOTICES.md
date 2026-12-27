@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`DWOriginsVR` 在构建或运行时使用了以下第三方开源项目，特此致谢并列出其许可协议：
+`DWOriginsVR` 本身基于 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 开源。本项目在构建或运行时使用了以下与 GPLv3 兼容的第三方开源组件，特此致谢并列出其许可协议：
 
 ## VR 核心插件依赖（`CMakeLists.txt`）
 
