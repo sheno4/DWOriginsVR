@@ -46,6 +46,42 @@ private:
     std::array<Entry, 2> eyes_{};
 };
 
+struct KatanaVolumetricFogTemporalDecision {
+    float temporalFactor{-1.0f};
+    bool disableJitter{true};
+    bool sharedStateFallback{false};
+};
+
+// Computes per-eye motion-adaptive temporal accumulation and 4x4 Halton jitter
+// for Katana's #131 VolumetricFogScatter (0x2661c2f / 0x2662214). Each stereo
+// eye owns an independent VolFogState (private 3D ping-pong history textures +
+// gPrevW2P), so preserving native temporal super-sampling during steady gaze
+// and normal turns eliminates the HMD-locked coarse froxel & 1-tap point-shadow
+// grid across fire halos, while cutting history on fast head whips or camera
+// teleports prevents clamp-to-edge light-shaft smearing.
+class KatanaVolumetricFogTemporalController {
+public:
+    KatanaVolumetricFogTemporalDecision Evaluate(
+        std::size_t eye,
+        std::uintptr_t volFogState,
+        std::uint64_t frameSerial,
+        std::span<const std::byte, 64> viewMatrix,
+        std::span<const std::byte, 16> eyePosition,
+        float nativeTemporalFactor) noexcept;
+
+    void Reset() noexcept;
+
+private:
+    struct EyeState {
+        std::uintptr_t volFogState{};
+        std::uint64_t frameSerial{};
+        std::array<float, 3> backDir{};
+        std::array<float, 3> eyePos{};
+        bool valid{};
+    };
+    std::array<EyeState, 2> eyes_{};
+};
+
 
 struct KatanaHudEffectsLayout {
     float distanceMeters{2.0f};

@@ -1459,8 +1459,9 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // Projection strictly symmetric (_31 == 0, _32 == 0) and widened both
-    // horizontally and vertically so distant CSM cascades cover yaw deadzone + pitch.
+    // Projection strictly symmetric (_31 == 0, _32 == 0) with tight, flatscreen-density-
+    // preserving cuboid bounds (tanX in [1.35, 1.45], tanY <= 0.78) instead of the old
+    // 1.80x / 1.45x bloat that caused 4x-5x SlopeScaledDepthBias soldier-shadow erosion.
     XMFLOAT4X4 baseProj{};
     std::memcpy(&baseProj, baseSym.data() + 0xc0, sizeof(baseProj));
     if (baseProj._31 != 0.0f || baseProj._32 != 0.0f) {
@@ -1470,21 +1471,30 @@ bool TestStabilizeKatanaShadowCamera() {
     const float stabTanX = 1.0f / baseProj._11;
     const float stabTanY = 1.0f / baseProj._22;
     const float rawMaxTanX = std::tan(52.0f * kDeg);
-    const float rawMaxTanY = std::tan(50.0f * kDeg);
-    if (stabTanX < rawMaxTanX * 1.70f || stabTanY < rawMaxTanY * 1.35f) {
-        std::fprintf(stderr, "FAIL: stabilized shadow frustum too narrow: tan=(%g,%g) raw=(%g,%g)\n",
-                     stabTanX, stabTanY, rawMaxTanX, rawMaxTanY);
+    if (stabTanX < rawMaxTanX || stabTanX > 1.46f || !Near(stabTanX, 1.35f, 1.0e-4f) ||
+        !Near(stabTanY, 0.78f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: stabilized shadow cuboid out of tight bounds: tan=(%g,%g) rawX=%g\n",
+                     stabTanX, stabTanY, rawMaxTanX);
         return false;
     }
 
-    // 2. Wild HMD pitch (-40..+40 deg), roll (-30..+30 deg), micro-yaw (+/-14 deg),
+    // Strict idempotency: re-applying StabilizeKatanaShadowCamera to an already-stabilized
+    // camera MUST NOT double-inflate shadowTanX/shadowTanY or drift the projection!
+    auto secondPass = baseSym;
+    if (!StabilizeKatanaShadowCamera(secondPass, gameplayEyeAtUp) ||
+        std::memcmp(secondPass.data() + 0x10, baseSym.data() + 0x10, 0x140) != 0) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera is not idempotent on repeated call\n");
+        return false;
+    }
+
+    // 2. Wild HMD pitch (-40..+40 deg), roll (-30..+30 deg), micro-yaw (+/-4.5 deg),
     //    and seated head bobbing (0.35 m) MUST produce BIT-IDENTICAL shadow cameras!
     const std::array<std::array<float, 3>, 5> poses{{
         {-40.0f, 0.0f, 0.0f},
         {+38.0f, 0.0f, 0.0f},
-        {-25.0f, +12.0f, +28.0f},
-        {+20.0f, -14.0f, -25.0f},
-        {-55.0f, +10.0f, +15.0f},
+        {-25.0f, +4.0f, +28.0f},
+        {+20.0f, -4.5f, -25.0f},
+        {-55.0f, +3.0f, +15.0f},
     }};
     for (const auto& p : poses) {
         auto cam = makeExtendedEyeCam(p[0], p[1], p[2], {0.25f, -0.20f, 0.15f}, false);
@@ -1500,7 +1510,7 @@ bool TestStabilizeKatanaShadowCamera() {
     }
 
     // 3. Asymmetric (agy) vs Symmetric (main) VR projections MUST produce identical shadow cameras!
-    auto asymCam = makeExtendedEyeCam(-30.0f, +10.0f, -20.0f, {-0.032f, 0.0f, 0.0f}, true);
+    auto asymCam = makeExtendedEyeCam(-30.0f, +3.0f, -20.0f, {-0.032f, 0.0f, 0.0f}, true);
     if (!StabilizeKatanaShadowCamera(asymCam, gameplayEyeAtUp)) {
         std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on asymmetric input\n");
         return false;
@@ -1515,12 +1525,12 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // 4. Mid-ramp (37.5 deg yaw, t=0.5 of 15..60 deg Hermite ramp) smoothly
-    //    tracks without the old 2.75x 15..30 deg whip, and full 90 deg turn
-    //    tracks 100% horizontally while keeping pitch locked to gameplayPitch.
-    auto midTurn = makeExtendedEyeCam(+20.0f, +37.5f, -15.0f, {0.0f, 0.0f, 0.0f}, false);
+    // 4. Mid-ramp (15 deg yaw, t=0.5 of 5..25 deg C1 Hermite ramp, max slope 1.68x,
+    //    max lag 7.1 deg) smoothly tracks, and full 90 deg turn tracks 100% horizontally
+    //    while keeping pitch locked to gameplayPitch.
+    auto midTurn = makeExtendedEyeCam(+20.0f, +15.0f, -15.0f, {0.0f, 0.0f, 0.0f}, false);
     if (!StabilizeKatanaShadowCamera(midTurn, gameplayEyeAtUp)) {
-        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 37.5 deg mid-ramp\n");
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 15 deg mid-ramp\n");
         return false;
     }
     XMFLOAT4 gpEye{}, gpAt{}, midEye{}, midAt{}, turnEye{}, turnAt{};
@@ -1535,9 +1545,9 @@ bool TestStabilizeKatanaShadowCamera() {
     const float midCrossH = XMVectorGetZ(gpFwd) * XMVectorGetX(midFwd) -
                             XMVectorGetX(gpFwd) * XMVectorGetZ(midFwd);
     const float midAppliedDeg = std::fabs(std::atan2(midCrossH, midDotH)) / kDeg;
-    // t=0.5 of C1 Hermite on [15, 60] => 0.25 * (135 - 37.5) = 24.375 deg.
-    if (!Near(midAppliedDeg, 24.375f, 0.15f)) {
-        std::fprintf(stderr, "FAIL: shadow mid-ramp yaw=%g deg expected 24.375 deg\n", midAppliedDeg);
+    // t=0.5 of C1 Hermite on [5, 25] => 0.25 * (55 - 15) = 10.0 deg.
+    if (!Near(midAppliedDeg, 10.0f, 0.15f)) {
+        std::fprintf(stderr, "FAIL: shadow mid-ramp yaw=%g deg expected 10.0 deg\n", midAppliedDeg);
         return false;
     }
 
@@ -2007,6 +2017,104 @@ bool TestBuildKatanaFixedBillboardViewPair() {
     return true;
 }
 
+bool TestVolumetricFogTemporalController() {
+    auto makePose = [](float yawDeg, XMFLOAT3 pos) {
+        const float rad = yawDeg * kDeg;
+        const XMVECTOR eye = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
+        const XMVECTOR fwd = XMVectorSet(std::sin(rad), 0.0f, -std::cos(rad), 0.0f);
+        const XMVECTOR at = XMVectorAdd(eye, fwd);
+        const XMVECTOR up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        XMFLOAT4X4 view{};
+        XMStoreFloat4x4(&view, XMMatrixLookAtRH(eye, at, up));
+        std::array<std::byte, 64> viewBytes{};
+        std::memcpy(viewBytes.data(), &view, sizeof(view));
+        XMFLOAT4 eye4{pos.x, pos.y, pos.z, 1.0f};
+        std::array<std::byte, 16> eyeBytes{};
+        std::memcpy(eyeBytes.data(), &eye4, sizeof(eye4));
+        return std::pair{viewBytes, eyeBytes};
+    };
+
+    KatanaVolumetricFogTemporalController ctrl{};
+    constexpr std::uintptr_t kLeftState = 0x100000u;
+    constexpr std::uintptr_t kRightState = 0x200000u;
+    constexpr float kNativeTemporal = 0.92f;
+
+    // 1. First frame for each independent eye returns fresh sentinel (-1.0f, no jitter).
+    const auto [v0, e0] = makePose(0.0f, {0.0f, 160.0f, 0.0f});
+    const auto f1L = ctrl.Evaluate(0, kLeftState, 1, v0, e0, kNativeTemporal);
+    const auto f1R = ctrl.Evaluate(1, kRightState, 1, v0, e0, kNativeTemporal);
+    if (f1L.temporalFactor != -1.0f || !f1L.disableJitter || f1L.sharedStateFallback ||
+        f1R.temporalFactor != -1.0f || !f1R.disableJitter || f1R.sharedStateFallback) {
+        std::fprintf(stderr, "FAIL: VolFog first frame did not return clean fresh sentinel\n");
+        return false;
+    }
+
+    // 2. Steady gaze & smooth turn (2.0 deg/frame <= 2.5 deg/frame) preserve 100% native
+    //    temporal smoothing + 4x4 Halton jitter independently per eye.
+    const auto [v2, e2] = makePose(2.0f, {10.0f, 160.0f, 0.0f});
+    const auto f2L = ctrl.Evaluate(0, kLeftState, 2, v2, e2, kNativeTemporal);
+    const auto f2R = ctrl.Evaluate(1, kRightState, 2, v2, e2, kNativeTemporal);
+    if (!Near(f2L.temporalFactor, kNativeTemporal, 1.0e-5f) || f2L.disableJitter ||
+        !Near(f2R.temporalFactor, kNativeTemporal, 1.0e-5f) || f2R.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog smooth 2 deg turn did not preserve native temporal/jitter\n");
+        return false;
+    }
+
+    // 3. Moderate-fast turn (4.25 deg/frame -> midpoint of 2.5..6.0 deg ramp -> keep=0.5)
+    //    tapers temporal smoothly while keeping jitter enabled (>= 0.35).
+    const auto [vMid, eMid] = makePose(6.25f, {15.0f, 160.0f, 0.0f});
+    const auto f3L = ctrl.Evaluate(0, kLeftState, 3, vMid, eMid, kNativeTemporal);
+    if (!Near(f3L.temporalFactor, kNativeTemporal * 0.5f, 1.0e-3f) || f3L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog 4.25 deg taper mismatch (%g, jitterOff=%d)\n",
+                     f3L.temporalFactor, f3L.disableJitter ? 1 : 0);
+        return false;
+    }
+
+    // 4. Near-whip turn (5.2 deg/frame -> keep=0.2286 -> effective ~0.21 < 0.35) suppresses
+    //    4x4 jitter so low temporal weight never exposes raw dither grid.
+    const auto [vNearWhip, eNearWhip] = makePose(11.45f, {15.0f, 160.0f, 0.0f});
+    const auto f4L = ctrl.Evaluate(0, kLeftState, 4, vNearWhip, eNearWhip, kNativeTemporal);
+    if (f4L.temporalFactor <= 0.0f || f4L.temporalFactor >= 0.35f || !f4L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog low-temporal jitter gate failed (%g, jitterOff=%d)\n",
+                     f4L.temporalFactor, f4L.disableJitter ? 1 : 0);
+        return false;
+    }
+
+    // 5. Fast head whip (7.0 deg/frame >= 6.0 deg/frame) resets cleanly to -1.0f + no jitter.
+    const auto [vWhip, eWhip] = makePose(18.45f, {15.0f, 160.0f, 0.0f});
+    const auto f5L = ctrl.Evaluate(0, kLeftState, 5, vWhip, eWhip, kNativeTemporal);
+    if (f5L.temporalFactor != -1.0f || !f5L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog fast whip did not reset temporal history\n");
+        return false;
+    }
+
+    // 6. Camera teleport (>= 450 cm = 4.5 m in 1 frame) resets cleanly even with 0 deg rotation.
+    const auto [vTele, eTele] = makePose(18.45f, {600.0f, 160.0f, 0.0f});
+    const auto f6L = ctrl.Evaluate(0, kLeftState, 6, vTele, eTele, kNativeTemporal);
+    if (f6L.temporalFactor != -1.0f || !f6L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog camera teleport did not reset temporal history\n");
+        return false;
+    }
+
+    // 7. Native fresh-frame sentinel (-1.0f from Katana's Identity gPrevW2P check) is preserved
+    //    with jitter disabled.
+    const auto f7L = ctrl.Evaluate(0, kLeftState, 7, vTele, eTele, -1.0f);
+    if (f7L.temporalFactor != -1.0f || !f7L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog native fresh sentinel was not preserved\n");
+        return false;
+    }
+
+    // 8. Same-frame shared VolFogState across Left and Right eyes triggers safe fallback.
+    ctrl.Reset();
+    (void)ctrl.Evaluate(0, kLeftState, 10, v0, e0, kNativeTemporal);
+    const auto sharedR = ctrl.Evaluate(1, kLeftState, 10, v0, e0, kNativeTemporal);
+    if (sharedR.temporalFactor != -1.0f || !sharedR.disableJitter || !sharedR.sharedStateFallback) {
+        std::fprintf(stderr, "FAIL: VolFog shared-state safety fallback did not trigger\n");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2034,6 +2142,7 @@ int main() {
     if (!TestComposite2LimbDarkenningParity()) { std::fprintf(stderr, "FAIL: TestComposite2LimbDarkenningParity\n"); return 1; }
     if (!TestStereoLensFlareAspectAndHalo()) { std::fprintf(stderr, "FAIL: TestStereoLensFlareAspectAndHalo\n"); return 1; }
     if (!TestBuildKatanaFixedBillboardViewPair()) { std::fprintf(stderr, "FAIL: TestBuildKatanaFixedBillboardViewPair\n"); return 1; }
+    if (!TestVolumetricFogTemporalController()) { std::fprintf(stderr, "FAIL: TestVolumetricFogTemporalController\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

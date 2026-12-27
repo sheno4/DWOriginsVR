@@ -563,11 +563,11 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR hmdFwd = XMVectorScale(hmdFwdRaw, 1.0f / hmdDist);
 
-    // Follow horizontal HMD yaw beyond a 15 deg deadzone via a gentle C1 cubic
-    // Hermite ramp (15..60 deg, max slope 1.80x instead of the old 2.75x snap
-    // over 15..30 deg) so normal seated glances keep CSM & VolumetricFog
-    // TertiaryShadow (+0x50) 100% stationary while wider turns sweep smoothly
-    // without flashing shadows across fire smoke/glow or clipping outer edges.
+    // Follow horizontal HMD yaw beyond a compact 5 deg deadzone via a gentle C1
+    // cubic Hermite ramp (5..25 deg, max slope 1.68x, max angular lag 7.1 deg)
+    // so micro head tremor keeps CSM cascades 100% stationary while keeping the
+    // shadow frustum cuboid tight enough to preserve flatscreen-grade shadow
+    // texel density and avoid SlopeScaledDepthBias silhouette erosion on soldiers.
     float appliedYaw = 0.0f;
     const float gpHx = XMVectorGetX(gpFwd);
     const float gpHz = XMVectorGetZ(gpFwd);
@@ -580,8 +580,8 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         const float crossH = gpHz * hmdHx - gpHx * hmdHz;
         const float deltaYaw = std::atan2(crossH, dotH);
         constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
-        constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
-        constexpr float kYawFullTrackRad = 60.0f * kDegToRad;
+        constexpr float kYawDeadzoneRad = 5.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 25.0f * kDegToRad;
         constexpr float kYawSpanRad = kYawFullTrackRad - kYawDeadzoneRad;
         const float absYaw = std::fabs(deltaYaw);
         if (absYaw >= kYawFullTrackRad) {
@@ -615,20 +615,30 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR stabAt = XMVectorAdd(stabEye, XMVectorScale(stabFwd, gpDist));
 
-    // Normalize shadow frustum to a constant wide symmetric bounding lens that
-    // encloses the input projection PLUS the yaw deadzone and vertical pitch range
-    // so distant CSM cascades never clip at either eye's FOV edge.
+    // Normalize shadow frustum to a tight, strictly idempotent symmetric lens.
+    // Katana's Csm2a_1 (0x1f09fda) fits directional WorldShadow cascades around
+    // a non-tapered cuboid [-far*tanX, +far*tanX] x [-far*tanY, +far*tanY] x
+    // [-far, -near] (flatscreen uses tanX=0.736, tanY=0.414; only CharaShadow
+    // for the protagonist overrides this with a tight ~2m world AABB at
+    // 0x1f0a0ec). Multiplying VR eye tangents by 1.80x/1.45x blew the cuboid up
+    // to 17x-28x flatscreen area, stretching shadow texels 4x-5x and causing
+    // WorldShadowRenderer's SlopeScaledDepthBias to erode soldier shadows into
+    // razor-thin sticks. Bounding tanX to [1.35, 1.45] (covering full outer VR
+    // FOV + 7.1 deg max yaw lag) and capping tanY to 0.78 (76 deg full vertical
+    // box, nearly 2x flatscreen without wasting texels on empty sky/bedrock)
+    // cuts cuboid area 5x-8x while remaining bit-identical on repeated calls and
+    // across symmetric vs asymmetric projections.
     const float clipWScale = -fields.projection._34;
     const float maxTanX = (1.0f + std::fabs(fields.projection._31)) * clipWScale / fields.projection._11;
     const float maxTanY = (1.0f + std::fabs(fields.projection._32)) * clipWScale / fields.projection._22;
     if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
         return false;
     }
-    constexpr float kShadowHorizPad = 1.80f;
-    constexpr float kShadowVertPad = 1.45f;
-    constexpr float kMaxShadowTan = 2.95f;
-    const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
-    const float shadowTanY = std::fmin(maxTanY * kShadowVertPad, kMaxShadowTan);
+    constexpr float kMinShadowTanX = 1.35f;
+    constexpr float kMaxShadowTanX = 1.45f;
+    constexpr float kMaxShadowTanY = 0.78f;
+    const float shadowTanX = std::clamp(maxTanX, kMinShadowTanX, kMaxShadowTanX);
+    const float shadowTanY = std::fmin(maxTanY, kMaxShadowTanY);
 
     fields.projection._11 = clipWScale / shadowTanX;
     fields.projection._22 = clipWScale / shadowTanY;
@@ -1231,6 +1241,111 @@ bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
     std::memcpy(frustum.data(), planes.data(), sizeof(planes));
     std::memcpy(frustum.data() + 0x60, signBytes.data(), signBytes.size());
     return true;
+}
+
+KatanaVolumetricFogTemporalDecision KatanaVolumetricFogTemporalController::Evaluate(
+    std::size_t eye,
+    std::uintptr_t volFogState,
+    std::uint64_t frameSerial,
+    std::span<const std::byte, 64> viewMatrix,
+    std::span<const std::byte, 16> eyePosition,
+    float nativeTemporalFactor) noexcept {
+    KatanaVolumetricFogTemporalDecision fresh{};
+    if (eye >= eyes_.size() || volFogState == 0u) {
+        return fresh;
+    }
+
+    XMFLOAT4X4 view{};
+    XMFLOAT4 pos{};
+    std::memcpy(&view, viewMatrix.data(), sizeof(view));
+    std::memcpy(&pos, eyePosition.data(), sizeof(pos));
+    if (!IsFinite(view) || !IsFinite(pos)) {
+        return fresh;
+    }
+
+    // Column 2 of row-vector right-handed View is the world-space camera back axis (-forward).
+    const float bx = view._13;
+    const float by = view._23;
+    const float bz = view._33;
+    const float bLen = std::sqrt(bx * bx + by * by + bz * bz);
+    if (!std::isfinite(bLen) || bLen <= 1.0e-4f) {
+        return fresh;
+    }
+    const std::array<float, 3> curBack{bx / bLen, by / bLen, bz / bLen};
+    const std::array<float, 3> curEye{pos.x, pos.y, pos.z};
+
+    const auto& other = eyes_[eye ^ 1u];
+    const bool sharedWithOtherEye =
+        other.valid && other.volFogState == volFogState &&
+        frameSerial != 0u && other.frameSerial == frameSerial;
+
+    auto& self = eyes_[eye];
+    const bool hasPrevious = self.valid && self.volFogState == volFogState;
+    const std::array<float, 3> prevBack = self.backDir;
+    const std::array<float, 3> prevEye = self.eyePos;
+
+    self.volFogState = volFogState;
+    self.frameSerial = frameSerial;
+    self.backDir = curBack;
+    self.eyePos = curEye;
+    self.valid = true;
+
+    if (sharedWithOtherEye) {
+        fresh.sharedStateFallback = true;
+        return fresh;
+    }
+
+    if (!std::isfinite(nativeTemporalFactor) || nativeTemporalFactor <= 0.0f) {
+        return KatanaVolumetricFogTemporalDecision{
+            std::isfinite(nativeTemporalFactor) ? nativeTemporalFactor : -1.0f,
+            true,
+            false};
+    }
+
+    if (!hasPrevious) {
+        return fresh;
+    }
+
+    const float dx = curEye[0] - prevEye[0];
+    const float dy = curEye[1] - prevEye[1];
+    const float dz = curEye[2] - prevEye[2];
+    const float moveDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    constexpr float kTeleportDistUnits = 450.0f;  // 4.5 m per frame -> camera cut/teleport
+    if (!std::isfinite(moveDist) || moveDist >= kTeleportDistUnits) {
+        return fresh;
+    }
+
+    const float dotBack = std::clamp(
+        curBack[0] * prevBack[0] + curBack[1] * prevBack[1] + curBack[2] * prevBack[2],
+        -1.0f, 1.0f);
+    constexpr float kRadToDeg = 180.0f / std::numbers::pi_v<float>;
+    const float angleDeg = std::acos(dotBack) * kRadToDeg;
+
+    // Preserve 100% of Katana's native 16-frame 4x4 temporal super-sampling for
+    // steady viewing and smooth HMD / stick rotation (<= 2.5 deg/frame, ~180-225 deg/s),
+    // smoothly taper over 2.5..6.0 deg/frame, and cleanly reset to -1.0f on rapid
+    // head whips (>= 6.0 deg/frame) so out-of-frustum clamp-to-edge sunbeams never smear.
+    constexpr float kFullTemporalMaxDeg = 2.5f;
+    constexpr float kZeroTemporalMinDeg = 6.0f;
+    constexpr float kMinTemporalForJitter = 0.35f;
+    if (angleDeg >= kZeroTemporalMinDeg) {
+        return fresh;
+    }
+    const float keep = (angleDeg <= kFullTemporalMaxDeg)
+                           ? 1.0f
+                           : (kZeroTemporalMinDeg - angleDeg) / (kZeroTemporalMinDeg - kFullTemporalMaxDeg);
+    const float effective = nativeTemporalFactor * keep;
+    if (effective <= 0.0f) {
+        return fresh;
+    }
+    return KatanaVolumetricFogTemporalDecision{
+        effective,
+        effective < kMinTemporalForJitter,
+        false};
+}
+
+void KatanaVolumetricFogTemporalController::Reset() noexcept {
+    eyes_ = {};
 }
 
 }  // namespace dwvr

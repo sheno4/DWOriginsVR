@@ -23,7 +23,14 @@ thread_local std::uint64_t rearmShadowFrameSerial{};
 thread_local std::array<std::uint32_t, 2> eyeWorldShadowKeys{};
 thread_local std::array<bool, 2> eyeWorldShadowKeyInit{};
 thread_local StereoStaticShadowCacheState staticShadowCacheState{};
-thread_local std::array<const void*, 2> lastVolFogStates{};
+thread_local KatanaVolumetricFogTemporalController volFogTemporalController{};
+struct StabilizedShadowMasterEntry {
+    std::uintptr_t address{};
+    std::array<std::byte, 64> viewMatrix{};
+    bool valid{};
+};
+thread_local std::array<StabilizedShadowMasterEntry, 2> stabilizedShadowMasterCams{};
+std::atomic<bool> loggedVolFogSharedStateFallback{};
 std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSharedLocalLightShadows{};
 std::atomic<bool> loggedSsaoAsymmetricRays{};
@@ -321,23 +328,31 @@ void EnableVolFogRightPointShadow(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
-    if (!recording.pair || !ctx.rbx) {
+void ControlVolumetricFogStereoTemporal(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || !ctx.rbx || !ctx.rsi || !ctx.r14) {
         return;
     }
     const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    lastVolFogStates[eye] = ReadAt<const void*>(ctx.rbx + 0x28);
-    // Apply Katana's native fresh-frame sentinel (-1.0f in xmm12 -> cb1[11].y)
-    // AND disable Katana's 4x4 sub-froxel spatial jitter (ebp = 0xffffffff ->
-    // cvtdq2ps -> -1.0f in [rbx+0x1e0] -> cb1[11].x, matching 0x2661b9d / 0x2662182).
-    // In VolumetricFogScatter CS (0xA9910DB8.g1s L219-L235), the 16-entry icb[0..15]
-    // 4x4 spatial jitter assumes 90-95% temporal accumulation (cb1[11].y > 0) to smooth
-    // out shadow-edge offsets; leaving jitter active while temporal blending is disabled
-    // exposes a raw frustum-locked 4x4 froxel shadow grid across fire/point-light glow.
-    ctx.xmm12.f32[0] = -1.0f;
-    ctx.rbp = 0xffffffffu;
-    if (FirstReport(Stage::VolumetricFogStereoFresh)) {
-        Log("Katana disabled volumetric fog temporal blending and 4x4 sub-froxel jitter in VR to prevent light ghosting and shadow grid artifacts.");
+    const std::span<const std::byte, 64> viewMatrix{
+        reinterpret_cast<const std::byte*>(ctx.rsi + 0x70), 64};
+    const std::span<const std::byte, 16> eyePosition{
+        reinterpret_cast<const std::byte*>(ctx.rsi), 16};
+    const auto decision = volFogTemporalController.Evaluate(
+        eye, ctx.r14, recording.pair->frameSerial, viewMatrix, eyePosition, ctx.xmm12.f32[0]);
+    ctx.xmm12.f32[0] = decision.temporalFactor;
+    if (decision.disableJitter) {
+        ctx.rbp = 0xffffffffu;
+    }
+    if (decision.sharedStateFallback) {
+        if (!loggedVolFogSharedStateFallback.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana detected shared VolumetricFogState across stereo eyes and fell back to fresh-frame mode.");
+        }
+    } else if (decision.temporalFactor > 0.0f) {
+        if (FirstReport(Stage::VolFogSeparateStateKept)) {
+            Log("Katana preserved per-eye motion-adaptive VolumetricFog temporal smoothing and 4x4 Halton jitter across independent stereo VolFogStates.");
+        }
+    } else if (FirstReport(Stage::VolumetricFogStereoFresh)) {
+        Log("Katana reset VolumetricFog temporal history cleanly on rapid HMD turn or fresh frame to avoid border light ghosting.");
     }
 }
 
@@ -686,14 +701,22 @@ void StabilizeShadowMasterCamera(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rbx) {
         return;
     }
+    constexpr std::size_t kSlotIndex = (DstOffset == 0x190) ? 0u : 1u;
+    auto& slot = stabilizedShadowMasterCams[kSlotIndex];
+    slot.valid = false;
     std::array<std::byte, 48> gameplayEyeAtUp{};
     if (!TryGetKatanaGameplayEyeAtUp(ctx.rbx, gameplayEyeAtUp)) {
         return;
     }
-    auto* dstCam = reinterpret_cast<std::byte*>(ctx.rbp + DstOffset);
-    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp, false) &&
-        !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
-        Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+    const auto dstAddr = static_cast<std::uintptr_t>(ctx.rbp + DstOffset);
+    auto* dstCam = reinterpret_cast<std::byte*>(dstAddr);
+    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp, false)) {
+        slot.address = dstAddr;
+        std::memcpy(slot.viewMatrix.data(), dstCam + 0x80, slot.viewMatrix.size());
+        slot.valid = true;
+        if (!loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+        }
     }
 }
 
@@ -708,8 +731,17 @@ void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
     if (!srcView) {
         return;
     }
-    std::array<std::byte, 48> gameplayEyeAtUp{};
     const std::span<const std::byte, 64> srcViewMatrix{reinterpret_cast<const std::byte*>(srcView + 0x80), 64};
+    for (const auto& entry : stabilizedShadowMasterCams) {
+        if (entry.valid && entry.address == srcView &&
+            std::memcmp(srcViewMatrix.data(), entry.viewMatrix.data(), entry.viewMatrix.size()) == 0) {
+            // srcView is ShadowMaster's already-stabilized stack copy ([rbp+0x190] or
+            // [rbp+0x3c80]). Skip re-stabilizing so the yaw Hermite ramp and shadow
+            // cuboid are never applied twice.
+            return;
+        }
+    }
+    std::array<std::byte, 48> gameplayEyeAtUp{};
     if (!TryGetKatanaGameplayEyeAtUpForCamera(srcView, srcViewMatrix, gameplayEyeAtUp)) {
         return;
     }
@@ -993,8 +1025,8 @@ constexpr std::array kShadowFxSites{
     Site{0x2373286, kClusterCullFrustum2Bytes, &FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum2>},
     Site{0x1ed182d, kVolFogSkyLightBytes, &SupplyVolFogRightSkyLight},
     Site{0x1cab78b, kVolFogHelperSlotBytes, &EnableVolFogRightPointShadow},
-    Site{0x2661c2f, kVolumetricFogHistory1Bytes, &DisableVolumetricFogCrossEyeHistory},
-    Site{0x2662214, kVolumetricFogHistory2Bytes, &DisableVolumetricFogCrossEyeHistory},
+    Site{0x2661c2f, kVolumetricFogHistory1Bytes, &ControlVolumetricFogStereoTemporal},
+    Site{0x2662214, kVolumetricFogHistory2Bytes, &ControlVolumetricFogStereoTemporal},
     Site{0x1f9c415, kOldEffectSlot0Bytes, &EnableRightOldEffectPass},
     Site{0x1fd2757, kApplyAspectBytes, &FixApplyAspect},
     Site{0x28942a4, kLensFlareAspectBytes, &FixGlareHardcodedAspect},
