@@ -150,6 +150,7 @@ bool TryGetPostBuildLightCameraOrMatrix(std::uintptr_t camera, std::span<const s
 bool TryGetBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                 std::array<std::byte, 48>& outGameplayEyeAtUp,
                                 std::array<float, 3>& outHeadForward) noexcept;
+void RecordBinocularCullViewProj(const KatanaEyeCameras& cameras, float fovPadding) noexcept;
 bool TryClaimPostBuildLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept;

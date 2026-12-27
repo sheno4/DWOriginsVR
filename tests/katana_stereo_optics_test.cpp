@@ -2049,30 +2049,30 @@ bool TestVolumetricFogTemporalController() {
         return false;
     }
 
-    // 2. Steady gaze & smooth turn (2.0 deg/frame <= 2.5 deg/frame) preserve 100% native
-    //    temporal smoothing + 4x4 Halton jitter independently per eye.
-    const auto [v2, e2] = makePose(2.0f, {10.0f, 160.0f, 0.0f});
-    const auto f2L = ctrl.Evaluate(0, kLeftState, 2, v2, e2, kNativeTemporal);
-    const auto f2R = ctrl.Evaluate(1, kRightState, 2, v2, e2, kNativeTemporal);
+    // 2. Steady gaze & brisk smooth turn (4.0 deg/frame <= 4.5 deg/frame) preserve 100%
+    //    native temporal smoothing + 4x4 Halton jitter independently per eye.
+    const auto [v4, e4] = makePose(4.0f, {10.0f, 160.0f, 0.0f});
+    const auto f2L = ctrl.Evaluate(0, kLeftState, 2, v4, e4, kNativeTemporal);
+    const auto f2R = ctrl.Evaluate(1, kRightState, 2, v4, e4, kNativeTemporal);
     if (!Near(f2L.temporalFactor, kNativeTemporal, 1.0e-5f) || f2L.disableJitter ||
         !Near(f2R.temporalFactor, kNativeTemporal, 1.0e-5f) || f2R.disableJitter) {
-        std::fprintf(stderr, "FAIL: VolFog smooth 2 deg turn did not preserve native temporal/jitter\n");
+        std::fprintf(stderr, "FAIL: VolFog smooth 4 deg turn did not preserve native temporal/jitter\n");
         return false;
     }
 
-    // 3. Moderate-fast turn (4.25 deg/frame -> midpoint of 2.5..6.0 deg ramp -> keep=0.5)
+    // 3. Fast turn (7.0 deg/frame -> midpoint of 4.5..9.5 deg ramp -> keep=0.5)
     //    tapers temporal smoothly while keeping jitter enabled (>= 0.35).
-    const auto [vMid, eMid] = makePose(6.25f, {15.0f, 160.0f, 0.0f});
+    const auto [vMid, eMid] = makePose(11.0f, {15.0f, 160.0f, 0.0f});
     const auto f3L = ctrl.Evaluate(0, kLeftState, 3, vMid, eMid, kNativeTemporal);
     if (!Near(f3L.temporalFactor, kNativeTemporal * 0.5f, 1.0e-3f) || f3L.disableJitter) {
-        std::fprintf(stderr, "FAIL: VolFog 4.25 deg taper mismatch (%g, jitterOff=%d)\n",
+        std::fprintf(stderr, "FAIL: VolFog 7.0 deg taper mismatch (%g, jitterOff=%d)\n",
                      f3L.temporalFactor, f3L.disableJitter ? 1 : 0);
         return false;
     }
 
-    // 4. Near-whip turn (5.2 deg/frame -> keep=0.2286 -> effective ~0.21 < 0.35) suppresses
+    // 4. Near-whip turn (8.4 deg/frame -> keep=0.22 -> effective ~0.20 < 0.35) suppresses
     //    4x4 jitter so low temporal weight never exposes raw dither grid.
-    const auto [vNearWhip, eNearWhip] = makePose(11.45f, {15.0f, 160.0f, 0.0f});
+    const auto [vNearWhip, eNearWhip] = makePose(19.4f, {15.0f, 160.0f, 0.0f});
     const auto f4L = ctrl.Evaluate(0, kLeftState, 4, vNearWhip, eNearWhip, kNativeTemporal);
     if (f4L.temporalFactor <= 0.0f || f4L.temporalFactor >= 0.35f || !f4L.disableJitter) {
         std::fprintf(stderr, "FAIL: VolFog low-temporal jitter gate failed (%g, jitterOff=%d)\n",
@@ -2080,8 +2080,8 @@ bool TestVolumetricFogTemporalController() {
         return false;
     }
 
-    // 5. Fast head whip (7.0 deg/frame >= 6.0 deg/frame) resets cleanly to -1.0f + no jitter.
-    const auto [vWhip, eWhip] = makePose(18.45f, {15.0f, 160.0f, 0.0f});
+    // 5. Extreme head whip (10.5 deg/frame >= 9.5 deg/frame) resets cleanly to -1.0f + no jitter.
+    const auto [vWhip, eWhip] = makePose(29.9f, {15.0f, 160.0f, 0.0f});
     const auto f5L = ctrl.Evaluate(0, kLeftState, 5, vWhip, eWhip, kNativeTemporal);
     if (f5L.temporalFactor != -1.0f || !f5L.disableJitter) {
         std::fprintf(stderr, "FAIL: VolFog fast whip did not reset temporal history\n");
@@ -2089,7 +2089,7 @@ bool TestVolumetricFogTemporalController() {
     }
 
     // 6. Camera teleport (>= 450 cm = 4.5 m in 1 frame) resets cleanly even with 0 deg rotation.
-    const auto [vTele, eTele] = makePose(18.45f, {600.0f, 160.0f, 0.0f});
+    const auto [vTele, eTele] = makePose(29.9f, {600.0f, 160.0f, 0.0f});
     const auto f6L = ctrl.Evaluate(0, kLeftState, 6, vTele, eTele, kNativeTemporal);
     if (f6L.temporalFactor != -1.0f || !f6L.disableJitter) {
         std::fprintf(stderr, "FAIL: VolFog camera teleport did not reset temporal history\n");
@@ -2110,6 +2110,51 @@ bool TestVolumetricFogTemporalController() {
     const auto sharedR = ctrl.Evaluate(1, kLeftState, 10, v0, e0, kNativeTemporal);
     if (sharedR.temporalFactor != -1.0f || !sharedR.disableJitter || !sharedR.sharedStateFallback) {
         std::fprintf(stderr, "FAIL: VolFog shared-state safety fallback did not trigger\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestBinocularCullVpCache() {
+    auto native = MakeNativeReverseDepthCamera();
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+    const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f, false);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: KatanaEyeCameras::Build failed in TestBinocularCullVpCache\n");
+        return false;
+    }
+    std::array<std::byte, 64> leftView{}, rightView{}, unionVp{};
+    if (!built->CopyEyeViewMatrix(0, leftView) || !built->CopyEyeViewMatrix(1, rightView) ||
+        !built->BuildBinocularCullingViewProj(unionVp, 1.60f)) {
+        std::fprintf(stderr, "FAIL: CopyEyeViewMatrix or BuildBinocularCullingViewProj failed\n");
+        return false;
+    }
+    if (leftView == rightView) {
+        std::fprintf(stderr, "FAIL: left and right eye view matrices should differ by IPD\n");
+        return false;
+    }
+    KatanaBinocularCullVpCache cache{};
+    cache.RecordPair(leftView, rightView, unionVp);
+    std::array<std::byte, 64> foundLeft{}, foundRight{}, foundMiss{};
+    if (!cache.TryLookupUnionViewProj(leftView, foundLeft) || foundLeft != unionVp) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache missed left eye view\n");
+        return false;
+    }
+    if (!cache.TryLookupUnionViewProj(rightView, foundRight) || foundRight != unionVp) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache missed right eye view\n");
+        return false;
+    }
+    // Unrelated camera matrix (e.g. native 2D gameplay camera) must NOT match.
+    std::array<std::byte, 64> nativeView{};
+    std::memcpy(nativeView.data(), native.data() + 0x80, 64);
+    if (cache.TryLookupUnionViewProj(nativeView, foundMiss)) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache matched unrelated camera view\n");
         return false;
     }
     return true;
@@ -2143,6 +2188,7 @@ int main() {
     if (!TestStereoLensFlareAspectAndHalo()) { std::fprintf(stderr, "FAIL: TestStereoLensFlareAspectAndHalo\n"); return 1; }
     if (!TestBuildKatanaFixedBillboardViewPair()) { std::fprintf(stderr, "FAIL: TestBuildKatanaFixedBillboardViewPair\n"); return 1; }
     if (!TestVolumetricFogTemporalController()) { std::fprintf(stderr, "FAIL: TestVolumetricFogTemporalController\n"); return 1; }
+    if (!TestBinocularCullVpCache()) { std::fprintf(stderr, "FAIL: TestBinocularCullVpCache\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

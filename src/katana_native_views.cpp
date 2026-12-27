@@ -432,6 +432,9 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
             job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
                 camera, frame.head, frame.views, kUnitsPerMeter, frame.symmetricProjection);
         }
+        if (job.effectsCameras) {
+            RecordBinocularCullViewProj(*job.effectsCameras, 1.65f);
+        }
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
         constexpr float zeroRoll = 0.0f;
@@ -521,6 +524,9 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         }
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
                                               kUnitsPerMeter, job.request->frame.symmetricProjection);
+        if (job.cameras) {
+            RecordBinocularCullViewProj(*job.cameras, 1.60f);
+        }
     }
     if (slot == kKatanaStereoRightSlot && job.cameras && job.package == ctx.rsi && job.hasPrimaryCamera) {
         primaryCameraClone.owner = imageModule;

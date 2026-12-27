@@ -44,6 +44,8 @@ PreparedStereoFastCache preparedFastCache{};
 HeadTrackingFastSnapshot trackingFastSnapshot{};
 SRWLOCK postBuildLightLock = SRWLOCK_INIT;
 KatanaPostBuildLightCameraCache postBuildLightCache{};
+SRWLOCK binocularCullVpLock = SRWLOCK_INIT;
+KatanaBinocularCullVpCache binocularCullVpCache{};
 
 void SeedCameraBanks(std::byte* package, std::size_t offset, const KatanaCameraPayload& previous) noexcept {
     // 0x18A25B0 and 0x189FE99 compensate for dropped simulation jobs via
@@ -286,6 +288,19 @@ void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, b
     postBuildLightCache.RecordView(reinterpret_cast<std::uintptr_t>(view), package, isPrimaryEye, gameplayEyeAtUp,
                                    renderedViewMatrix, headForward);
     ReleaseSRWLockExclusive(&postBuildLightLock);
+}
+
+void RecordBinocularCullViewProj(const KatanaEyeCameras& cameras, float fovPadding) noexcept {
+    std::array<std::byte, 64> leftView{};
+    std::array<std::byte, 64> rightView{};
+    std::array<std::byte, 64> unionVp{};
+    if (!cameras.CopyEyeViewMatrix(0, leftView) || !cameras.CopyEyeViewMatrix(1, rightView) ||
+        !cameras.BuildBinocularCullingViewProj(unionVp, fovPadding)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&binocularCullVpLock);
+    binocularCullVpCache.RecordPair(leftView, rightView, unionVp);
+    ReleaseSRWLockExclusive(&binocularCullVpLock);
 }
 
 bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
@@ -558,6 +573,17 @@ bool TryGetKatanaBillboardCameraBasis(std::uintptr_t camera, std::span<const std
                                       std::array<std::byte, 48>& outGameplayEyeAtUp,
                                       std::array<float, 3>& outHeadForward) noexcept {
     return TryGetBillboardCameraBasis(camera, viewMatrix, outGameplayEyeAtUp, outHeadForward);
+}
+
+bool TryGetKatanaBinocularCullViewProj(std::span<const std::byte, 64> eyeViewMatrix,
+                                       std::array<std::byte, 64>& outUnionViewProj) noexcept {
+    if (!ready.load(std::memory_order_acquire) || flat2dPresentation.load(std::memory_order_acquire)) {
+        return false;
+    }
+    AcquireSRWLockShared(&binocularCullVpLock);
+    const bool found = binocularCullVpCache.TryLookupUnionViewProj(eyeViewMatrix, outUnionViewProj);
+    ReleaseSRWLockShared(&binocularCullVpLock);
+    return found;
 }
 
 }  // namespace dwvr

@@ -31,6 +31,7 @@ struct StabilizedShadowMasterEntry {
 };
 thread_local std::array<StabilizedShadowMasterEntry, 2> stabilizedShadowMasterCams{};
 std::atomic<bool> loggedVolFogSharedStateFallback{};
+std::atomic<bool> loggedOldEffectEmitterCullBinocular{};
 std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSharedLocalLightShadows{};
 std::atomic<bool> loggedSsaoAsymmetricRays{};
@@ -406,7 +407,11 @@ void FallbackRightDecalRoad(SafetyHookContext& ctx) noexcept {
 
 void MirrorVfxSlotOpacity(SafetyHookContext& ctx, std::uint32_t slot, std::uintptr_t flagsPtr,
                           std::uintptr_t effectObj) noexcept {
-    if (!recording.pair || !flagsPtr || !effectObj) {
+    // 0x2190EA0 / 0x21913F0 run on scene job worker threads (called from
+    // 0x1EA5D14 / 0x1EA63D8) where thread_local recording.pair is always null.
+    // Gate on cross-thread ready + live 3D stereo state instead.
+    if (!ready.load(std::memory_order_acquire) || IsKatanaFlat2dPresentation() ||
+        !flagsPtr || !effectObj) {
         return;
     }
     if ((ReadAt<std::uint32_t>(flagsPtr + 0x24) & 0x80u) == 0) {
@@ -434,6 +439,29 @@ void MirrorVfxSlotOpacityA(SafetyHookContext& ctx) noexcept {
 
 void MirrorVfxSlotOpacityB(SafetyHookContext& ctx) noexcept {
     MirrorVfxSlotOpacity(ctx, static_cast<std::uint32_t>(ctx.rbp), ctx.rbx, ctx.rsi);
+}
+
+void WidenOldEffectEmitterCullFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rsp || ctx.rdx != ctx.rsp + 0x110) {
+        return;
+    }
+    // 0x241F100 (OldEffect::IsEmitterCulled, called at 0x21902EA, 0x2190CE4,
+    // 0x24656B3) copied headerless CameraFields onto [rsp+0x20..+0x16F] (view at
+    // [rsp+0x90], viewProj at [rsp+0x110]) and is about to extract a tight
+    // single-eye frustum via Frustum::SetFromViewProj (0x24D2740) at 0x241F23C.
+    // Substitute the shared 1.60x binocular union ViewProjection for BOTH eyes
+    // so arrow-rain barrages and wide VFX emitters never appear in only one eye
+    // or get prematurely culled at asymmetric eye edges.
+    std::array<std::byte, 64> unionVp{};
+    const std::span<const std::byte, 64> eyeView{
+        reinterpret_cast<const std::byte*>(ctx.rsp + 0x90), 64};
+    if (!TryGetKatanaBinocularCullViewProj(eyeView, unionVp)) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rdx), unionVp.data(), unionVp.size());
+    if (!loggedOldEffectEmitterCullBinocular.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana widened OldEffect::IsEmitterCulled (0x241F23C) to shared binocular union frustum for both eyes.");
+    }
 }
 
 void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
@@ -944,6 +972,9 @@ constexpr std::uint8_t kVfxSlotOpacityABytes[]{
 constexpr std::uint8_t kVfxSlotOpacityBBytes[]{
     0x49, 0x8b, 0x47, 0x18, 0x48, 0x8d, 0xaf, 0x00, 0x01, 0x00, 0x00, 0xf3, 0x0f, 0x11, 0x80, 0x08,
 };
+constexpr std::uint8_t kOldEffectEmitterCullFrustumBytes[]{
+    0xe8, 0xff, 0x34, 0x0b, 0x00, 0x48, 0x8d, 0x94, 0x24, 0xc0, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x8c,
+};
 constexpr std::uint8_t kDeferredPointShadowGateBytes[]{
     0xff, 0xc9, 0x83, 0xf9, 0x0e, 0x76, 0x17, 0x48, 0x8b, 0x05, 0x3c, 0xb3, 0xc2, 0x01, 0x48, 0x85,
 };
@@ -1042,6 +1073,7 @@ constexpr std::array kShadowFxSites{
     Site{0x1ec7c00, kDecalRoadBytes, &FallbackRightDecalRoad},
     Site{0x2190f0a, kVfxSlotOpacityABytes, &MirrorVfxSlotOpacityA},
     Site{0x2191463, kVfxSlotOpacityBBytes, &MirrorVfxSlotOpacityB},
+    Site{0x241f23c, kOldEffectEmitterCullFrustumBytes, &WidenOldEffectEmitterCullFrustum},
 };
 
 }  // namespace

@@ -150,11 +150,12 @@ void WidenOldEffectFrustum(SafetyHookContext& ctx) noexcept {
     }
     // 0x2416590 (OldEffectFrustum, 10 callers) builds a symmetric culling cone from
     // CameraFields.verticalFov (+0x138) and aspect (+0x13C), ignoring P._31/P._32.
-    // Under VR (including View 1 HUD-aligned morale VFX 0x280/0x281 and screen-edge
-    // effects), widen (xmm6=tanX, xmm8=tanY) to the outer asymmetric tangents with
-    // generous 1.50x padding so wide multi-particle emitters never pop off when their
-    // emitter origin crosses the eye boundary while particles remain visible inside.
-    constexpr float kOldEffectFrustumPad = 1.50f;
+    // Under VR (including View 1 HUD-aligned morale VFX 0x280/0x281, screen-edge
+    // effects, and wide arrow-rain barrages), widen (xmm6=tanX, xmm8=tanY) to the
+    // outer asymmetric tangents with generous 1.65x padding so wide multi-particle
+    // emitters never pop off when their emitter origin crosses the eye boundary
+    // while particles remain visible inside.
+    constexpr float kOldEffectFrustumPad = 1.65f;
     constexpr float kMaxOldEffectTan = 5.6712818f;  // tan(80 degrees)
     float targetTanX = ctx.xmm6.f32[0];
     float targetTanY = ctx.xmm8.f32[0];

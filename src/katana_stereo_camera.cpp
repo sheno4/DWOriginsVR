@@ -1167,6 +1167,54 @@ bool KatanaEyeCameras::BuildBinocularCullingCameraFields(std::span<std::byte, 0x
     return true;
 }
 
+bool KatanaEyeCameras::CopyEyeViewMatrix(std::size_t eye, std::span<std::byte, 64> outView) const noexcept {
+    if (eye >= cameras_.size()) {
+        return false;
+    }
+    constexpr std::size_t kViewOffset = cameraFieldsOffset + offsetof(CameraFields, view);
+    std::memcpy(outView.data(), cameras_[eye].data() + kViewOffset, outView.size());
+    return true;
+}
+
+bool KatanaEyeCameras::BuildBinocularCullingViewProj(std::span<std::byte, 64> outViewProj,
+                                                     float fovPadding) const noexcept {
+    return BuildKatanaBinocularUnionViewProj(cameras_[0], cameras_[1], outViewProj, fovPadding);
+}
+
+void KatanaBinocularCullVpCache::RecordPair(std::span<const std::byte, 64> leftView,
+                                            std::span<const std::byte, 64> rightView,
+                                            std::span<const std::byte, 64> unionViewProj) noexcept {
+    auto& slot = entries_[nextSlot_];
+    std::memcpy(slot.leftView.data(), leftView.data(), slot.leftView.size());
+    std::memcpy(slot.rightView.data(), rightView.data(), slot.rightView.size());
+    std::memcpy(slot.unionViewProj.data(), unionViewProj.data(), slot.unionViewProj.size());
+    slot.valid = true;
+    nextSlot_ = (nextSlot_ + 1u) % kCapacity;
+}
+
+bool KatanaBinocularCullVpCache::TryLookupUnionViewProj(
+    std::span<const std::byte, 64> eyeView,
+    std::array<std::byte, 64>& outUnionViewProj) const noexcept {
+    for (std::size_t step = 0; step < kCapacity; ++step) {
+        const std::size_t idx = (nextSlot_ + kCapacity - 1u - step) % kCapacity;
+        const auto& entry = entries_[idx];
+        if (!entry.valid) {
+            continue;
+        }
+        if (std::memcmp(entry.leftView.data(), eyeView.data(), eyeView.size()) == 0 ||
+            std::memcmp(entry.rightView.data(), eyeView.data(), eyeView.size()) == 0) {
+            outUnionViewProj = entry.unionViewProj;
+            return true;
+        }
+    }
+    return false;
+}
+
+void KatanaBinocularCullVpCache::Reset() noexcept {
+    entries_ = {};
+    nextSlot_ = 0u;
+}
+
 bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
                                        std::span<const std::byte> rightCamera,
                                        std::span<std::byte, 64> outViewProj,
@@ -1322,11 +1370,13 @@ KatanaVolumetricFogTemporalDecision KatanaVolumetricFogTemporalController::Evalu
     const float angleDeg = std::acos(dotBack) * kRadToDeg;
 
     // Preserve 100% of Katana's native 16-frame 4x4 temporal super-sampling for
-    // steady viewing and smooth HMD / stick rotation (<= 2.5 deg/frame, ~180-225 deg/s),
-    // smoothly taper over 2.5..6.0 deg/frame, and cleanly reset to -1.0f on rapid
-    // head whips (>= 6.0 deg/frame) so out-of-frustum clamp-to-edge sunbeams never smear.
-    constexpr float kFullTemporalMaxDeg = 2.5f;
-    constexpr float kZeroTemporalMinDeg = 6.0f;
+    // steady viewing and smooth/brisk HMD or stick rotation (<= 4.5 deg/frame,
+    // ~320-400 deg/s at 72-90 Hz — keeping >95% of the screen inside prevUV [0,1]
+    // so distant fire halos stay smooth while turning), taper over 4.5..9.5 deg/frame,
+    // and cleanly reset to -1.0f on rapid head whips (>= 9.5 deg/frame) so
+    // out-of-frustum clamp-to-edge sunbeams never smear.
+    constexpr float kFullTemporalMaxDeg = 4.5f;
+    constexpr float kZeroTemporalMinDeg = 9.5f;
     constexpr float kMinTemporalForJitter = 0.35f;
     if (angleDeg >= kZeroTemporalMinDeg) {
         return fresh;

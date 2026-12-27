@@ -1,4 +1,4 @@
-# Katana Engine 二进制逆向知识库与 338 处 Hook 全景清单
+# Katana Engine 二进制逆向知识库与 339 处 Hook 全景清单
 
 本文档是 `DWOriginsVR` 针对《真三国无双：起源》（*DYNASTY WARRIORS: ORIGINS*）光荣特库摩自研 **Katana Engine（Direct3D 12）** 的**持久化逆向主索引**。所有新逆向结论、结构体偏移、函数签名、渲染图通道、寄存器约定与已排除假说统一沉淀于此，后续排查问题应**先查本表，再决定是否需要局部反汇编**，避免重复反编译。
 
@@ -8,7 +8,7 @@
 > - 文件大小：`66,051,064` 字节
 > - SHA-256：`5b8599854143ef7483b272dfa28f7cae616add6b2a8c31550c8a0c8eb1bd63d9`
 <!-- AUTO:HEADER_SUMMARY_START -->
-> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 338 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
+> - 静态审计结论：当前分支：`asymmetric-rendering`（`tools/audit_stereo_hooks.py` 校验 **20 个现役文件 / 339 处挂接点 / 0 项异常**；`main` 稳定基线为 18 个文件 / 279 处，`asymmetric-rendering` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）
 <!-- AUTO:HEADER_SUMMARY_END -->
 
 ---
@@ -103,12 +103,12 @@
 ---
 
 <!-- AUTO:SUBSYSTEM_TABLE_START -->
-## 2. 全部 338 处二进制挂接点按子系统分布总览
+## 2. 全部 339 处二进制挂接点按子系统分布总览
 
 | 源文件 | 挂接数 | 逆向职责与关键 RVA |
 | --- | ---: | --- |
 | `src/katana_scene_registration.cpp` | 61 | 9 处场景提供器分发、39 处 `Scene::Submit*`、世界遍历掩码/透明度镜像、灯光/阴影掩码与 OldEffect 合并镜像、右眼预曝光读回同步（`0x1EC27F4`） |
-| `src/katana_stereo_shadows_fx.cpp` | 48 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
+| `src/katana_stereo_shadows_fx.cpp` | 49 | 太阳定向光 CSM 共享与 `ShadowWrapper +0x08/+0x20` 替换（`0x1EF10B1`）、静态阴影脏标记与 `slot 6` 越界修复（`0xCB7450`/`0xCB752C`/`0x1EF1433`）、`ShadowMaster`（`0x1E9B9EF`/`0x1E9C782`）与 `Csm1..3` 7 处阴影相机稳定化（`0x1EBB827..0x1F267B2`）、点/聚光阴影槽位门控、体积雾、OldEffect 槽位、`Glare`/太阳投影历史、Meshlet 与（非对称分支）SSAO 射线/ClusterFrustum/CSM 扩宽/MotionBlur 历史隔离 |
 | `src/katana_stereo_asymmetric_fx.cpp` | 40 | 【仅 `asymmetric-rendering`】原生非对称视锥 7 大类引擎修正：SSAO 半径/射线（`0x236ECE7`/`0x236F85D`）、OldEffect 主/远平面投影与视锥扩宽（`0x246A744`/`0x246A877`/`0x24166F1`）、Shadow-caster `tanY` 与 7 处 FrustumCornerTwins、13 处 `View^-1` 第 2 行剪切、ClusterLight v2（`0x2382A26`/`0x2382EE7`）、StaticNature `0x264DB68`、RadialBlur 4 路径光学中心校准 |
 | `src/katana_stereo_sky.cpp` | 26 | `NatureSky` 四角光线方向重建（`0x2616E91`）、双眼共享 `#8 SkyAmbient` 预计算贴图（`0x1EE11A9`）、统一太阳光照输入与地平线裁剪（含非对称 Y 修正 `0x267CB5D`）、天空穹顶偏移、体积云采样相位、28 组风速累加器与 `VCLOUD` UV 同步（`0x2617FBE`） |
 | `src/katana_stereo_water_fx.cpp` | 18 | `WaterObjA` 与 `OceanSim` 双生体同步及 CPU/GPU FFT/`WaveRT` 只读共享：`FFT::Create` 种子（`0x26B9119`）、`dt` 同步（`0x1FC6DAC`）、涟漪冷却单次推进（`0x1EDAFA6`）、`OceanSim::Update` 入口/尾点同步与跳过右眼重复 CPU/GPU FFT、`OceanSim::Draw` 只读绑定左眼贴图、水面主/次投影保护（`0x2668B13`/`0x266B4B2`） |
@@ -127,7 +127,7 @@
 | `src/katana_stock_stereo_passes.cpp` | 4 | `BeginScene` 压栈守卫（`0x1FD6670`）、`EndScene` 主场景深度抓帧（`0x1FD718A`）、右眼 GBuffer/DirectOcclusion/场景色安全清屏（`0x1C54C07`）与封装图离开恢复（`0x1CA1009`） |
 | `src/katana_stereo_ui.cpp` | 2 | `#334` 常驻 HUD 黑/灰双底差值抠图（inline hook `SSL_Dispatch 0x1EEE600`）与 `HdrOutput Mode=3` 前纯眼图采集（`0x1CADD8C`） |
 | `src/katana_eye_output.cpp` | 1 | 眼输出队列刷新点（`0x22509A0`） |
-| **合计** | **338** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
+| **合计** | **339** | **覆盖 20 个现役源文件，0 处签名不匹配、0 处内部分支落入补丁区、0 处区间重叠** |
 <!-- AUTO:SUBSYSTEM_TABLE_END -->
 
 > 专项深度逆向文档：
@@ -227,8 +227,8 @@ VR 下自由抬头/低头/歪头时，若把头显实时眼相机直接喂给 Ka
 5. **非对称下 `BuildProj (0x23BFCF0)` 与 `PerspFovRh (0x197B160)` 的已知合法调用者**：`#334 StaticScreenLayout`（`0x27F1A8E`/`0x27F1D09`/`0x27F1D97`）与 `#008 SkyAmbient` 均为 `asym=0` 正常对称调用，无需拦截；带 `[CLOBBER!]` 的调用者（`#079`/`#313 OldEffect 0x246A744`、`#205 StaticNature 0x2668B13`、`#223 NatureSky 0x2616BBC`）均已有对应还原 Hook。
 6. **`Composite2` 径向模糊中心 `0x28A6704..0x28A6752` 已核实为 NDC `[-1, +1]` 空间**：公式精确匹配 `(-P._31*uScale, +P._32*vScale)`，无 2× 系数错位，排查技能模糊/重影时无需重拆该段。
 7. **软件遮挡器槽位共享与 `0x1CFFDA1` 禁挂规则**：`[scene + slot*8 + 0x18828]` 仅 `slot 0` 有遮挡器（`slot 6 == NULL`），`0x1CFFDA1` 后 `+13B`（`0x1CFFDAE`）为分支落点不可打 14B Hook，必须挂入口 `0x1EB8B80` 喂双眼并集 `CameraFields`。
-8. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）每眼独立 `VolFogState` 与运动自适应时序超采样**：两条路径入口 `r9 -> rsi` 为无头 `CameraFields*`（`+0x00` eye、`+0x70` view、`+0xF0` viewProj）、`r8 -> r14` 为 `VolFogState*`（`+0x20` `gPrevW2P`、`+0x60/+0x68/+0x70` 3D 乒乓历史体纹理）、`rcx -> rbx` 为 `VolFogRenderer*`（`+0x38` LCG 抖动种子），分别在 `0x2661DB1`/`0x2662396` 将 `ebp`（`cvtdq2ps`）写入 `[rbx+0x1E0]`（`cb1[11].x` 4×4 抖动种子，并由 `0x26629E2` 控制多轮 `bpl`），在 `0x2661DD6`/`0x26623BB` 将 `xmm12` 写入 `[rbx+0x1E4]`（`cb1[11].y` `TemporalFactor`）。经 `0x1CAA078 -> 0x265F880` / `0x1CAA230 -> 0x2660800` 与 `0xA9910DB8.g1s` 核实：**左右子图的 `#131 VolumetricFogScatter` 节点各自拥有完全独立的 `VolFogState` 与 `VolFogRenderer`（零跨眼历史共享）**；经 `ShearCameraFieldsRsiInvView (0x2661B5E/0x2662143)` 后 `L1624..L1651` 的非对称重投影代数精确。此外 `OldEffect_Exec (0x1EEB361..0x1EEB387 -> 0x1F31C60 -> 0x3BBBA78)` 直接将 `sVolumetricFogMap` 绑定到 `#313 OldEffect` 火焰/火光粒子，且 `L1227` 对所有点光源阴影（`sPointShadwoMapArray t13`，赤壁之战 52 盏火光点光）仅做 **1 次未滤波二值阴影采样**；若长期硬关 `xmm12 = -1.0f`，会直接把粗糙的头显锁定 3D 体素格（~19×19 px）与单点阴影网格暴露在远处火光光晕上随转头移动。现由 `KatanaVolumetricFogTemporalController`（`ControlVolumetricFogStereoTemporal`）按每眼 `(eye, r14)` 独立跟踪帧间旋转角与位移：常规注视/平滑转头（`≤ 2.5°/帧`）完整保留引擎原生 16 帧 4×4 时序超采样彻底抹平火光阴影网格，`2.5°..6.0°/帧` 线性衰减并在有效权重 `< 0.35` 时同步置 `ebp = 0xFFFFFFFF` 禁抖动，急甩头（`≥ 6.0°/帧`）、切镜位移（`≥ 4.5 m/帧`）或检测到跨眼共享 `r14` 时瞬间回退 `-1.0f` 防止窗光等 `s9` clamp-to-edge 边缘拖影。
-9. **View 1 士气 UI 裁切与世界/士兵阴影密度的 CSM 立方体约束（`Csm2a_1 0x1F09FDA` & `WorldShadowRenderer 0x1EF16B0`）**：`OldEffectFrustum (0x24166F1)` 保持 `1.50×` 余量，`views[1/7]+0x3980` 扩宽至 `1.60×` 双目并集，`MirrorOldEffectMergeMask (0x1A1BD1C)` 对 View 1 位（`slot 1 | slot 7`）做并集保留且 `MirrorVfxSlotOpacity` 对 `slot 7` 取 `fmax`。阴影方面，经反汇编核实：`Csm2a_1 (0x1F09FDA..0x1F0A0E6)` 与 `Csm2c (0x1F0AA83..0x1F0AB8A)` 为 `WorldShadowRenderer (+0x20)`（士兵/马匹/建筑/地形，且 `OldEffect_Exec 0x1EEB23E` 与 `VolumetricFog 0x1ED198D` 亦采样此阴影）构造**非锥形全宽矩形包围盒** `[-far*tanX-1, +far*tanX+1] × [-far*tanY-1, +far*tanY+1] × [-far, -near]`（仅主角 `CharaShadow` 传非空 `[rbp+0x238]` AABB 在 `0x1F0A0EC` 覆写为 ~2m 紧致包围盒，故主角阴影不受相机 FOV 影响）。此前 `StabilizeKatanaShadowCamera` 的 `1.80×/1.45×` 放大（且 `ShadowMaster` 稳定 `[rbp+0x190]` 后进入 `Csm*` 可能二次放大至 `2.95×2.95`）使包围盒面积膨胀至平面 16:9（`0.736×0.414`）的 **17×–28.5×**、纹素宽 **4×–5×**，导致 `WorldShadowRenderer (0x1EF16E0..0x1EF1766)` 的 `SlopeScaledDepthBias` 把士兵阴影从两侧严重侵蚀成异常细线。现由 `ShadowMaster` 记录已稳定栈地址与视图矩阵供 `StabilizeShadowBuilderCamera` 跳过杜绝二次稳定/二次缓坡回弹，并将 `StabilizeKatanaShadowCamera` 收敛为紧凑 `5°..25°` C¹ Hermite 缓坡（最大斜率 `1.68×`、最大滞后仅 `7.1°`）+ 严格幂等包围盒（`shadowTanX ∈ [1.35, 1.45]`、`shadowTanY ≤ 0.78`，面积较旧版骤降 **5×–8×**、纹素密度提升 **2.1×–2.7×**），既完整覆盖左右眼外缘与高大建筑又恢复士兵与场景物体正常阴影粗细。
+8. **`VolumetricFog`（`0x2661C2F`/`0x2662214`）每眼独立 `VolFogState` 与运动自适应时序超采样**：两条路径入口 `r9 -> rsi` 为无头 `CameraFields*`（`+0x00` eye、`+0x70` view、`+0xF0` viewProj）、`r8 -> r14` 为 `VolFogState*`（`+0x20` `gPrevW2P`、`+0x60/+0x68/+0x70` 3D 乒乓历史体纹理）、`rcx -> rbx` 为 `VolFogRenderer*`（`+0x38` LCG 抖动种子），分别在 `0x2661DB1`/`0x2662396` 将 `ebp`（`cvtdq2ps`）写入 `[rbx+0x1E0]`（`cb1[11].x` 4×4 抖动种子，并由 `0x26629E2` 控制多轮 `bpl`），在 `0x2661DD6`/`0x26623BB` 将 `xmm12` 写入 `[rbx+0x1E4]`（`cb1[11].y` `TemporalFactor`）。经 `0x1CAA078 -> 0x265F880` / `0x1CAA230 -> 0x2660800` 与 `0xA9910DB8.g1s` 核实：**左右子图的 `#131 VolumetricFogScatter` 节点各自拥有完全独立的 `VolFogState` 与 `VolFogRenderer`（零跨眼历史共享）**；经 `ShearCameraFieldsRsiInvView (0x2661B5E/0x2662143)` 后 `L1624..L1651` 的非对称重投影代数精确。此外 `OldEffect_Exec (0x1EEB361..0x1EEB387 -> 0x1F31C60 -> 0x3BBBA78)` 直接将 `sVolumetricFogMap` 绑定到 `#313 OldEffect` 火焰/火光粒子，且 `L1227` 对所有点光源阴影（`sPointShadwoMapArray t13`，赤壁之战 52 盏火光点光）仅做 **1 次未滤波二值阴影采样**；若长期硬关 `xmm12 = -1.0f`，会直接把粗糙的头显锁定 3D 体素格（~19×19 px）与单点阴影网格暴露在远处火光光晕上随转头移动。现由 `KatanaVolumetricFogTemporalController`（`ControlVolumetricFogStereoTemporal`）按每眼 `(eye, r14)` 独立跟踪帧间旋转角与位移：常规注视与较快转头（`≤ 4.5°/帧`，72–90 Hz 下约 320–400°/s）完整保留引擎原生 16 帧 4×4 时序超采样彻底抹平火光阴影网格，`4.5°..9.5°/帧` 线性衰减并在有效权重 `< 0.35` 时同步置 `ebp = 0xFFFFFFFF` 禁抖动，急甩头（`≥ 9.5°/帧`）、切镜位移（`≥ 4.5 m/帧`）或检测到跨眼共享 `r14` 时瞬间回退 `-1.0f` 防止窗光等 `s9` clamp-to-edge 边缘拖影。另经 `0x189E3CC..0x189E3E0`、`0x189FDD0`、`0x1ED54FA` 与 `0x2F95AE0` 核实：DLSS/DLAA 的非对称投影、抖动与天空/几何速度均数学精确，但引擎将 `#313 OldEffect` 透明加色特效（火光、大地图光圈）画在 `#319 Apply`（DLSS/DLAA）之前且未向 Streamline 提交 Reactive/Transparency Mask，故开启 DLSS/DLAA 时透明粒子随急转头借背景运动矢量重投影产生的轻微残影属引擎原生 DLSS 管线特性。
+9. **View 1 士气 UI / 箭雨单眼裁剪根治与世界/士兵阴影密度约束（`OldEffect::IsEmitterCulled 0x241F23C`、`VfxSlotOpacity 0x2190F0A/0x2191463`、`Csm2a_1 0x1F09FDA`）**：`OldEffectFrustum (0x24166F1)` 保持 `1.65×` 余量，`views[1/7]+0x3980` 扩宽至 `1.60×` 双目并集，`MirrorOldEffectMergeMask (0x1A1BD1C)` 对 View 1 位（`slot 1 | slot 7`）做并集保留。此外实测发现两处导致赤壁之战部分箭雨“仅单眼可见或提前被裁”的引擎裁剪缺陷：① `OldEffect::IsEmitterCulled (0x241F100`，被 `0x21902EA`/`0x2190CE4`/`0x24656B3` 逐眼调用) 在 `0x241F23C` 直接以单眼紧致非对称 `CameraFields.viewProj ([rsp+0x110])` 调 `Frustum::SetFromViewProj (0x24D2740)` 裁发射器 OBB，使跨越单眼鼻侧/外缘的箭雨群或宽幅特效仅在一只眼通过裁剪，现通过 `KatanaBinocularCullVpCache` 按 64B `view` 矩阵匹配将 `[rsp+0x110]` 替换为双眼完全一致的 `1.60×`（View 1 为 `1.65×`）双目并集 `viewProj`；② `VfxSlotOpacityA/B (0x2190F0A/0x2191463)` 运行在后台视图作业线程（`0x1EA5D14`/`0x1EA63D8`），此前用渲染线程 `thread_local recording.pair` 门控导致 100% 空转，现改为跨线程原子状态 `!IsKatanaFlat2dPresentation()` 真正恢复 `slot 0 -> slot 6` 与 `slot 1/7` 逐槽透明度镜像。阴影方面，经反汇编核实：`Csm2a_1 (0x1F09FDA..0x1F0A0E6)` 与 `Csm2c (0x1F0AA83..0x1F0AB8A)` 为 `WorldShadowRenderer (+0x20)`（士兵/马匹/建筑/地形，且 `OldEffect_Exec 0x1EEB23E` 与 `VolumetricFog 0x1ED198D` 亦采样此阴影）构造**非锥形全宽矩形包围盒** `[-far*tanX-1, +far*tanX+1] × [-far*tanY-1, +far*tanY+1] × [-far, -near]`（仅主角 `CharaShadow` 传非空 `[rbp+0x238]` AABB 在 `0x1F0A0EC` 覆写为 ~2m 紧致包围盒，故主角阴影不受相机 FOV 影响）。此前 `StabilizeKatanaShadowCamera` 的 `1.80×/1.45×` 放大（且 `ShadowMaster` 稳定 `[rbp+0x190]` 后进入 `Csm*` 可能二次放大至 `2.95×2.95`）使包围盒面积膨胀至平面 16:9（`0.736×0.414`）的 **17×–28.5×**、纹素宽 **4×–5×**，导致 `WorldShadowRenderer (0x1EF16E0..0x1EF1766)` 的 `SlopeScaledDepthBias` 把士兵阴影从两侧严重侵蚀成异常细线。现由 `ShadowMaster` 记录已稳定栈地址与视图矩阵供 `StabilizeShadowBuilderCamera` 跳过杜绝二次稳定/二次缓坡回弹，并将 `StabilizeKatanaShadowCamera` 收敛为紧凑 `5°..25°` C¹ Hermite 缓坡（最大斜率 `1.68×`、最大滞后仅 `7.1°`）+ 严格幂等包围盒（`shadowTanX ∈ [1.35, 1.45]`、`shadowTanY ≤ 0.78`，面积较旧版骤降 **5×–8×**、纹素密度提升 **2.1×–2.7×**），既完整覆盖左右眼外缘与高大建筑又恢复士兵与场景物体正常阴影粗细。
 10. **自动 A/B 诊断探针（`katana_asymmetric_probe.cpp`）默认关闭**：日常游玩不安装 4 处探针 Hook、不触发 120 帧锁姿态回读；仅在设置环境变量 `DWORIGINS_VR_ASYM_PROBE=1` 时启用（静态审计仍覆盖全部 4 处签名）。
 11. **2D 平面场景 16:9 比例归一化（零新增 Hook、不触碰游戏内 4:3 弧面 HUD）**：`katana_xr_resolution.cpp` 全局将 3D 离屏目标与 DLSS 锁定为头显竖屏单眼分辨率（如 `3072×3264`，比例 `0.9412`）；在 2D 平面展示期间（标题、简报、暂停、结算、据点菜单、加载、过场回退等 `UseMenuQuad()` / 单眼态），`NativeStereoCoordinator` 设置 `SetKatanaFlat2dPresentation(true)`，复用现有 `PrepareView (0x1CFFd77)` 与 `FixApplyAspect (0x1FD2757)`，跳过旧跟踪态泄露并将对称 3D 相机（`slot 0` / `slot 1`）的 `P._11`、`aspect` 及 `Apply` 纵横比平滑归回 `16:9`（经 `HdrOutput Mode=3` 全屏贴回 `3840×2160` 桌面/2D 平面层后像素严格 1:1）；游戏内 3D 立体时的 `#334` 4:3 弧面 HUD（`3.36m × 2.52m`）完全保持原样。
 12. **大地图悬浮城镇 UI 与战场任务信标引擎级真实归属 + 方案 A 世界锁轴（`0x15E6270` + `0x11CD2F0` 7 路 `SetRootPos` 归属）**：
@@ -286,7 +286,7 @@ python tools/sync_re_catalog.py --check
 ---
 
 <!-- AUTO:APPENDIX_START -->
-## 6. 附录：全部 338 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
+## 6. 附录：全部 339 处静态审计挂接点完整 RVA 清单（Build 21711288 / `asymmetric-rendering`）
 
 下表由 `tools/sync_re_catalog.py --sync` 按源码与 `tools/audit_stereo_hooks.py` 规则自动提取，按源文件和 RVA 升序排列，与代码 100% 同步。
 
@@ -520,7 +520,7 @@ python tools/sync_re_catalog.py --check
 | `0x28A34A0` | `kEa2IsPassEnabledBytes` | `SkipRightEa2ComputePass` | 16 |
 | `0x28A468A` | `kEa2LastWant4kBytes` | `SyncEyeAdaptation4KCB` | 16 |
 
-### `katana_stereo_shadows_fx.cpp`（48 处）
+### `katana_stereo_shadows_fx.cpp`（49 处）
 
 | RVA | 签名符号 | 回调 / 挂接点 | 签名字节数 |
 | --- | --- | --- | ---: |
@@ -564,6 +564,7 @@ python tools/sync_re_catalog.py --check
 | `0x2191463` | `kVfxSlotOpacityBBytes` | `MirrorVfxSlotOpacityB` | 16 |
 | `0x2372DF4` | `kClusterCullFrustum1Bytes` | `FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum1>` | 16 |
 | `0x2373286` | `kClusterCullFrustum2Bytes` | `FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum2>` | 16 |
+| `0x241F23C` | `kOldEffectEmitterCullFrustumBytes` | `WidenOldEffectEmitterCullFrustum` | 16 |
 | `0x2661C2F` | `kVolumetricFogHistory1Bytes` | `ControlVolumetricFogStereoTemporal` | 16 |
 | `0x2662214` | `kVolumetricFogHistory2Bytes` | `ControlVolumetricFogStereoTemporal` | 16 |
 | `0x28942A4` | `kLensFlareAspectBytes` | `FixGlareHardcodedAspect` | 17 |

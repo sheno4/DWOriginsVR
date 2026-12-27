@@ -174,8 +174,41 @@ public:
     bool BuildBinocularCullingCameraFields(std::span<std::byte, 0x140> outCameraFields,
                                            float fovPadding = 1.25f) const noexcept;
 
+    // Copies the 64-byte row-vector View matrix (+0x80..+0xBF) of eye 0 or 1.
+    bool CopyEyeViewMatrix(std::size_t eye, std::span<std::byte, 64> outView) const noexcept;
+
+    // Builds the 64-byte pulled-back binocular union ViewProjection matrix
+    // enclosing both stereo eyes (used by OldEffect::IsEmitterCulled 0x241F23C).
+    bool BuildBinocularCullingViewProj(std::span<std::byte, 64> outViewProj,
+                                       float fovPadding = 1.60f) const noexcept;
+
 private:
     std::array<KatanaCameraBasis, 2> cameras_{};
+};
+
+// Ring cache mapping recent stereo eye pairs' 64-byte View matrices to their
+// shared pulled-back binocular union ViewProjection matrix so per-eye worker-
+// thread cullers (OldEffect::IsEmitterCulled at 0x241F23C) test the exact same
+// wide frustum on Left and Right eyes (preventing one-eye arrow rain & VFX pops).
+class KatanaBinocularCullVpCache {
+public:
+    void RecordPair(std::span<const std::byte, 64> leftView,
+                    std::span<const std::byte, 64> rightView,
+                    std::span<const std::byte, 64> unionViewProj) noexcept;
+    bool TryLookupUnionViewProj(std::span<const std::byte, 64> eyeView,
+                                std::array<std::byte, 64>& outUnionViewProj) const noexcept;
+    void Reset() noexcept;
+
+private:
+    struct Entry {
+        std::array<std::byte, 64> leftView{};
+        std::array<std::byte, 64> rightView{};
+        std::array<std::byte, 64> unionViewProj{};
+        bool valid{};
+    };
+    static constexpr std::size_t kCapacity = 8;
+    std::array<Entry, kCapacity> entries_{};
+    std::size_t nextSlot_{};
 };
 
 // Applies one eye to an unpublished camera for the verified Katana layout.
