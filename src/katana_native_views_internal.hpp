@@ -66,6 +66,7 @@ struct Job {
     std::uint32_t historyWrites{};
     std::uint32_t cullMask{};
     std::array<std::byte, 48> gameplayEyeAtUp{};
+    std::array<float, 3> cyclopeanHeadForward{};
     bool hasGameplayEyeAtUp{};
     bool hasPrimaryCamera{};
     bool cullEntered{};
@@ -92,6 +93,8 @@ enum class RegistrationStage : std::uint32_t {
     HeadCullingUnitModels,
     HeadCullingCharPriority,
     HeadCullingEffectsVisibility,
+    HeadCullingEffectInstanceFade,
+    HeadCullingProjectileVfx,
     HeadCullingSceneFrustum,
     HeadCullingScreenChecks,
     HeadTrackedUiDepth,
@@ -139,10 +142,15 @@ bool FirstRegistrationReport(RegistrationStage stage) noexcept;
 void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::byte* view) noexcept;
 void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
                                 std::span<const std::byte, 48> gameplayEyeAtUp,
-                                std::span<const std::byte, 64> renderedViewMatrix) noexcept;
+                                std::span<const std::byte, 64> renderedViewMatrix,
+                                std::span<const float, 3> headForward) noexcept;
 bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 bool TryGetPostBuildLightCameraOrMatrix(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                         std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryGetBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                std::array<float, 3>& outHeadForward) noexcept;
+void RecordBinocularCullViewProj(const KatanaEyeCameras& cameras, float fovPadding) noexcept;
 bool TryClaimPostBuildLightUpdate(std::uintptr_t view, std::uintptr_t lightPayload) noexcept;
 bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, bool publishedBothViews,
                          bool stereoViewsReady, bool& currentRequest) noexcept;

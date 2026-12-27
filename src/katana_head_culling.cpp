@@ -14,44 +14,72 @@ namespace dwvr::native_views_detail {
 namespace {
 
 void ApplyHeadTrackedCullingFrustum(SafetyHookContext& ctx) noexcept {
+    thread_local std::uintptr_t pendingTailDst{};
+    thread_local std::uintptr_t pendingTailSrc{};
+    const auto expectedTailDst = pendingTailDst;
+    const auto expectedTailSrc = pendingTailSrc;
+    pendingTailDst = 0;
+    pendingTailSrc = 0;
+
     if (!ctx.rdx || !ctx.rsp) {
         return;
     }
-    const auto image = reinterpret_cast<std::uintptr_t>(GetNativeViewImage());
-    if (!image) {
-        return;
-    }
-    const auto returnAddr = Read<std::uintptr_t>(ctx.rsp);
-    if (returnAddr < image) {
-        return;
-    }
-    const auto returnRva = returnAddr - image;
-    // Verified visual culling-manager camera copy return sites ([cullMgr+0x30/0x1F0]).
-    // Gameplay camera storage and stick-input heading remain completely untouched.
-    constexpr std::array<std::uintptr_t, 28> kCullingCopyReturns{
-        0x3689d0, 0x3691f1, 0x36c009, 0x3e857a, 0x3ee94a,
-        0x4072b0, 0x4072c7, 0x40eff9, 0x40f010, 0x40fccb, 0x40fce2,
-        0x9e3297, 0x9e3485, 0x9e373b, 0x9e5d2c,
-        0x9efd18, 0x9efd2f, 0x9f02d9, 0x9f02f0, 0x9f112e, 0x9f1145,
-        0xc62316, 0xc6232d, 0xc66ab1, 0xc66ac8, 0xc67199, 0xc671b0,
-        0x108af32,
-    };
-    static_assert(std::ranges::is_sorted(kCullingCopyReturns));
-    if (returnRva < kCullingCopyReturns.front() || returnRva > kCullingCopyReturns.back() ||
-        !std::binary_search(kCullingCopyReturns.begin(), kCullingCopyReturns.end(), returnRva)) {
-        return;
+    const bool matchedTailPair =
+        expectedTailDst != 0u && ctx.rcx == expectedTailDst && ctx.rdx == expectedTailSrc;
+    std::uintptr_t returnRva = 0u;
+    if (!matchedTailPair) {
+        const auto image = reinterpret_cast<std::uintptr_t>(GetNativeViewImage());
+        if (!image) {
+            return;
+        }
+        const auto returnAddr = Read<std::uintptr_t>(ctx.rsp);
+        if (returnAddr < image) {
+            return;
+        }
+        returnRva = returnAddr - image;
+        // Verified visual culling-manager camera copy return sites ([cullMgr+0x30/0x1F0]).
+        // Gameplay camera storage and stick-input heading remain completely untouched.
+        constexpr std::array<std::uintptr_t, 28> kCullingCopyReturns{
+            0x3689d0, 0x3691f1, 0x36c009, 0x3e857a, 0x3ee94a,
+            0x4072b0, 0x4072c7, 0x40eff9, 0x40f010, 0x40fccb, 0x40fce2,
+            0x9e3297, 0x9e3485, 0x9e373b, 0x9e5d2c,
+            0x9efd18, 0x9efd2f, 0x9f02d9, 0x9f02f0, 0x9f112e, 0x9f1145,
+            0xc62316, 0xc6232d, 0xc66ab1, 0xc66ac8, 0xc67199, 0xc671b0,
+            0x108af32,
+        };
+        static_assert(std::ranges::is_sorted(kCullingCopyReturns));
+        if (returnRva < kCullingCopyReturns.front() || returnRva > kCullingCopyReturns.back() ||
+            !std::binary_search(kCullingCopyReturns.begin(), kCullingCopyReturns.end(), returnRva)) {
+            return;
+        }
     }
     XrPosef anchor{};
     std::array<XrView, 2> eyes{};
     if (!TryGetActiveHeadTracking(anchor, eyes)) {
         return;
     }
+    const auto origSrc = ctx.rdx;
+    if (!matchedTailPair && ctx.rcx) {
+        // These 6 scene camera updaters write [cullMgr+0x30] via `call 0x3617e0` and then
+        // immediately tail-call `jmp 0x3617e0` for [cullMgr+0x1F0] with the same source
+        // camera (leaving the grandparent return address on [rsp]). Latch the expected
+        // (dst+0x1C0, origSrc) pair so the tail-called [cullMgr+0x1F0] copy also tracks HMD.
+        constexpr std::array<std::uintptr_t, 6> kTailCallPrimaryReturns{
+            0x36c009, 0x3e857a, 0x3ee94a, 0x9e373b, 0x9e5d2c, 0x108af32,
+        };
+        static_assert(std::ranges::is_sorted(kTailCallPrimaryReturns));
+        if (std::binary_search(kTailCallPrimaryReturns.begin(), kTailCallPrimaryReturns.end(),
+                               returnRva)) {
+            pendingTailDst = ctx.rcx + 0x1c0u;
+            pendingTailSrc = origSrc;
+        }
+    }
     thread_local alignas(16) std::array<std::byte, 0x1c0> headCullCamera{};
-    std::memcpy(headCullCamera.data(), reinterpret_cast<const void*>(ctx.rdx), headCullCamera.size());
+    std::memcpy(headCullCamera.data(), reinterpret_cast<const void*>(origSrc), headCullCamera.size());
     if (ApplyKatanaHeadCullingCamera(headCullCamera, anchor, eyes, kUnitsPerMeter, 1.35f)) {
         ctx.rdx = reinterpret_cast<std::uintptr_t>(headCullCamera.data());
         if (FirstRegistrationReport(RegistrationStage::HeadCullingFrustum)) {
-            Log("Katana updated visual frustum culling cameras to follow VR head pose.");
+            Log("Katana updated visual frustum culling cameras ([cullMgr+0x30/+0x1F0]) to follow VR head pose.");
         }
     }
 }
@@ -163,6 +191,28 @@ void ApplyHeadTrackedEffectsVisibility(SafetyHookContext& ctx) noexcept {
     // battlefield VFX/object entries using [scene+0xB0]->vfunc(+0x40)(0).
     RedirectReturnedCullingCamera(ctx.rax, RegistrationStage::HeadCullingEffectsVisibility,
                                   "Katana updated battlefield VFX/object visibility manager to follow VR head pose.");
+}
+
+void ApplyHeadTrackedEffectInstanceFade(SafetyHookContext& ctx) noexcept {
+    // 0x140431790 -> 0x140431A20 evaluates EffectInstance visibility/opacity against
+    // [scene+0xB0]->vfunc(+0x38) and calls 0x1404411A0 to fade out off-view effects.
+    RedirectReturnedCullingCamera(ctx.rax, RegistrationStage::HeadCullingEffectInstanceFade,
+                                  "Katana updated EffectInstance visibility/fade checks to follow VR head pose.");
+}
+
+void ApplyHeadTrackedProjectileVfxCull(SafetyHookContext& ctx) noexcept {
+    // 0x140051DB2 (0x52025 -> 0x521EC) checks projectile/arrow-rain world positions
+    // against [scene+0xB0]->vfunc(+0x40)(0)'s eye, forward, and vfov cone to spawn or
+    // despawn their EffectInstance VFX; 0x140057AA8 (0x57AD9) gates distance & elevation.
+    RedirectReturnedCullingCamera(ctx.rax, RegistrationStage::HeadCullingProjectileVfx,
+                                  "Katana updated battle projectile/arrow VFX cone & range culling to follow VR head pose.");
+}
+
+void ApplyHeadTrackedProjectileVfxScale(SafetyHookContext& ctx) noexcept {
+    // 0x140051DB2 (0x52637 -> 0x52644 post-merge) computes distance from r12 (camera eye)
+    // to scale active projectile/arrow EffectInstance matrices.
+    RedirectReturnedCullingCamera(ctx.r12, RegistrationStage::HeadCullingProjectileVfx,
+                                  "Katana updated battle projectile/arrow VFX cone & range culling to follow VR head pose.");
 }
 
 void ApplyHeadTrackedMasterSoldierFrustum(SafetyHookContext& ctx) noexcept {
@@ -303,6 +353,18 @@ constexpr std::uint8_t kBattleObjFadeBBytes[]{
 constexpr std::uint8_t kEffectsVisGetCamBytes[]{
     0x4c, 0x8b, 0xe8, 0x48, 0x8d, 0xbd, 0xc0, 0x50, 0x00, 0x00, 0x48, 0x89, 0x7c, 0x24, 0x40, 0x48,
 };
+constexpr std::uint8_t kEffectInstanceFadeCamBytes[]{
+    0x48, 0x8b, 0xe8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0x06, 0x02, 0x00, 0x00, 0x48, 0x8b, 0x4b, 0x18,
+};
+constexpr std::uint8_t kProjectileVfxConeCamBytes[]{
+    0x48, 0x8b, 0xf8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0xc4, 0x01, 0x00, 0x00, 0x0f, 0x28, 0xb3, 0x90,
+};
+constexpr std::uint8_t kProjectileVfxScaleCamBytes[]{
+    0x48, 0x8b, 0x35, 0x3d, 0x3d, 0xbc, 0x03, 0x45, 0x0f, 0x57, 0xff, 0xf3, 0x0f, 0x10, 0x3d, 0xbd,
+};
+constexpr std::uint8_t kProjectileVfxRangeCamBytes[]{
+    0x48, 0x8b, 0xf8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0xac, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x93, 0x90,
+};
 constexpr std::uint8_t kSceneSecondaryFrustumBytes[]{
     0x44, 0x8b, 0x84, 0x24, 0xd8, 0x01, 0x00, 0x00, 0x41, 0xd1, 0xe8, 0x41, 0x80, 0xe0, 0x01, 0x48,
 };
@@ -325,6 +387,10 @@ constexpr std::array kHeadCullingSites{
     Site{0xfc7f45, kBattleObjFadeABytes, &ApplyHeadTrackedBattleObjFade},
     Site{0x1811345, kBattleObjFadeBBytes, &ApplyHeadTrackedBattleObjFade},
     Site{0x42ad1f, kEffectsVisGetCamBytes, &ApplyHeadTrackedEffectsVisibility},
+    Site{0x4317ef, kEffectInstanceFadeCamBytes, &ApplyHeadTrackedEffectInstanceFade},
+    Site{0x52028, kProjectileVfxConeCamBytes, &ApplyHeadTrackedProjectileVfxCull},
+    Site{0x52644, kProjectileVfxScaleCamBytes, &ApplyHeadTrackedProjectileVfxScale},
+    Site{0x57adc, kProjectileVfxRangeCamBytes, &ApplyHeadTrackedProjectileVfxCull},
     Site{0xd90dbf, kSceneSecondaryFrustumBytes, &ApplyHeadTrackedSceneSecondaryFrustum},
     Site{0x184fb40, kProjIntEntryBytes, &ApplyHeadTrackedScreenChecks},
     Site{0x17b2463, kProjectWorldPtPostBytes, &ApplyHeadTrackedUiDepthProjection},

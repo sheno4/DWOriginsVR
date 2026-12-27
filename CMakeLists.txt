@@ -39,6 +39,7 @@ set_property(TARGET openxr_loader PROPERTY MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RU
 add_library(DWOriginsVR MODULE
     src/dxgi_hooks.cpp
     src/game_build.cpp
+    src/katana_asymmetric_probe.cpp
     src/katana_dlss_stereo.cpp
     src/katana_eye_bindings.cpp
     src/katana_eye_capture.cpp
@@ -51,6 +52,7 @@ add_library(DWOriginsVR MODULE
     src/katana_present_source.cpp
     src/katana_right_slot.cpp
     src/katana_scene_registration.cpp
+    src/katana_stereo_asymmetric_fx.cpp
     src/katana_stereo_camera.cpp
     src/katana_stereo_exposure_fx.cpp
     src/katana_stereo_shadows_fx.cpp

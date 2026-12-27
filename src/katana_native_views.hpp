@@ -26,10 +26,12 @@ struct KatanaNativeViewPair {
     XrPosef anchor{};
     std::array<XrView, 2> eyes{};
     bool hasPose{};
+    bool symmetricProjection{};
 
     bool operator==(const KatanaNativeViewPair& other) const noexcept {
         return frameSerial == other.frameSerial && sceneEpoch == other.sceneEpoch &&
-               scene == other.scene && package == other.package && views == other.views;
+               scene == other.scene && package == other.package && views == other.views &&
+               symmetricProjection == other.symmetricProjection;
     }
 };
 
@@ -53,6 +55,11 @@ bool RequestKatanaNativeViews(const StereoFrame& frame, const XrPosef& anchor,
 bool HasPendingKatanaNativeViews() noexcept;
 // Keep the last optical pose across game frames between OpenXR captures.
 void FinishKatanaNativeFrame(bool clearTracking) noexcept;
+// Marks whether the OpenXR presentation layer is currently showing the 2D flat-screen
+// desktop quad (menus, Title, Loading, Movie, stalled-stereo 2D transitions) rather
+// than live 3D stereo eyes.
+void SetKatanaFlat2dPresentation(bool flat2d) noexcept;
+bool IsKatanaFlat2dPresentation() noexcept;
 
 // Call while the main native graph is consuming this exact live package.
 // A returned identity is one completed native camera job, not a game tick.
@@ -82,5 +89,10 @@ bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
                                  std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
 bool TryGetKatanaGameplayEyeAtUpForCamera(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                           std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept;
+bool TryGetKatanaBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                      std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                      std::array<float, 3>& outHeadForward) noexcept;
+bool TryGetKatanaBinocularCullViewProj(std::span<const std::byte, 64> eyeViewMatrix,
+                                       std::array<std::byte, 64>& outUnionViewProj) noexcept;
 
 }  // namespace dwvr

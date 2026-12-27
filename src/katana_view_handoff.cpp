@@ -44,6 +44,8 @@ PreparedStereoFastCache preparedFastCache{};
 HeadTrackingFastSnapshot trackingFastSnapshot{};
 SRWLOCK postBuildLightLock = SRWLOCK_INIT;
 KatanaPostBuildLightCameraCache postBuildLightCache{};
+SRWLOCK binocularCullVpLock = SRWLOCK_INIT;
+KatanaBinocularCullVpCache binocularCullVpCache{};
 
 void SeedCameraBanks(std::byte* package, std::size_t offset, const KatanaCameraPayload& previous) noexcept {
     // 0x18A25B0 and 0x189FE99 compensate for dropped simulation jobs via
@@ -58,12 +60,14 @@ void CommitClaimedPairLocked(const CompletedPairRecord& record) noexcept {
     }
     const auto sceneAddress = reinterpret_cast<std::uintptr_t>(record.pair.scene);
     auto* packageBytes = const_cast<std::byte*>(static_cast<const std::byte*>(record.pair.package));
+    const auto historyOrigin =
+        record.trackingOrigin ^ (record.pair.symmetricProjection ? (std::uint64_t{1} << 63) : 0ull);
     bool reset = false;
     for (std::size_t eye = 0; eye < 2; ++eye) {
         const std::uint32_t slot = eye == 0 ? 0u : kKatanaStereoRightSlot;
         const auto offset = slot * kCameraHistoryStride;
         KatanaCameraPayload previous{};
-        reset |= committedCameraHistory.CommitClaimed(eye, sceneAddress, record.trackingOrigin,
+        reset |= committedCameraHistory.CommitClaimed(eye, sceneAddress, historyOrigin,
                                                       record.eyeCameras[eye], previous);
         SeedCameraBanks(packageBytes, offset, previous);
     }
@@ -89,6 +93,7 @@ bool FirstHandoffReport(HandoffStage stage) noexcept {
 namespace native_views_detail {
 
 std::atomic<bool> ready{false};
+std::atomic<bool> flat2dPresentation{true};
 std::atomic<std::uintptr_t> selectedScene{};
 std::atomic<std::uintptr_t> inFlightStereoScene{};
 std::atomic<std::uintptr_t> inFlightStereoPackage{};
@@ -192,7 +197,7 @@ bool HasPreparedStereoPackage(std::uintptr_t packageAddress) noexcept {
 
 bool TryGetActiveHeadTracking(XrPosef& outAnchor, std::array<XrView, 2>& outEyes,
                               std::uintptr_t* outScene) noexcept {
-    if (!ready.load(std::memory_order_acquire)) {
+    if (!ready.load(std::memory_order_acquire) || flat2dPresentation.load(std::memory_order_acquire)) {
         return false;
     }
     const auto activeScene = selectedScene.load(std::memory_order_acquire);
@@ -244,6 +249,8 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
         return;
     }
     const auto origin = job.request->frame.trackingOrigin;
+    const auto historyOrigin =
+        origin ^ (job.request->frame.symmetricProjection ? (std::uint64_t{1} << 63) : 0ull);
     KatanaCameraPayload current{};
     std::memcpy(current.data(), view + kCameraPayload, current.size());
     job.eyeCameraPayloads[eye] = current;
@@ -258,7 +265,7 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
     auto* package = reinterpret_cast<std::byte*>(job.package);
     KatanaCameraPayload previous{};
     AcquireSRWLockShared(&handoff);
-    committedCameraHistory.ResolvePrevious(eye, job.scene, origin, current, previous);
+    committedCameraHistory.ResolvePrevious(eye, job.scene, historyOrigin, current, previous);
     ReleaseSRWLockShared(&handoff);
 
     SeedCameraBanks(package, offset, previous);
@@ -272,14 +279,28 @@ void StoreRenderedCameraHistory(std::uint32_t slot, std::size_t eye, const std::
 
 void RecordPostBuildLightCamera(const std::byte* view, std::uintptr_t package, bool isPrimaryEye,
                                 std::span<const std::byte, 48> gameplayEyeAtUp,
-                                std::span<const std::byte, 64> renderedViewMatrix) noexcept {
+                                std::span<const std::byte, 64> renderedViewMatrix,
+                                std::span<const float, 3> headForward) noexcept {
     if (!view || !package) {
         return;
     }
     AcquireSRWLockExclusive(&postBuildLightLock);
     postBuildLightCache.RecordView(reinterpret_cast<std::uintptr_t>(view), package, isPrimaryEye, gameplayEyeAtUp,
-                                   renderedViewMatrix);
+                                   renderedViewMatrix, headForward);
     ReleaseSRWLockExclusive(&postBuildLightLock);
+}
+
+void RecordBinocularCullViewProj(const KatanaEyeCameras& cameras, float fovPadding) noexcept {
+    std::array<std::byte, 64> leftView{};
+    std::array<std::byte, 64> rightView{};
+    std::array<std::byte, 64> unionVp{};
+    if (!cameras.CopyEyeViewMatrix(0, leftView) || !cameras.CopyEyeViewMatrix(1, rightView) ||
+        !cameras.BuildBinocularCullingViewProj(unionVp, fovPadding)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&binocularCullVpLock);
+    binocularCullVpCache.RecordPair(leftView, rightView, unionVp);
+    ReleaseSRWLockExclusive(&binocularCullVpLock);
 }
 
 bool TryGetPostBuildLightCamera(std::uintptr_t view, std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
@@ -299,6 +320,19 @@ bool TryGetPostBuildLightCameraOrMatrix(std::uintptr_t camera, std::span<const s
     }
     AcquireSRWLockShared(&postBuildLightLock);
     const bool found = postBuildLightCache.TryLookupViewOrMatrix(camera, viewMatrix, outGameplayEyeAtUp);
+    ReleaseSRWLockShared(&postBuildLightLock);
+    return found;
+}
+
+bool TryGetBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                std::array<float, 3>& outHeadForward) noexcept {
+    if (!camera) {
+        return false;
+    }
+    AcquireSRWLockShared(&postBuildLightLock);
+    const bool found =
+        postBuildLightCache.TryLookupBillboardBasis(camera, viewMatrix, outGameplayEyeAtUp, outHeadForward);
     ReleaseSRWLockShared(&postBuildLightLock);
     return found;
 }
@@ -348,7 +382,8 @@ bool PublishCompletedJob(std::uintptr_t package, std::uintptr_t view, [[maybe_un
     if (currentRequest && stereoViewsReady) {
         const CompletedPairRecord produced{
             KatanaNativeViewPair{jobSerial, epoch, scene, framePackage, job.views,
-                                 job.request->anchor, job.request->frame.views, true},
+                                 job.request->anchor, job.request->frame.views, true,
+                                 job.request->frame.symmetricProjection},
             job.eyeTrackingOrigin,
             job.eyeCameraPayloads,
             (job.eyeCameraMask & 3u) == 3u,
@@ -426,6 +461,14 @@ void FinishKatanaNativeFrame(bool clearTracking) noexcept {
         committedCameraHistory.Reset();
     }
     ReleaseSRWLockExclusive(&handoff);
+}
+
+void SetKatanaFlat2dPresentation(bool flat2d) noexcept {
+    flat2dPresentation.store(flat2d, std::memory_order_release);
+}
+
+bool IsKatanaFlat2dPresentation() noexcept {
+    return flat2dPresentation.load(std::memory_order_acquire);
 }
 
 std::optional<KatanaScenePackage> TakeKatanaScenePackage(const void* manager, const void* package) noexcept {
@@ -524,6 +567,23 @@ bool TryGetKatanaGameplayEyeAtUp(std::uintptr_t view,
 bool TryGetKatanaGameplayEyeAtUpForCamera(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
                                           std::array<std::byte, 48>& outGameplayEyeAtUp) noexcept {
     return TryGetPostBuildLightCameraOrMatrix(camera, viewMatrix, outGameplayEyeAtUp);
+}
+
+bool TryGetKatanaBillboardCameraBasis(std::uintptr_t camera, std::span<const std::byte, 64> viewMatrix,
+                                      std::array<std::byte, 48>& outGameplayEyeAtUp,
+                                      std::array<float, 3>& outHeadForward) noexcept {
+    return TryGetBillboardCameraBasis(camera, viewMatrix, outGameplayEyeAtUp, outHeadForward);
+}
+
+bool TryGetKatanaBinocularCullViewProj(std::span<const std::byte, 64> eyeViewMatrix,
+                                       std::array<std::byte, 64>& outUnionViewProj) noexcept {
+    if (!ready.load(std::memory_order_acquire) || flat2dPresentation.load(std::memory_order_acquire)) {
+        return false;
+    }
+    AcquireSRWLockShared(&binocularCullVpLock);
+    const bool found = binocularCullVpCache.TryLookupUnionViewProj(eyeViewMatrix, outUnionViewProj);
+    ReleaseSRWLockShared(&binocularCullVpLock);
+    return found;
 }
 
 }  // namespace dwvr

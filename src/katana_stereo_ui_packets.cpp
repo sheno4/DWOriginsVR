@@ -114,6 +114,15 @@ void BindUnitLayout(SafetyHookContext& ctx) noexcept {
     if (!packetTrackingActive.load(std::memory_order_acquire) || static_cast<unsigned>(ctx.rsi) >= 16u ||
         !ctx.rdi || !ctx.rbp || !ctx.rbx || !ctx.rsp || !gameImage || ctx.rcx != ctx.rbp ||
         ReadAt<const std::byte*>(ctx.rsp) != gameImage + 0x17e3983) return;
+    if (static_cast<std::uint32_t>(ctx.rsi) == 0u) {
+        // SetRootPos (0x17e3890) pushes rdi (+8) and reserves 0x60 bytes before calling
+        // LayoutNode::SetPos (0x11cd2f0, +8 return addr), placing its caller's return at [rsp+0x70].
+        const auto image = reinterpret_cast<std::uintptr_t>(gameImage);
+        const auto callerAddr = ReadAt<std::uintptr_t>(ctx.rsp + 0x70);
+        if (callerAddr >= image) {
+            CommitPendingOwnerAtSetRootPos(ctx.rdi, 0u, ctx.rsp, callerAddr - image);
+        }
+    }
     const auto layout = ReadAt<std::uintptr_t>(ctx.rbx + 0x68);
     if (!layout || ReadAt<std::uintptr_t>(ctx.rbp + 0xd8) != layout) return;
     std::array<float, 3> clampedRoot{};

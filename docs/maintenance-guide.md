@@ -21,7 +21,7 @@
 | **分辨率与双目 DLSS** | `src/katana_xr_resolution.*`、`src/katana_dlss_stereo.*` | OpenXR 推荐分辨率同步、Streamline 双视口隔离、64 槽快照与帧生成禁用 |
 | **特效、曝光、天空与水面** | `src/katana_stereo_sky.cpp`、`src/katana_stereo_shadows_fx.cpp`、`src/katana_stereo_exposure_fx.cpp`、`src/katana_stereo_water_fx.cpp` | 天空/体积云、阴影/点光/体积雾/Glare、EA2 曝光/`4KCB`/`LensSimulate`、实时 `OceanSim` 水面同步 |
 | **3D 头顶 UI 与双底 HUD** | `src/katana_stereo_ui.*`、`src/katana_stereo_ui_overhead.cpp`、`src/katana_stereo_ui_packets.cpp`、`src/katana_stereo_ui_ssl.cpp` | `#334` 黑/灰双底 HUD 抠图与视口校验、`#328` 布局树与绘制包追踪、3D 世界空间单位/锁定/LT UI |
-| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/sync_re_catalog.py`、`tools/package_release.py` | 279 处 Hook 静态安全审计、逆向知识库自动同步/速查与 ZIP 发布包生成 |
+| **审计与发版工具** | `tools/audit_stereo_hooks.py`、`tools/sync_re_catalog.py`、`tools/package_release.py` | 339 处 Hook 静态安全审计、逆向知识库自动同步/速查与 ZIP 发布包生成 |
 
 ### 核心运行线程模型
 
@@ -58,7 +58,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 | --- | --- | --- | --- |
 | 游戏更新后未进入 VR / 直接回落平面 | `src/game_build.cpp`、`src/vr_launch_mode.cpp` | `Unsupported DWORIGINS.exe`、`DWOriginsVR inactive` | `vr_launch_mode` |
 | 平面游玩时意外拉起 SteamVR | `src/vr_launch_mode.cpp` | `probe=steamvr-not-running` | `vr_launch_mode` |
-| 游戏启动闪退 | `src/katana_stock_stereo.cpp`、`src/katana_xr_resolution.cpp`、`src/mod.cpp` + 先跑 `audit_stereo_hooks.py` | 崩溃前最后一条 `Katana ...` 日志 | `audit_stereo_hooks.py` + 全部 9 组 CTest |
+| 游戏启动闪退 | `src/katana_stock_stereo.cpp`、`src/katana_xr_resolution.cpp`、`src/mod.cpp` + 先跑 `audit_stereo_hooks.py` | 崩溃前最后一条 `Katana ...` 日志 | `audit_stereo_hooks.py` + 全部 10 组 CTest |
 | 加载场景/过场时右眼闪白或纯灰底 | `src/katana_stock_stereo.cpp`、`src/katana_stereo_exposure_fx.cpp`、`src/katana_eye_adaptation_parity.hpp` | `blocked right-eye DirectOcclusion white clear`、`EA2OutputExposureScale`、`LensSimulate IsFirstExec` | `katana_stereo_runtime`、`katana_eye_adaptation_parity` |
 | 左右眼水面贴图/波浪/涟漪不同步或闪烁 | `src/katana_stereo_water_fx.cpp`、`src/katana_water_parity.hpp` | `seeded OceanSim FFT spectra`、`synchronized right-eye OceanSim time and dt`、`ocean(` | `katana_stereo_runtime` |
 | 转头看侧方/身后时武将、士兵或战场特效消失 | `src/katana_head_culling.cpp`、`src/katana_stereo_camera.cpp` | `per-unit model culling context (cullCtx)`、`character on-screen display priority`、`master soldier/crowd frustum` | `katana_stereo_runtime` |
@@ -90,7 +90,7 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
    # A. 静态审计（必须 0 findings）与逆向知识库同步校验
    python tools/audit_stereo_hooks.py "<游戏目录>\DWORIGINS.exe" "<dumpbin.exe>"
    python tools/sync_re_catalog.py --check
-   # B. 编译并运行 9 组核心测试
+   # B. 编译并运行 10 组核心测试
    cmake --build build/tests
    ctest --test-dir build/tests --output-on-failure
    # C. 零警告编译 Release 插件
@@ -104,12 +104,12 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 ## 4. 已知边界与推荐演进方向
 
 1. **强绑定单一游戏构建（Steam Build `21711288`）**
-   - 目前 279 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
+   - 目前 339 处挂接点均为精确 RVA + 特征码校验；官方若更新 `DWORIGINS.exe`，模组会安全停用而不是盲写内存崩溃。
    - **演进方向**：可按 [docs/reverse-engineering-catalog.md](reverse-engineering-catalog.md) 第 5–6 节逐项迁移 RVA，长期可考虑为高频变动函数引入受控的 AOB/调用图重定位层（仍保留启动期签名与内部分支安全校验）。
 2. **多场景头显长期实测覆盖**
    - 离线测试覆盖全部数学模型、D3D12 WARP 抠图/传输、DLSS 状态机、曝光/清屏策略与水面同步逻辑，但无法替代真实头显在全章节（昼/夜/雨雾/水面/大地图/过场特写/不同 OpenXR 运行时 VDXR·SteamVR·Meta Link）的视觉验收。
 3. **后续演进方向**
-   - **GitHub Actions CI**：配置 `windows-latest` 自动构建运行 `tests/`（9 组），并在打 tag 时自动执行 `tools/package_release.py` 发布 ZIP 资产。
+   - **GitHub Actions CI**：配置 `windows-latest` 自动构建运行 `tests/`（10 组），并在打 tag 时自动执行 `tools/package_release.py` 发布 ZIP 资产。
    - **头显内快捷重置视角 / 世界比例热键**：例如手柄组合键或键盘快捷键触发水平锚点回正（Recenter）与 `DWORIGINSVR_KATANA_UNITS_PER_METRE` 动态微调。
 
 ---
@@ -120,9 +120,9 @@ Katana Engine 存在明确的多线程分工，改动任何 Hook 前必须先确
 
 1. **全量验证通过**：
    - 同步 `CMakeLists.txt` 中的 `project(DWOriginsVR VERSION <ver>)`（自动写入 `src/version.rc` 文件版本）；
-   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `279 sites in 18 files, 0 findings`
+   - `python tools/audit_stereo_hooks.py <DWORIGINS.exe> <dumpbin.exe>` → `339 sites in 20 files, 0 findings`
    - `python tools/sync_re_catalog.py --check` → `OK: docs/reverse-engineering-catalog.md is in sync`
-   - `ctest --test-dir build/tests --output-on-failure` → `9/9 Passed`
+   - `ctest --test-dir build/tests --output-on-failure` → `10/10 Passed`
    - Release 编译 `build/native-stereo` **0 错误、0 警告**，产出 `build/native-stereo/DWOriginsVR.asi`。
 2. **生成 ZIP 发布包**（自动包含 `DWOriginsVR.asi`、`dinput8.dll` 与 `README.txt`）：
    ```powershell

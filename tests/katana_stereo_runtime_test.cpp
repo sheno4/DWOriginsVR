@@ -1071,6 +1071,36 @@ bool TestStereoHotpathCaches() {
         std::fprintf(stderr, "FAIL: PostBuildLightCameraCache Clear() did not reset entries\n");
         return false;
     }
+
+    // 5. Matrix-keyed billboard lookup (used by OldEffect & Katana Billboard hooks receiving
+    // copied CameraFields) + cyclopean headForward + ContinentMap state vtable classification.
+    std::array<std::byte, 64> leftViewMat{};
+    std::array<std::byte, 64> rightViewMat{};
+    std::array<std::byte, 64> shadowViewMat{};
+    leftViewMat[0] = std::byte{0x11};
+    rightViewMat[0] = std::byte{0x22};
+    shadowViewMat[0] = std::byte{0x33};
+    const std::array<float, 3> headFwd{-0.5f, 0.1f, -0.86f};
+    pbCache.RecordView(kViewL, kPkgRing0, true, camFrame1, leftViewMat, headFwd);
+    pbCache.RecordView(kViewR, kPkgRing0, false, camFrame1, rightViewMat, headFwd);
+    constexpr std::uintptr_t kCopiedCamera = 0x90001000u;
+    std::array<float, 3> outHeadFwd{};
+    if (!pbCache.TryLookupBillboardBasis(kCopiedCamera, leftViewMat, outCam, outHeadFwd) ||
+        outCam != camFrame1 || outHeadFwd != headFwd ||
+        !pbCache.TryLookupBillboardBasis(kCopiedCamera, rightViewMat, outCam, outHeadFwd) ||
+        outCam != camFrame1 || outHeadFwd != headFwd ||
+        pbCache.TryLookupBillboardBasis(kCopiedCamera, shadowViewMat, outCam, outHeadFwd)) {
+        std::fprintf(stderr, "FAIL: PostBuildLightCameraCache billboard basis lookup mismatch\n");
+        return false;
+    }
+    if (!IsKatanaContinentMapVtable(kKatanaContinentMapStateVtableRva) ||
+        !IsKatanaContinentMapVtable(kKatanaContinentMapStrategyStateVtableRva) ||
+        IsKatanaContinentMapVtable(0x33EE4E0u) ||  // BattleMain
+        IsKatanaContinentMapVtable(kKatanaTitleStateVtableRva) ||
+        IsKatanaContinentMapVtable(0u)) {
+        std::fprintf(stderr, "FAIL: IsKatanaContinentMapVtable classification mismatch\n");
+        return false;
+    }
     return true;
 }
 

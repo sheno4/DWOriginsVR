@@ -1,5 +1,6 @@
 #include "native_stereo_session.hpp"
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_dlss_stereo.hpp"
 #include "katana_menu_state.hpp"
 #include "log.hpp"
@@ -176,10 +177,16 @@ std::optional<KatanaEyeTargets> NativeStereoCoordinator::EyeTargets(const Katana
 
 bool NativeStereoCoordinator::IssueRequestLocked(const StereoFrame& frame,
                                                  const std::optional<XrPosef>& anchor) noexcept {
-    if (!anchor || !nativeScene_ || !RequestKatanaNativeViews(frame, *anchor, nativeScene_)) {
+    if (!anchor || !nativeScene_) {
         return false;
     }
-    issuedRequests_[nextIssuedRequest_] = frame;
+    StereoFrame requestFrame = frame;
+    XrPosef requestAnchor = *anchor;
+    ApplyKatanaAsymmetricProbeToRequest(requestFrame, requestAnchor, nativeScene_);
+    if (!RequestKatanaNativeViews(requestFrame, requestAnchor, nativeScene_)) {
+        return false;
+    }
+    issuedRequests_[nextIssuedRequest_] = requestFrame;
     nextIssuedRequest_ = (nextIssuedRequest_ + 1) % issuedRequests_.size();
     return true;
 }
@@ -266,14 +273,15 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
     nextNativeHealthLog_ = now + std::chrono::seconds(10);
     const auto viewStats = GetKatanaNativeViewStats();
     const auto dlssStats = GetKatanaDlssStats();
-    char message[1408]{};
+    char message[1536]{};
     sprintf_s(message,
               "Katana stereo health (total): submitted=%llu depth=%llu missedHandoff=%llu missedColor=%llu hudHeld=%llu "
               "menuFallback=%llu jobsReady=%llu unculled=%llu jobsMissed=%llu monoSkipped=%llu pkgMissing=%llu "
               "dlss=%llu/%llu dlssgOff=%u tokenFix=%llu extentFix=%llu resets=%llu/%llu jitterReuse=%llu "
               "published=%llu superseded=%llu accepted=%llu alloc/acquire=%llu/%llu signals=%llu "
               "sampleDirect/staged=%llu/%llu depthDirect/staged=%llu/%llu hud(cyl/shader)=%llu/%llu "
-              "shadow(shared/perEye/local)=%llu/%llu/%llu skyAmb=%llu oceanFft=%llu uiCache=%llu xrBatch=%llu "
+              "shadow(shared/perEye/local)=%llu/%llu/%llu skyAmb=%llu oceanFft=%llu "
+              "skinDedup=%llu/%llu simDedup=%llu terrainA=%llu uiCache=%llu mistLock=%llu xrBatch=%llu "
               "slotsBusy=%llu timeoutColor/depth=%llu/%llu xrUs(waitFrame/waitImage/endFrame)=%llu/%llu/%llu.",
               nativeSubmitted_, nativeDepthSubmitted_, nativeMissedHandoff_, nativeMissedColor_, nativeHudHeld_,
               stereoFallbacksToMenu_, viewStats.pairsReady, viewStats.pairsUnculled,
@@ -289,7 +297,11 @@ void NativeStereoCoordinator::MaybeLogHealth(Clock::time_point now, bool force) 
               stereo_perf::shadowsShared.Read(), stereo_perf::shadowsPerEye.Read(),
               stereo_perf::localShadowsShared.Read(),
               stereo_perf::skyAmbientShared.Read(),
-              stereo_perf::oceanFftShared.Read(), stereo_perf::uiPacketCacheHits.Read(),
+              stereo_perf::oceanFftShared.Read(),
+              stereo_perf::skinningDeduped.Read(), stereo_perf::skinningShadowSkipped.Read(),
+              stereo_perf::simMeshesDeduped.Read(), stereo_perf::terrainAtlasShared.Read(),
+              stereo_perf::uiPacketCacheHits.Read(),
+              stereo_perf::wmMistLocked.Read(),
               stereo_perf::xrBatchedSubmits.Read(), stereo_perf::slotsBusy.Read(),
               stereo_perf::colorTimeouts.Read(), stereo_perf::depthTimeouts.Read(),
               stereo_perf::waitFrameNs.Read() / 1000, stereo_perf::waitImageNs.Read() / 1000,
@@ -406,9 +418,11 @@ void NativeStereoCoordinator::PresentMenuFrame(const StereoFrame& frame, ID3D12R
 
 void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQueue* queue, XrSession& xr,
                                       std::optional<XrPosef>& anchor, std::uint64_t& anchorOrigin) {
+    PollKatanaAsymmetricProbe();
     const auto now = Clock::now();
     const auto presentation = InspectKatanaPresentationState(game_);
     if (!stereoReady_ || !nativeScene_ || presentation.UseMenuQuad()) {
+        SetKatanaFlat2dPresentation(true);
         lastValidHud_ = {};
         consecutiveMissedStereo_ = 0;
         stereoWarmup_ = true;
@@ -451,6 +465,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
             ready->frame.trackingOrigin == frame->trackingOrigin;
         if (usableReady && xr.PrepareStereoSubmission()) {
             if (SubmitReadyStereoFrame(*frame, *ready, queue, xr, anchor)) {
+                SetKatanaFlat2dPresentation(false);
                 stereoWarmup_ = false;
                 consecutiveMissedStereo_ = 0;
                 lastStereoReadyAt_ = now;
@@ -477,6 +492,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
             return;
         }
         if (ready) {
+            SetKatanaFlat2dPresentation(false);
             consecutiveMissedStereo_ = 0;
             lastStereoReadyAt_ = now;
             SubmitReadyStereoFrame(*nativeFrame_, *ready, queue, xr, anchor);
@@ -509,6 +525,7 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
                 }
                 const auto frame = *nativeFrame_;
                 nativeFrame_.reset();
+                SetKatanaFlat2dPresentation(true);
                 lastValidHud_ = {};
                 stereoWarmup_ = true;
                 PresentMenuFrame(frame, backbuffer, xr, anchor, anchorOrigin, presentation);
@@ -524,6 +541,8 @@ void NativeStereoCoordinator::Present(ID3D12Resource* backbuffer, ID3D12CommandQ
 }
 
 void NativeStereoCoordinator::CancelCapture() noexcept {
+    SetKatanaFlat2dPresentation(true);
+    NotifyKatanaAsymmetricProbeSceneReset();
     stereoActive_ = false;
     stereoWarmup_ = true;
     consecutiveMissedStereo_ = 0;

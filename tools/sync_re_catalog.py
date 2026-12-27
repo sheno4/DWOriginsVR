@@ -222,13 +222,12 @@ def render_synced_catalog(catalog_text: str, hooks: list[HookEntry], branch: str
         branch_note = (
             f"当前分支：`main`（`tools/audit_stereo_hooks.py` 校验 "
             f"**{file_count} 个现役文件 / {total} 处挂接点 / 0 项异常**；"
-            f"原生非对称分支 `asymmetric-rendering` 在此基础上增量扩展非对称投影与探针挂接点）"
+            f"已合入原生非对称 OpenXR 渲染与按需开启的自动 A/B 诊断探针挂接点）"
         )
     else:
         branch_note = (
             f"当前分支：`{branch}`（`tools/audit_stereo_hooks.py` 校验 "
-            f"**{file_count} 个现役文件 / {total} 处挂接点 / 0 项异常**；"
-            f"`main` 稳定基线为 18 个文件 / 279 处，`{branch}` 在其上增量扩展原生非对称渲染与按需开启的自动 A/B 探针挂接点）"
+            f"**{file_count} 个现役文件 / {total} 处挂接点 / 0 项异常**）"
         )
     header_body = f"> - 静态审计结论：{branch_note}"
     updated = _replace_marked_block(updated, HEADER_START, HEADER_END, header_body)

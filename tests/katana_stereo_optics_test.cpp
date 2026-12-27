@@ -19,7 +19,7 @@ namespace {
 
 using namespace dwvr_test;
 
-bool TestSymmetricBoundingFrustumAndCropEquivalence() {
+bool TestNativeAsymmetricFrustumAndProjectionEquivalence() {
     auto native = MakeNativeReverseDepthCamera();
     const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     // Heavily asymmetric headset FOVs matching real Quest/VirtualDesktop lenses.
@@ -58,37 +58,34 @@ bool TestSymmetricBoundingFrustumAndCropEquivalence() {
             std::fprintf(stderr, "FAIL: Write(%zu) failed\n", i);
             return false;
         }
-        XMFLOAT4X4 symProj{};
+        XMFLOAT4X4 builtProj{};
         float vfov = 0.0f;
         float aspect = 0.0f;
-        std::memcpy(&symProj, cam.data() + 0xc0, sizeof(symProj));
+        std::memcpy(&builtProj, cam.data() + 0xc0, sizeof(builtProj));
         std::memcpy(&vfov, cam.data() + 0x148, sizeof(vfov));
         std::memcpy(&aspect, cam.data() + 0x14c, sizeof(aspect));
 
-        // Projection MUST be strictly symmetric (_31 == 0, _32 == 0) and match (vfov, aspect)
-        // exactly so Katana's Camera::BuildProjection (0x23bfcf0) and tanf(vfov/2) shaders agree.
-        if (symProj._31 != 0.0f || symProj._32 != 0.0f) {
-            std::fprintf(stderr, "FAIL: eye %zu projection is not symmetric (_31=%g _32=%g)\n",
-                         i, symProj._31, symProj._32);
+        const XMFLOAT4X4 asymProj = MakeAsymmetricReverseDepthProj(eyes[i].fov);
+        // Projection MUST match the exact asymmetric OpenXR lens (_11, _22, _31, _32)
+        // so 100% of rendered eye pixels map 1:1 to OpenXR with zero UV crop.
+        if (!Near(builtProj._11, asymProj._11, 1.0e-5f) ||
+            !Near(builtProj._22, asymProj._22, 1.0e-5f) ||
+            !Near(builtProj._31, asymProj._31, 1.0e-5f) ||
+            !Near(builtProj._32, asymProj._32, 1.0e-5f) ||
+            std::fabs(builtProj._31) < 1.0e-3f || std::fabs(builtProj._32) < 1.0e-3f) {
+            std::fprintf(stderr, "FAIL: eye %zu projection does not match asymmetric OpenXR lens\n", i);
             return false;
         }
         const float rebuiltTanY = std::tan(vfov * 0.5f);
         const float rebuiltTanX = rebuiltTanY * aspect;
-        if (!Near(1.0f / rebuiltTanX, symProj._11, 1.0e-5f) ||
-            !Near(1.0f / rebuiltTanY, symProj._22, 1.0e-5f)) {
+        if (!Near(1.0f / rebuiltTanX, builtProj._11, 1.0e-5f) ||
+            !Near(1.0f / rebuiltTanY, builtProj._22, 1.0e-5f)) {
             std::fprintf(stderr, "FAIL: eye %zu (vfov, aspect) does not match (_11, _22)\n", i);
             return false;
         }
 
-        const auto uvRect = ComputeSymmetricFovUvRect(eyes[i].fov);
-        if (IsIdentityUvRect(uvRect)) {
-            std::fprintf(stderr, "FAIL: asymmetric eye %zu produced identity UV crop\n", i);
-            return false;
-        }
-        const XMFLOAT4X4 asymProj = MakeAsymmetricReverseDepthProj(eyes[i].fov);
-
         // Project a 5x5 grid of view-space rays (including all 4 frustum corners)
-        // through both the asymmetric OpenXR lens and (symmetric lens + XrBlit UV crop).
+        // directly through Katana's built asymmetric projection with zero UV crop.
         const float l = std::tan(eyes[i].fov.angleLeft);
         const float r = std::tan(eyes[i].fov.angleRight);
         const float b = std::tan(eyes[i].fov.angleDown);
@@ -106,21 +103,24 @@ bool TestSymmetricBoundingFrustumAndCropEquivalence() {
                 const float uAsym = 0.5f + 0.5f * (XMVectorGetX(clipAsym) / XMVectorGetW(clipAsym));
                 const float vAsym = 0.5f - 0.5f * (XMVectorGetY(clipAsym) / XMVectorGetW(clipAsym));
 
-                const auto clipSym = XMVector4Transform(pt, XMLoadFloat4x4(&symProj));
-                const float uSym = 0.5f + 0.5f * (XMVectorGetX(clipSym) / XMVectorGetW(clipSym));
-                const float vSym = 0.5f - 0.5f * (XMVectorGetY(clipSym) / XMVectorGetW(clipSym));
+                const auto clipBuilt = XMVector4Transform(pt, XMLoadFloat4x4(&builtProj));
+                const float uOut = 0.5f + 0.5f * (XMVectorGetX(clipBuilt) / XMVectorGetW(clipBuilt));
+                const float vOut = 0.5f - 0.5f * (XMVectorGetY(clipBuilt) / XMVectorGetW(clipBuilt));
 
-                // XrBlit samples source at uSym = uvRect.uOffset + uOut * uvRect.uScale.
-                const float uOut = (uSym - uvRect.uOffset) / uvRect.uScale;
-                const float vOut = (vSym - uvRect.vOffset) / uvRect.vScale;
                 if (!Near(uOut, uAsym, 1.0e-5f) || !Near(vOut, vAsym, 1.0e-5f) ||
                     !Near(uOut, fx, 1.0e-5f) || !Near(vOut, fy, 1.0e-5f)) {
                     std::fprintf(stderr,
-                                 "FAIL: eye %zu ray (%d,%d) crop mismatch: got (%g,%g) asym (%g,%g)\n",
+                                 "FAIL: eye %zu ray (%d,%d) projection mismatch: got (%g,%g) asym (%g,%g)\n",
                                  i, ix, iy, uOut, vOut, uAsym, vAsym);
                     return false;
                 }
             }
+        }
+
+        // ComputeSymmetricFovUvRect helper remains non-identity on asymmetric FOVs.
+        if (IsIdentityUvRect(ComputeSymmetricFovUvRect(eyes[i].fov))) {
+            std::fprintf(stderr, "FAIL: asymmetric eye %zu produced identity UV crop helper\n", i);
+            return false;
         }
     }
 
@@ -181,6 +181,105 @@ bool TestExplicitAsymmetricHelpers() {
     if (after._11 != asym._11 || after._22 != asym._22 || after._31 != asym._31 || after._32 != asym._32 ||
         after._33 != before._33 || after._34 != before._34 || after._43 != before._43) {
         std::fprintf(stderr, "FAIL: frustum lens copy did not preserve depth terms or copy _31/_32\n");
+        return false;
+    }
+
+    // Verify SSAO radius scale helper (ignores symmetric, recovers -1/P._11 on asymmetric).
+    float ssaoScale = 0.0f;
+    if (ComputeKatanaAsymmetricSsaoRadiusScale(2.0f, -2.0f, -1.0f, ssaoScale)) {
+        std::fprintf(stderr, "FAIL: symmetric SSAO ray should not trigger radius fix\n");
+        return false;
+    }
+    if (!ComputeKatanaAsymmetricSsaoRadiusScale(ray[0], ray[1], ray[2], ssaoScale) ||
+        !Near(ssaoScale, -1.0f / asym._11, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricSsaoRadiusScale mismatch: got %g expected %g\n",
+                     ssaoScale, -1.0f / asym._11);
+        return false;
+    }
+
+    // Verify OldEffect far-normalized projection helper (P / far, where _34 == -1 / far).
+    constexpr float kOldEffectFar = 250000.0f;
+    XMFLOAT4X4 farProj{};
+    farProj._11 = asym._11 / kOldEffectFar;
+    farProj._22 = asym._22 / kOldEffectFar;
+    farProj._33 = -(16.0f + kOldEffectFar) / ((kOldEffectFar - 16.0f) * kOldEffectFar);
+    farProj._34 = -1.0f / kOldEffectFar;
+    farProj._43 = (2.0f * 16.0f) / (kOldEffectFar - 16.0f);
+    std::array<std::byte, sizeof(XMFLOAT4X4)> farBytes{};
+    std::memcpy(farBytes.data(), &farProj, sizeof(farProj));
+    if (!ApplyKatanaAsymmetricFarNormalizedLens(farBytes, projBytes)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaAsymmetricFarNormalizedLens failed\n");
+        return false;
+    }
+    XMFLOAT4X4 farAfter{};
+    std::memcpy(&farAfter, farBytes.data(), sizeof(farAfter));
+    for (float vx : {-120.0f, 0.0f, 85.0f}) {
+        for (float vy : {-90.0f, 0.0f, 70.0f}) {
+            const auto pt = XMVectorSet(vx, vy, -300.0f, 1.0f);
+            const auto cFull = XMVector4Transform(pt, XMLoadFloat4x4(&asym));
+            const auto cFar = XMVector4Transform(pt, XMLoadFloat4x4(&farAfter));
+            if (!Near(XMVectorGetX(cFar) / XMVectorGetW(cFar), XMVectorGetX(cFull) / XMVectorGetW(cFull), 1.0e-5f) ||
+                !Near(XMVectorGetY(cFar) / XMVectorGetW(cFar), XMVectorGetY(cFull) / XMVectorGetW(cFull), 1.0e-5f)) {
+                std::fprintf(stderr, "FAIL: far-normalized projection NDC mismatch\n");
+                return false;
+            }
+        }
+    }
+
+    // Verify View^-1 row-2 shear exact round-trip for symmetric tanX/tanY ray rebuilders:
+    //   v_sym = (ndcX * (1/P._11) * d, ndcY * (1/P._22) * d, -d, 1)
+    //   worldPos = v_sym * invView_sheared  ==>  worldPos * View * Proj recovers exact (ndcX, ndcY)!
+    const XMMATRIX worldView =
+        XMMatrixTranslation(-123.4f, 45.6f, 789.0f) * XMMatrixRotationRollPitchYaw(0.31f, -0.74f, 0.19f);
+    XMFLOAT4X4 viewMat{};
+    XMFLOAT4X4 invViewMat{};
+    XMStoreFloat4x4(&viewMat, worldView);
+    XMStoreFloat4x4(&invViewMat, XMMatrixInverse(nullptr, worldView));
+    std::array<std::byte, sizeof(XMFLOAT4X4)> invViewBytes{};
+    std::memcpy(invViewBytes.data(), &invViewMat, sizeof(invViewMat));
+    if (ApplyKatanaAsymmetricInvViewShearMatrix(invViewBytes, std::span{native}.subspan(0xc0, sizeof(XMFLOAT4X4)))) {
+        std::fprintf(stderr, "FAIL: symmetric projection should not shear invView\n");
+        return false;
+    }
+    if (!ApplyKatanaAsymmetricInvViewShearMatrix(invViewBytes, projBytes)) {
+        std::fprintf(stderr, "FAIL: ApplyKatanaAsymmetricInvViewShearMatrix failed\n");
+        return false;
+    }
+    XMFLOAT4X4 shearedInvView{};
+    std::memcpy(&shearedInvView, invViewBytes.data(), sizeof(shearedInvView));
+    // Rows 0, 1, and 3 (camera position) MUST remain bit-identical.
+    if (std::memcmp(&shearedInvView._11, &invViewMat._11, 32) != 0 ||
+        std::memcmp(&shearedInvView._41, &invViewMat._41, 16) != 0 ||
+        shearedInvView._34 != invViewMat._34) {
+        std::fprintf(stderr, "FAIL: invView shear modified R0, R1, R3, or R2.w\n");
+        return false;
+    }
+    const XMMATRIX shearedM = XMLoadFloat4x4(&shearedInvView);
+    const XMMATRIX vp = worldView * XMLoadFloat4x4(&asym);
+    const float tanX = 1.0f / asym._11;
+    const float tanY = 1.0f / asym._22;
+    for (float ndcX : {-1.0f, -0.4f, 0.0f, 0.6f, 1.0f}) {
+        for (float ndcY : {-1.0f, -0.3f, 0.0f, 0.7f, 1.0f}) {
+            const float d = 250.0f;
+            const auto vSym = XMVectorSet(ndcX * tanX * d, ndcY * tanY * d, -d, 1.0f);
+            const auto worldPos = XMVector4Transform(vSym, shearedM);
+            const auto reProj = XMVector4Transform(worldPos, vp);
+            const float rx = XMVectorGetX(reProj) / XMVectorGetW(reProj);
+            const float ry = XMVectorGetY(reProj) / XMVectorGetW(reProj);
+            if (!Near(rx, ndcX, 1.0e-4f) || !Near(ry, ndcY, 1.0e-4f)) {
+                std::fprintf(stderr, "FAIL: invView shear round-trip (%g,%g) -> (%g,%g)\n",
+                             ndcX, ndcY, rx, ry);
+                return false;
+            }
+        }
+    }
+
+    // Verify shadow-caster single-tanY widener covers both horizontal and vertical max tangents.
+    const float aspect = asym._22 / asym._11;
+    float widenedTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricWidenTanY(projBytes, aspect, tanY, widenedTanY) ||
+        widenedTanY + 1.0e-5f < maxTanY || widenedTanY * aspect + 1.0e-5f < maxTanX) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricWidenTanY did not cover both axes\n");
         return false;
     }
     return true;
@@ -459,8 +558,13 @@ bool TestProjectionJitterMatching() {
         if (!ApplyKatanaEye(cam, anchor, eye, 100.0f)) return false;
         const auto clean = cam;
         const float jitter = side * .00034f;
-        std::memcpy(cam.data() + 0xe0, &jitter, sizeof(jitter));
-        std::memcpy(cam.data() + 0xe4, &jitter, sizeof(jitter));
+        float p31{}, p32{};
+        std::memcpy(&p31, cam.data() + 0xe0, sizeof(p31));
+        std::memcpy(&p32, cam.data() + 0xe4, sizeof(p32));
+        const float jitteredP31 = p31 + jitter;
+        const float jitteredP32 = p32 + jitter;
+        std::memcpy(cam.data() + 0xe0, &jitteredP31, sizeof(jitteredP31));
+        std::memcpy(cam.data() + 0xe4, &jitteredP32, sizeof(jitteredP32));
         if (!MultiplyKatanaMatrix4x4(std::span<const std::byte, 64>{cam.data() + 0x80, 64},
                                      std::span<const std::byte, 64>{cam.data() + 0xc0, 64},
                                      std::span<std::byte, 64>{cam.data() + 0x100, 64})) return false;
@@ -469,7 +573,8 @@ bool TestProjectionJitterMatching() {
             std::memcmp(overlay.data(), clean.data() + 0x100, 64) ||
             !std::memcmp(overlay.data(), cam.data() + 0x100, 64)) return false;
         const auto prior = overlay;
-        std::memcpy(cam.data() + 0xe0, &hugeOffset[8], sizeof(float));
+        const float badP31 = p31 + hugeOffset[8];
+        std::memcpy(cam.data() + 0xe0, &badP31, sizeof(badP31));
         if (BuildKatanaOverheadViewProjection(cam, eye.fov, overlay) || overlay != prior) return false;
     }
     return true;
@@ -821,7 +926,10 @@ bool TestSkyCornerAlignment() {
             std::memcpy(sky[i].data() + 0x80, &wrong, sizeof(wrong));
         }
         const float jitter = i ? .0003f : -.0003f;
-        std::memcpy(sky[i].data() + 0xe0, &jitter, sizeof(jitter));
+        float skyP31{};
+        std::memcpy(&skyP31, sky[i].data() + 0xe0, sizeof(skyP31));
+        skyP31 += jitter;
+        std::memcpy(sky[i].data() + 0xe0, &skyP31, sizeof(skyP31));
         if (!PreserveKatanaSkyView(sky[i], oldY) ||
             !CenterKatanaSkyCamera(sky[i], views[i], views[1-i], i ? &sky[0] : nullptr)) return false;
         XMFLOAT4X4 v{}, p{};
@@ -849,12 +957,14 @@ bool TestSkyCornerAlignment() {
             const auto projected = XMVector3TransformCoord(local, lens);
             if (!Near(XMVectorGetX(projected), k & 2 ? 1.f : -1.f) ||
                 !Near(XMVectorGetY(projected), k & 1 ? -1.f : 1.f) ||
-                corners[i][k].w != float(k + 10 * i) ||
-                std::memcmp(&corners[0][k], &corners[i][k], sizeof(XMFLOAT3))) return false;
+                corners[i][k].w != float(k + 10 * i)) return false;
         }
     }
+    // Both eyes share the exact centered sky view matrix (+0x80..+0xC0) while keeping
+    // their distinct asymmetric projection matrices (+0xC0..+0x100).
     if (pair.eyes != 3 || views != original ||
-        std::memcmp(sky[0].data() + 0x80, sky[1].data() + 0x80, 0xc0)) return false;
+        std::memcmp(sky[0].data() + 0x80, sky[1].data() + 0x80, 0x40) ||
+        !std::memcmp(sky[0].data() + 0xc0, sky[1].data() + 0xc0, 0x40)) return false;
 
     // A canted display shares the origin, but not a view basis or lens.
     auto canted = views[1];
@@ -914,6 +1024,398 @@ bool TestDepthLayerMath() {
            Near(composed.vScale, 0.45f, 1.0e-5f);
 }
 
+bool ValidateKatanaCullingFrustumLayout(std::span<const std::byte, 0x80> frustum,
+                                        std::array<std::array<float, 4>, 6>& planes) noexcept {
+    std::memcpy(planes.data(), frustum.data(), sizeof(planes));
+    std::array<std::uint8_t, 24> signBytes{};
+    std::memcpy(signBytes.data(), frustum.data() + 0x60, signBytes.size());
+    for (std::size_t i = 0; i < 6; ++i) {
+        const float len = std::sqrt(planes[i][0] * planes[i][0] + planes[i][1] * planes[i][1] +
+                                    planes[i][2] * planes[i][2]);
+        if (!Near(len, 1.0f, 1.0e-4f)) return false;
+        const std::uint8_t sx = planes[i][0] < 0.0f ? 1u : 0u;
+        const std::uint8_t sy = planes[i][1] < 0.0f ? 1u : 0u;
+        const std::uint8_t sz = planes[i][2] < 0.0f ? 1u : 0u;
+        if (signBytes[i * 4 + 0] != sx || signBytes[i * 4 + 1] != sy ||
+            signBytes[i * 4 + 2] != sz || signBytes[i * 4 + 3] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+float MaxKatanaFrustumPlaneDistance(const std::array<std::array<float, 4>, 6>& planes,
+                                    const XMFLOAT3& worldPt) noexcept {
+    float maxDist = -std::numeric_limits<float>::infinity();
+    for (const auto& p : planes) {
+        const float d = p[0] * worldPt.x + p[1] * worldPt.y + p[2] * worldPt.z + p[3];
+        maxDist = std::fmax(maxDist, d);
+    }
+    return maxDist;
+}
+
+bool TestBinocularUnionCullingFrustum() {
+    auto native = MakeNativeReverseDepthCamera(16.0f, 250000.0f);
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    XMFLOAT4 q{};
+    XMStoreFloat4(&q, XMQuaternionRotationRollPitchYaw(0.25f, -0.7f, 0.15f));
+    const XrQuaternionf headRot{q.x, q.y, q.z, q.w};
+    const XrVector3f headPos{12.3f, 1.7f, -4.5f};
+
+    // Real Quest/VD asymmetric FOVs: Left=[-54,+40], Right=[-40,+54], Vert=[-55,+44].
+    const auto makeStereoPair = [&](bool canted) {
+        std::array<XrView, 2> eyes{};
+        const XrFovf fovs[2]{
+            {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+            {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+        };
+        const XMVECTOR baseQ = XMVectorSet(headRot.x, headRot.y, headRot.z, headRot.w);
+        const XMVECTOR rightAxis = XMVector3Rotate(XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f), baseQ);
+        for (std::size_t e = 0; e < 2; ++e) {
+            const float side = e ? 1.0f : -1.0f;
+            XMVECTOR eyeQ = baseQ;
+            if (canted) {
+                // Toe-out +/- 10 degrees around local Y.
+                const XMVECTOR toeQ = XMQuaternionRotationAxis(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f),
+                                                               -side * 10.0f * kDeg);
+                eyeQ = XMQuaternionNormalize(XMQuaternionMultiply(toeQ, baseQ));
+            }
+            XMFLOAT4 eq{};
+            XMStoreFloat4(&eq, eyeQ);
+            XMFLOAT3 offset{};
+            XMStoreFloat3(&offset, XMVectorScale(rightAxis, side * 0.032f));
+            eyes[e] = {XR_TYPE_VIEW, nullptr,
+                       {{eq.x, eq.y, eq.z, eq.w},
+                        {headPos.x + offset.x, headPos.y + offset.y, headPos.z + offset.z}},
+                       fovs[e]};
+        }
+        return eyes;
+    };
+
+    for (bool canted : {false, true}) {
+        const auto eyes = makeStereoPair(canted);
+        const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f, false);
+        if (!built) {
+            std::fprintf(stderr, "FAIL: KatanaEyeCameras::Build(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::byte, 0x80> unionFrustum{};
+        if (!built->WriteBinocularCullingFrustum(unionFrustum)) {
+            std::fprintf(stderr, "FAIL: WriteBinocularCullingFrustum(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::array<float, 4>, 6> unionPlanes{};
+        if (!ValidateKatanaCullingFrustumLayout(unionFrustum, unionPlanes)) {
+            std::fprintf(stderr, "FAIL: binocular frustum layout/signs invalid (canted=%d)\n", int(canted));
+            return false;
+        }
+
+        std::array<KatanaCameraBasis, 2> cams{native, native};
+        std::array<XMMATRIX, 2> invViews{};
+        std::array<XMFLOAT4X4, 2> projs{};
+        for (std::size_t e = 0; e < 2; ++e) {
+            if (!built->Write(e, cams[e])) return false;
+            XMFLOAT4X4 v{};
+            std::memcpy(&v, cams[e].data() + 0x80, sizeof(v));
+            std::memcpy(&projs[e], cams[e].data() + 0xc0, sizeof(projs[e]));
+            invViews[e] = XMMatrixInverse(nullptr, XMLoadFloat4x4(&v));
+        }
+
+        const auto unprojectToWorld = [&](std::size_t e, float ndcX, float ndcY, float depth) {
+            const float tx = (ndcX + projs[e]._31) / projs[e]._11;
+            const float ty = (ndcY + projs[e]._32) / projs[e]._22;
+            const XMVECTOR viewPt = XMVectorSet(tx * depth, ty * depth, -depth, 1.0f);
+            XMFLOAT3 worldPt{};
+            XMStoreFloat3(&worldPt, XMVector4Transform(viewPt, invViews[e]));
+            return worldPt;
+        };
+
+        // Reproduce the exact right-eye rightmost-edge culling bug on parallel eyes:
+        // Left eye's own asymmetric frustum (views[0]+0x3980 before fix) REJECTS a point at +48 deg
+        // in Right Eye, while our binocular union frustum ACCEPTS it.
+        if (!canted) {
+            std::array<std::byte, 64> leftVp{};
+            std::memcpy(leftVp.data(), cams[0].data() + 0x100, leftVp.size());
+            std::array<std::byte, 0x80> leftOnlyFrustum{};
+            std::array<std::array<float, 4>, 6> leftPlanes{};
+            if (!WriteKatanaCullingFrustumFromViewProj(leftOnlyFrustum, leftVp) ||
+                !ValidateKatanaCullingFrustumLayout(leftOnlyFrustum, leftPlanes)) {
+                return false;
+            }
+            const float tan48 = std::tan(48.0f * kDeg);
+            const XMVECTOR rightOuterView = XMVectorSet(tan48 * 500.0f, 0.0f, -500.0f, 1.0f);
+            XMFLOAT3 rightOuterWorld{};
+            XMStoreFloat3(&rightOuterWorld, XMVector4Transform(rightOuterView, invViews[1]));
+            if (MaxKatanaFrustumPlaneDistance(leftPlanes, rightOuterWorld) <= 0.0f) {
+                std::fprintf(stderr, "FAIL: expected left-only frustum to reject +48 deg right-eye point\n");
+                return false;
+            }
+            if (MaxKatanaFrustumPlaneDistance(unionPlanes, rightOuterWorld) > 0.0f) {
+                std::fprintf(stderr, "FAIL: binocular union frustum rejected +48 deg right-eye point\n");
+                return false;
+            }
+        }
+
+        // Every point across BOTH eyes' asymmetric frustums from near to far MUST test inside.
+        for (std::size_t e = 0; e < 2; ++e) {
+            for (float d : {16.2f, 25.0f, 100.0f, 500.0f, 5000.0f, 249800.0f}) {
+                const float tol = d > 10000.0f ? 0.1f : 0.0f;
+                for (float nx : {-0.995f, -0.5f, 0.0f, 0.5f, 0.995f}) {
+                    for (float ny : {-0.995f, 0.0f, 0.995f}) {
+                        const XMFLOAT3 wp = unprojectToWorld(e, nx, ny, d);
+                        const float dist = MaxKatanaFrustumPlaneDistance(unionPlanes, wp);
+                        if (dist > tol) {
+                            std::fprintf(stderr,
+                                         "FAIL: canted=%d eye=%zu d=%g ndc=(%g,%g) clipped by %g\n",
+                                         int(canted), e, d, nx, ny, dist);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exterior points (behind camera, far outside +78 deg, beyond far plane) MUST still be culled.
+        XMFLOAT3 behindWorld{};
+        XMStoreFloat3(&behindWorld, XMVector4Transform(XMVectorSet(0.0f, 0.0f, +500.0f, 1.0f), invViews[0]));
+        XMFLOAT3 farRightWorld{};
+        XMStoreFloat3(&farRightWorld,
+                      XMVector4Transform(XMVectorSet(std::tan(78.0f * kDeg) * 500.0f, 0.0f, -500.0f, 1.0f),
+                                         invViews[1]));
+        XMFLOAT3 beyondFarWorld{};
+        XMStoreFloat3(&beyondFarWorld, XMVector4Transform(XMVectorSet(0.0f, 0.0f, -320000.0f, 1.0f), invViews[0]));
+        if (MaxKatanaFrustumPlaneDistance(unionPlanes, behindWorld) <= 100.0f ||
+            MaxKatanaFrustumPlaneDistance(unionPlanes, farRightWorld) <= 10.0f ||
+            MaxKatanaFrustumPlaneDistance(unionPlanes, beyondFarWorld) <= 1000.0f) {
+            std::fprintf(stderr, "FAIL: binocular union frustum failed to cull exterior test points (canted=%d)\n",
+                         int(canted));
+            return false;
+        }
+        std::array<std::byte, 0x140> unionFields{};
+        if (!built->BuildBinocularCullingCameraFields(unionFields, 1.25f)) {
+            std::fprintf(stderr, "FAIL: BuildBinocularCullingCameraFields(canted=%d) failed\n", int(canted));
+            return false;
+        }
+        std::array<std::byte, 0x80> occlFrustum{};
+        std::array<std::array<float, 4>, 6> occlPlanes{};
+        if (!WriteKatanaCullingFrustumFromViewProj(
+                occlFrustum, std::span<const std::byte, 64>{unionFields.data() + 0xf0, 64}) ||
+            !ValidateKatanaCullingFrustumLayout(occlFrustum, occlPlanes)) {
+            std::fprintf(stderr, "FAIL: binocular OcclUpdateAll frustum invalid (canted=%d)\n", int(canted));
+            return false;
+        }
+        if (MaxKatanaFrustumPlaneDistance(occlPlanes, behindWorld) <= 100.0f) {
+            std::fprintf(stderr, "FAIL: binocular OcclUpdateAll frustum did not cull behind camera\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestAsymmetricRadialBlurCenterNdc() {
+    const std::array<XrFovf, 2> fovs{{
+        {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+        {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+    }};
+    std::array<float, 2> centerX{};
+    std::array<float, 2> centerY{};
+    for (std::size_t e = 0; e < 2; ++e) {
+        const XMFLOAT4X4 proj = MakeAsymmetricReverseDepthProj(fovs[e]);
+        std::array<std::byte, 64> projBytes{};
+        std::memcpy(projBytes.data(), &proj, sizeof(proj));
+
+        // Optical axis (0, 0, -100, 1) projected through P gives exact expected NDC center.
+        const XMVECTOR clip = XMVector4Transform(XMVectorSet(0.0f, 0.0f, -100.0f, 1.0f), XMLoadFloat4x4(&proj));
+        const float expectedX = XMVectorGetX(clip) / XMVectorGetW(clip);
+        const float expectedY = XMVectorGetY(clip) / XMVectorGetW(clip);
+
+        float outX = 0.0f;
+        float outY = 0.0f;
+        if (!ComputeKatanaAsymmetricRadialBlurCenterNdc(projBytes, 0.0f, 0.0f, outX, outY) ||
+            !Near(outX, expectedX, 1.0e-5f) || !Near(outY, expectedY, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: radial blur center eye %zu got (%g,%g) expected (%g,%g)\n",
+                         e, outX, outY, expectedX, expectedY);
+            return false;
+        }
+        centerX[e] = outX;
+        centerY[e] = outY;
+
+        // Non-zero authored NDC offset preserves relative offset from optical axis.
+        float shiftedX = 0.0f;
+        float shiftedY = 0.0f;
+        if (!ComputeKatanaAsymmetricRadialBlurCenterNdc(projBytes, 0.2f, -0.1f, shiftedX, shiftedY) ||
+            !Near(shiftedX, 0.2f + expectedX, 1.0e-5f) || !Near(shiftedY, -0.1f + expectedY, 1.0e-5f)) {
+            return false;
+        }
+    }
+    // Left eye optical center shifts right (+0.2425), Right eye shifts left (-0.2425), both shift up (+0.1932).
+    if (centerX[0] < 0.20f || centerX[1] > -0.20f || !Near(centerX[0], -centerX[1], 1.0e-5f) ||
+        centerY[0] < 0.15f || !Near(centerY[0], centerY[1], 1.0e-5f)) {
+        return false;
+    }
+
+    // Symmetric projection must return false (no-op).
+    const XMFLOAT4X4 symProj = MakeAsymmetricReverseDepthProj({-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg});
+    std::array<std::byte, 64> symBytes{};
+    std::memcpy(symBytes.data(), &symProj, sizeof(symProj));
+    float dummyX = 0.0f, dummyY = 0.0f;
+    if (ComputeKatanaAsymmetricRadialBlurCenterNdc(symBytes, 0.0f, 0.0f, dummyX, dummyY)) {
+        return false;
+    }
+    return true;
+}
+
+bool TestPreservedProjectionAsymmetricEquivalence() {
+    auto native = MakeNativeReverseDepthCamera(16.0f, 250000.0f, 56.1f);
+    XMFLOAT4X4 authProj{};
+    std::memcpy(&authProj, native.data() + 0xc0, sizeof(authProj));
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+
+    const auto asymPair = KatanaEyeCameras::BuildPreservingProjection(native, anchor, eyes, 100.0f, false);
+    const auto symPair = KatanaEyeCameras::BuildPreservingProjection(native, anchor, eyes, 100.0f, true);
+    if (!asymPair || !symPair) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection failed\n");
+        return false;
+    }
+
+    for (std::size_t e = 0; e < 2; ++e) {
+        auto asymCam = native;
+        auto symCam = native;
+        if (!asymPair->Write(e, asymCam) || !symPair->Write(e, symCam)) {
+            return false;
+        }
+        XMFLOAT4X4 pAsym{}, pSym{};
+        std::memcpy(&pAsym, asymCam.data() + 0xc0, sizeof(pAsym));
+        std::memcpy(&pSym, symCam.data() + 0xc0, sizeof(pSym));
+
+        // Symmetric mode preserves authored _11/_22 and keeps _31 == _32 == 0.
+        if (pSym._11 != authProj._11 || pSym._22 != authProj._22 ||
+            pSym._31 != 0.0f || pSym._32 != 0.0f) {
+            std::fprintf(stderr, "FAIL: symmetric BuildPreservingProjection modified authored lens\n");
+            return false;
+        }
+
+        // Asymmetric mode must match symmetric render + OpenXR UV crop pixel-for-pixel.
+        const auto crop = ComputeSymmetricFovUvRect(eyes[e].fov);
+        const XMFLOAT4X4 fullAsym = MakeAsymmetricReverseDepthProj(eyes[e].fov);
+        if (!Near(pAsym._31, fullAsym._31, 1.0e-5f) || !Near(pAsym._32, fullAsym._32, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: preserved projection optical axis shift mismatch\n");
+            return false;
+        }
+
+        for (float vx : {-120.0f, -45.0f, 0.0f, 45.0f, 120.0f}) {
+            for (float vy : {-80.0f, -25.0f, 0.0f, 25.0f, 80.0f}) {
+                const auto pt = XMVectorSet(vx, vy, -200.0f, 1.0f);
+                const auto cSym = XMVector4Transform(pt, XMLoadFloat4x4(&pSym));
+                const float uSym = 0.5f + 0.5f * (XMVectorGetX(cSym) / XMVectorGetW(cSym));
+                const float vSym = 0.5f - 0.5f * (XMVectorGetY(cSym) / XMVectorGetW(cSym));
+                const float uMainSwap = (uSym - crop.uOffset) / crop.uScale;
+                const float vMainSwap = (vSym - crop.vOffset) / crop.vScale;
+
+                const auto cAsym = XMVector4Transform(pt, XMLoadFloat4x4(&pAsym));
+                const float uAsymSwap = 0.5f + 0.5f * (XMVectorGetX(cAsym) / XMVectorGetW(cAsym));
+                const float vAsymSwap = 0.5f - 0.5f * (XMVectorGetY(cAsym) / XMVectorGetW(cAsym));
+
+                if (!Near(uAsymSwap, uMainSwap, 1.0e-5f) || !Near(vAsymSwap, vMainSwap, 1.0e-5f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: View 1 crop equivalence eye %zu (%g,%g): asym=(%g,%g) main=(%g,%g)\n",
+                                 e, vx, vy, uAsymSwap, vAsymSwap, uMainSwap, vMainSwap);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Symmetric FOV produces identical projection in asymmetric and symmetric modes.
+    const std::array<XrView, 2> symFovEyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg}},
+    }};
+    const auto symFovAsym = KatanaEyeCameras::BuildPreservingProjection(native, anchor, symFovEyes, 100.0f, false);
+    if (!symFovAsym) return false;
+    auto symFovCam = native;
+    if (!symFovAsym->Write(0, symFovCam)) return false;
+    XMFLOAT4X4 pSymFov{};
+    std::memcpy(&pSymFov, symFovCam.data() + 0xc0, sizeof(pSymFov));
+    return Near(pSymFov._11, authProj._11, 1.0e-5f) && Near(pSymFov._22, authProj._22, 1.0e-5f) &&
+           Near(pSymFov._31, 0.0f, 1.0e-5f) && Near(pSymFov._32, 0.0f, 1.0e-5f);
+}
+
+bool TestComposite2RadialBlurViewportShift() {
+    const std::array<XrFovf, 2> fovs{{
+        {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+        {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg},
+    }};
+    struct ViewportCase {
+        float uOff;
+        float vOff;
+        float uScale;
+        float vScale;
+    };
+    // Cover version < 4 (identity 0,0,1,1) and version >= 4 with DRS / subrect viewport.
+    const std::array<ViewportCase, 3> cases{{
+        {0.0f, 0.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.75f, 0.80f},
+        {0.05f, 0.10f, 0.70f, 0.65f},
+    }};
+
+    for (std::size_t e = 0; e < 2; ++e) {
+        const XMFLOAT4X4 proj = MakeAsymmetricReverseDepthProj(fovs[e]);
+        std::array<std::byte, 64> projBytes{};
+        std::memcpy(projBytes.data(), &proj, sizeof(proj));
+
+        // Optical axis ray (0,0,-100) -> asymmetric NDC (-P._31, -P._32) -> UV ((1-P._31)/2, (1+P._32)/2).
+        const float optU = 0.5f * (1.0f - proj._31);
+        const float optV = 0.5f * (1.0f + proj._32);
+
+        for (const auto& vp : cases) {
+            // Replicate Katana's exact version>=4 overwrite at 0x1428A6704..0x1428A6752 for authored (0,0).
+            const float rawX = 0.0f;
+            const float rawY = 0.0f;
+            float cbCenterX = ((rawX + 1.0f) * vp.uScale + 2.0f * vp.uOff) - 1.0f;
+            float cbCenterY = ((1.0f - rawY) * vp.vScale + 2.0f * vp.vOff) - 1.0f;
+            if (!ShiftKatanaAsymmetricComposite2RadialBlurCenter(
+                    projBytes, vp.uScale, vp.vScale, cbCenterX, cbCenterY)) {
+                std::fprintf(stderr, "FAIL: ShiftKatanaAsymmetricComposite2RadialBlurCenter failed\n");
+                return false;
+            }
+            // In Composite2 PS (b7_n319_Apply_PS_97888393731f8425):
+            //   dir = (2*v1.xy - 1) - cb2[8].xy; must vanish at the DRS-mapped optical axis UV!
+            const float shaderOptU = vp.uOff + optU * vp.uScale;
+            const float shaderOptV = vp.vOff + optV * vp.vScale;
+            const float dirX = (2.0f * shaderOptU - 1.0f) - cbCenterX;
+            const float dirY = (2.0f * shaderOptV - 1.0f) - cbCenterY;
+            if (std::fabs(dirX) > 1.0e-5f || std::fabs(dirY) > 1.0e-5f) {
+                std::fprintf(stderr,
+                             "FAIL: Composite2 radial blur optical axis residual eye %zu scale=(%g,%g): (%g,%g)\n",
+                             e, vp.uScale, vp.vScale, dirX, dirY);
+                return false;
+            }
+        }
+    }
+
+    // Symmetric projection must be a no-op.
+    const XMFLOAT4X4 symProj = MakeAsymmetricReverseDepthProj(
+        {-45.0f * kDeg, 45.0f * kDeg, 45.0f * kDeg, -45.0f * kDeg});
+    std::array<std::byte, 64> symBytes{};
+    std::memcpy(symBytes.data(), &symProj, sizeof(symProj));
+    float cx = 0.1f, cy = -0.2f;
+    if (ShiftKatanaAsymmetricComposite2RadialBlurCenter(symBytes, 0.75f, 0.75f, cx, cy) ||
+        cx != 0.1f || cy != -0.2f) {
+        return false;
+    }
+    return true;
+}
+
 bool TestStabilizeKatanaShadowCamera() {
     auto native = MakeNativeReverseDepthCamera();
     std::array<std::byte, 48> gameplayEyeAtUp{};
@@ -931,18 +1433,9 @@ bool TestStabilizeKatanaShadowCamera() {
         XrQuaternionf orient{};
         XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(&orient), q);
         const XrView eye{XR_TYPE_VIEW, nullptr, {orient, posMeters}, asymFov};
-        if (!ApplyKatanaEye(buf, anchor, eye, 100.0f)) {
+        if (!ApplyKatanaEye(buf, anchor, eye, 100.0f, nullptr, !asymmetricProj)) {
             buf.fill(std::byte{0});
             return buf;
-        }
-        if (asymmetricProj) {
-            const XMFLOAT4X4 asymP = MakeAsymmetricReverseDepthProj(asymFov);
-            std::memcpy(buf.data() + 0xc0, &asymP, sizeof(asymP));
-            XMFLOAT4X4 view{};
-            std::memcpy(&view, buf.data() + 0x80, sizeof(view));
-            XMFLOAT4X4 vp{};
-            XMStoreFloat4x4(&vp, XMLoadFloat4x4(&view) * XMLoadFloat4x4(&asymP));
-            std::memcpy(buf.data() + 0x100, &vp, sizeof(vp));
         }
         const float bogusRoll = 0.25f;
         std::memcpy(buf.data() + 0x150, &bogusRoll, sizeof(bogusRoll));
@@ -966,22 +1459,42 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // Projection strictly symmetric (_31 == 0, _32 == 0).
+    // Projection strictly symmetric (_31 == 0, _32 == 0) with tight, flatscreen-density-
+    // preserving cuboid bounds (tanX in [1.35, 1.45], tanY <= 0.78) instead of the old
+    // 1.80x / 1.45x bloat that caused 4x-5x SlopeScaledDepthBias soldier-shadow erosion.
     XMFLOAT4X4 baseProj{};
     std::memcpy(&baseProj, baseSym.data() + 0xc0, sizeof(baseProj));
     if (baseProj._31 != 0.0f || baseProj._32 != 0.0f) {
         std::fprintf(stderr, "FAIL: stabilized shadow projection is not symmetric\n");
         return false;
     }
+    const float stabTanX = 1.0f / baseProj._11;
+    const float stabTanY = 1.0f / baseProj._22;
+    const float rawMaxTanX = std::tan(52.0f * kDeg);
+    if (stabTanX < rawMaxTanX || stabTanX > 1.46f || !Near(stabTanX, 1.35f, 1.0e-4f) ||
+        !Near(stabTanY, 0.78f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: stabilized shadow cuboid out of tight bounds: tan=(%g,%g) rawX=%g\n",
+                     stabTanX, stabTanY, rawMaxTanX);
+        return false;
+    }
 
-    // 2. Wild HMD pitch (-40..+40 deg), roll (-30..+30 deg), micro-yaw (+/-14 deg),
+    // Strict idempotency: re-applying StabilizeKatanaShadowCamera to an already-stabilized
+    // camera MUST NOT double-inflate shadowTanX/shadowTanY or drift the projection!
+    auto secondPass = baseSym;
+    if (!StabilizeKatanaShadowCamera(secondPass, gameplayEyeAtUp) ||
+        std::memcmp(secondPass.data() + 0x10, baseSym.data() + 0x10, 0x140) != 0) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera is not idempotent on repeated call\n");
+        return false;
+    }
+
+    // 2. Wild HMD pitch (-40..+40 deg), roll (-30..+30 deg), micro-yaw (+/-4.5 deg),
     //    and seated head bobbing (0.35 m) MUST produce BIT-IDENTICAL shadow cameras!
     const std::array<std::array<float, 3>, 5> poses{{
         {-40.0f, 0.0f, 0.0f},
         {+38.0f, 0.0f, 0.0f},
-        {-25.0f, +12.0f, +28.0f},
-        {+20.0f, -14.0f, -25.0f},
-        {-55.0f, +10.0f, +15.0f},
+        {-25.0f, +4.0f, +28.0f},
+        {+20.0f, -4.5f, -25.0f},
+        {-55.0f, +3.0f, +15.0f},
     }};
     for (const auto& p : poses) {
         auto cam = makeExtendedEyeCam(p[0], p[1], p[2], {0.25f, -0.20f, 0.15f}, false);
@@ -997,7 +1510,7 @@ bool TestStabilizeKatanaShadowCamera() {
     }
 
     // 3. Asymmetric (agy) vs Symmetric (main) VR projections MUST produce identical shadow cameras!
-    auto asymCam = makeExtendedEyeCam(-30.0f, +10.0f, -20.0f, {-0.032f, 0.0f, 0.0f}, true);
+    auto asymCam = makeExtendedEyeCam(-30.0f, +3.0f, -20.0f, {-0.032f, 0.0f, 0.0f}, true);
     if (!StabilizeKatanaShadowCamera(asymCam, gameplayEyeAtUp)) {
         std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on asymmetric input\n");
         return false;
@@ -1012,19 +1525,39 @@ bool TestStabilizeKatanaShadowCamera() {
         return false;
     }
 
-    // 4. Full roomscale horizontal turn (90 deg yaw + 35 deg pitch) tracks yaw
-    //    while keeping pitch strictly locked to gameplayPitch.
+    // 4. Mid-ramp (15 deg yaw, t=0.5 of 5..25 deg C1 Hermite ramp, max slope 1.68x,
+    //    max lag 7.1 deg) smoothly tracks, and full 90 deg turn tracks 100% horizontally
+    //    while keeping pitch locked to gameplayPitch.
+    auto midTurn = makeExtendedEyeCam(+20.0f, +15.0f, -15.0f, {0.0f, 0.0f, 0.0f}, false);
+    if (!StabilizeKatanaShadowCamera(midTurn, gameplayEyeAtUp)) {
+        std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 15 deg mid-ramp\n");
+        return false;
+    }
+    XMFLOAT4 gpEye{}, gpAt{}, midEye{}, midAt{}, turnEye{}, turnAt{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), 16);
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, 16);
+    std::memcpy(&midEye, midTurn.data() + 0x10, 16);
+    std::memcpy(&midAt, midTurn.data() + 0x20, 16);
+    const XMVECTOR gpFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&gpAt), XMLoadFloat4(&gpEye)));
+    const XMVECTOR midFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&midAt), XMLoadFloat4(&midEye)));
+    const float midDotH = XMVectorGetX(gpFwd) * XMVectorGetX(midFwd) +
+                          XMVectorGetZ(gpFwd) * XMVectorGetZ(midFwd);
+    const float midCrossH = XMVectorGetZ(gpFwd) * XMVectorGetX(midFwd) -
+                            XMVectorGetX(gpFwd) * XMVectorGetZ(midFwd);
+    const float midAppliedDeg = std::fabs(std::atan2(midCrossH, midDotH)) / kDeg;
+    // t=0.5 of C1 Hermite on [5, 25] => 0.25 * (55 - 15) = 10.0 deg.
+    if (!Near(midAppliedDeg, 10.0f, 0.15f)) {
+        std::fprintf(stderr, "FAIL: shadow mid-ramp yaw=%g deg expected 10.0 deg\n", midAppliedDeg);
+        return false;
+    }
+
     auto turned = makeExtendedEyeCam(+35.0f, +90.0f, -20.0f, {0.0f, 0.0f, 0.0f}, false);
     if (!StabilizeKatanaShadowCamera(turned, gameplayEyeAtUp)) {
         std::fprintf(stderr, "FAIL: StabilizeKatanaShadowCamera failed on 90 deg turn\n");
         return false;
     }
-    XMFLOAT4 gpEye{}, gpAt{}, turnEye{}, turnAt{};
-    std::memcpy(&gpEye, gameplayEyeAtUp.data(), 16);
-    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, 16);
     std::memcpy(&turnEye, turned.data() + 0x10, 16);
     std::memcpy(&turnAt, turned.data() + 0x20, 16);
-    const XMVECTOR gpFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&gpAt), XMLoadFloat4(&gpEye)));
     const XMVECTOR turnFwd = XMVector3Normalize(XMVectorSubtract(XMLoadFloat4(&turnAt), XMLoadFloat4(&turnEye)));
     const float gpY = XMVectorGetY(gpFwd);
     const float turnY = XMVectorGetY(turnFwd);
@@ -1085,49 +1618,552 @@ bool TestStabilizeKatanaShadowCamera() {
         std::fprintf(stderr, "FAIL: markDirty=false left roll/dirty flags wrong\n");
         return false;
     }
-    // Already-stabilized stack copy must NOT re-match by matrix (prevents double pad).
+    // Already-stabilized stack copy must NOT re-match by matrix (prevents double 1.15x pad).
     if (cache.TryLookupViewOrMatrix(0x9999u, std::span<const std::byte, 64>{masterCam.data() + 0x80, 64}, lookedUp)) {
         std::fprintf(stderr, "FAIL: already-stabilized stack copy re-matched rendered view matrix\n");
-        return false;
-    }
-
-    // 7. Shadow frustum tangents widened horizontally (1.65x) and vertically (1.45x)
-    //    to avoid far-CSM eye-edge clipping under HMD yaw/pitch.
-    const float rawMaxTanX = std::fmax(std::tan(52.0f * kDeg), std::tan(38.0f * kDeg));
-    const float rawMaxTanY = std::fmax(std::tan(50.0f * kDeg), std::tan(40.0f * kDeg));
-    const float stabTanX = 1.0f / baseProj._11;
-    const float stabTanY = 1.0f / baseProj._22;
-    if (stabTanX < rawMaxTanX * 1.55f || stabTanY < rawMaxTanY * 1.35f) {
-        std::fprintf(stderr, "FAIL: shadow frustum padding too narrow: tanX=%g (raw=%g) tanY=%g (raw=%g)\n",
-                     stabTanX, rawMaxTanX, stabTanY, rawMaxTanY);
-        return false;
-    }
-
-    // 8. Binocular union CameraFields (used by OcclUpdateAll 0x1EB8B80) builds finite
-    //    symmetric reverse-Z frustum covering both eyes.
-    const XrView eyes[2]{
-        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
-         {-52.0f * kDeg, 38.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
-        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
-         {-38.0f * kDeg, 52.0f * kDeg, 40.0f * kDeg, -50.0f * kDeg}},
-    };
-    const auto pair = KatanaEyeCameras::Build(native, anchor, {eyes[0], eyes[1]}, 100.0f);
-    std::array<std::byte, 0x140> occlFields{};
-    std::array<std::byte, 0x80> frustum{};
-    if (!pair || !pair->BuildBinocularCullingCameraFields(occlFields, 1.25f) ||
-        !pair->WriteBinocularCullingFrustum(frustum, true, true, 1.20f)) {
-        std::fprintf(stderr, "FAIL: binocular culling camera/frustum build failed\n");
         return false;
     }
 
     return true;
 }
 
+bool TestPreservedProjectionOldEffectMaxTan() {
+    auto view1 = MakeNativeReverseDepthCamera(16.0f, 250000.0f, 56.1f);
+    float origVfov = 0.0f;
+    float origAspect = 0.0f;
+    std::memcpy(&origVfov, view1.data() + 0x148, sizeof(origVfov));
+    std::memcpy(&origAspect, view1.data() + 0x14c, sizeof(origAspect));
+    const float origTanY = std::tan(origVfov * 0.5f);
+    const float origTanX = origTanY * origAspect;
+
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+    const auto built = KatanaEyeCameras::BuildPreservingProjection(view1, anchor, eyes, 100.0f, false);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: BuildPreservingProjection failed\n");
+        return false;
+    }
+    for (std::size_t e = 0; e < 2; ++e) {
+        auto cam = view1;
+        if (!built->Write(e, cam)) {
+            return false;
+        }
+        float asymVfov = 0.0f;
+        float asymAspect = 0.0f;
+        std::memcpy(&asymVfov, cam.data() + 0x148, sizeof(asymVfov));
+        std::memcpy(&asymAspect, cam.data() + 0x14c, sizeof(asymAspect));
+        const float symTanY = std::tan(asymVfov * 0.5f);
+        const float symTanX = symTanY * asymAspect;
+        float maxTanX = 0.0f;
+        float maxTanY = 0.0f;
+        if (!ComputeKatanaAsymmetricMaxTan({cam.data() + 0xc0, 64}, maxTanX, maxTanY)) {
+            std::fprintf(stderr, "FAIL: ComputeKatanaAsymmetricMaxTan failed on View 1 eye %zu\n", e);
+            return false;
+        }
+        // Symmetric (vfov, aspect) shrinks below authored outer edges, while
+        // ComputeKatanaAsymmetricMaxTan recovers the exact authored outer tangents.
+        if (!(symTanX < origTanX * 0.9f && symTanY < origTanY * 0.9f) ||
+            !Near(maxTanX, origTanX, 1.0e-4f) || !Near(maxTanY, origTanY, 1.0e-4f)) {
+            std::fprintf(stderr,
+                         "FAIL: View 1 eye %zu maxTan mismatch: got (%g,%g) orig (%g,%g) sym (%g,%g)\n",
+                         e, maxTanX, maxTanY, origTanX, origTanY, symTanX, symTanY);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestComposite2LimbDarkenningParity() {
+    auto makeProj = [](float degLeft, float degRight, float degUp, float degDown) {
+        const float l = std::tan(degLeft * kDeg);
+        const float r = std::tan(degRight * kDeg);
+        const float t = std::tan(degUp * kDeg);
+        const float b = std::tan(degDown * kDeg);
+        XMFLOAT4X4 p{};
+        p._11 = 2.0f / (r - l);
+        p._22 = 2.0f / (t - b);
+        p._31 = (r + l) / (r - l);
+        p._32 = (t + b) / (t - b);
+        p._33 = 16.0f / (250000.0f - 16.0f);
+        p._34 = -1.0f;
+        p._43 = (16.0f * 250000.0f) / (250000.0f - 16.0f);
+        std::array<std::byte, 64> bytes{};
+        std::memcpy(bytes.data(), &p, sizeof(p));
+        return bytes;
+    };
+
+    const auto asymNegY = makeProj(-54.0f, 40.0f, 44.0f, -55.0f);
+    const auto asymPosY = makeProj(-40.0f, 54.0f, 55.0f, -44.0f);
+    const auto symProj = makeProj(-54.0f, 54.0f, 55.0f, -55.0f);
+
+    // 1. Radial vignette weight neutralization (cb2[5].w)
+    {
+        float w = 0.65f;
+        if (!NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w) || w != 0.0f) {
+            std::fprintf(stderr, "FAIL: radial LimbDarkenning weight not zeroed on asymmetric proj\n");
+            return false;
+        }
+        w = 0.40f;
+        if (!NeutralizeKatanaStereoLimbDarkenningWeight(symProj, w) || w != 0.0f) {
+            std::fprintf(stderr, "FAIL: radial LimbDarkenning weight not zeroed on symmetric VR proj\n");
+            return false;
+        }
+        w = 0.0f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w)) {
+            std::fprintf(stderr, "FAIL: already-zero weight should return false\n");
+            return false;
+        }
+        w = -1.0f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(asymNegY, w) || w != -1.0f) {
+            std::fprintf(stderr, "FAIL: negative engine sentinel weight should remain untouched\n");
+            return false;
+        }
+        std::array<std::byte, 64> badProj{};
+        w = 0.5f;
+        if (NeutralizeKatanaStereoLimbDarkenningWeight(badProj, w) || w != 0.5f) {
+            std::fprintf(stderr, "FAIL: invalid projection should not modify weight\n");
+            return false;
+        }
+    }
+
+    // 2. Vertical vignette exact angle-space parity against Composite2 DXBC PS formula
+    //    (b1_n319_Apply_PS_aa75fdeffc279112.dxbc lines 212-252).
+    const auto evalVertFactor = [](float coord, float weight, float start, float invSpan, float expVal) {
+        if (weight <= 0.0f) return 1.0f;
+        const float t = (coord - start) * invSpan;
+        if (t >= 1.0f) return 1.0f - weight;
+        if (t <= 0.0f) return 1.0f;
+        const float fade = 1.0f - std::pow(t, expVal);
+        return (fade * fade) * weight + (1.0f - weight);
+    };
+
+    const std::array<std::pair<float, float>, 2> viewports{{{0.0f, 1.0f}, {0.10f, 0.80f}}};
+    for (const auto& [degUp, degDown] : std::array<std::pair<float, float>, 2>{{{44.0f, -55.0f}, {55.0f, -44.0f}}}) {
+        const auto& proj = (degUp < -degDown) ? asymNegY : asymPosY;
+        const float tUp = std::tan(degUp * kDeg);
+        const float tDown = std::tan(degDown * kDeg);
+        const float maxTanY = std::fmax(std::fabs(tUp), std::fabs(tDown));
+        for (const auto& [vOff, vScale] : viewports) {
+            const float topW = 0.72f;
+            const float botW = 0.58f;
+            const float origTopStart = (1.0f - (vOff + vScale)) + 0.70f * vScale;
+            const float origTopInvSpan = 1.0f / (0.25f * vScale);
+            const float origBotStart = vOff + 0.65f * vScale;
+            const float origBotInvSpan = 1.0f / (0.30f * vScale);
+            float remTopStart = origTopStart;
+            float remTopInvSpan = origTopInvSpan;
+            float remBotStart = origBotStart;
+            float remBotInvSpan = origBotInvSpan;
+            if (!RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+                    proj, vOff, vScale,
+                    topW, remTopStart, remTopInvSpan,
+                    botW, remBotStart, remBotInvSpan)) {
+                std::fprintf(stderr, "FAIL: vertical LimbDarkenning remap failed\n");
+                return false;
+            }
+            for (int i = 0; i <= 24; ++i) {
+                const float vAsym = static_cast<float>(i) / 24.0f;
+                const float tanY = tUp - vAsym * (tUp - tDown);
+                const float vSym = 0.5f * (1.0f - tanY / maxTanY);
+                const float r2zAsym = vOff + vScale * vAsym;
+                const float r2zSym = vOff + vScale * vSym;
+
+                const float fTopSym = evalVertFactor(1.0f - r2zSym, topW, origTopStart, origTopInvSpan, 1.8f);
+                const float fTopAsym = evalVertFactor(1.0f - r2zAsym, topW, remTopStart, remTopInvSpan, 1.8f);
+                const float fBotSym = evalVertFactor(r2zSym, botW, origBotStart, origBotInvSpan, 2.2f);
+                const float fBotAsym = evalVertFactor(r2zAsym, botW, remBotStart, remBotInvSpan, 2.2f);
+                if (!Near(fTopAsym, fTopSym, 1.0e-5f) || !Near(fBotAsym, fBotSym, 1.0e-5f)) {
+                    std::fprintf(stderr,
+                                 "FAIL: vertical LimbDarkenning mismatch at vAsym=%g (up=%g down=%g vp=%g,%g): "
+                                 "top=%g vs %g, bot=%g vs %g\n",
+                                 vAsym, degUp, degDown, vOff, vScale, fTopAsym, fTopSym, fBotAsym, fBotSym);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Symmetric vertical projection (P._32 == 0) and inactive weights must be no-ops.
+    float ts = 0.7f, ti = 4.0f, bs = 0.7f, bi = 4.0f;
+    if (RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(symProj, 0.0f, 1.0f, 0.5f, ts, ti, 0.5f, bs, bi) ||
+        ts != 0.7f || ti != 4.0f || bs != 0.7f || bi != 4.0f) {
+        std::fprintf(stderr, "FAIL: symmetric vertical projection should not remap vertical LimbDarkenning\n");
+        return false;
+    }
+    if (RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(asymNegY, 0.0f, 1.0f, 0.0f, ts, ti, 0.0f, bs, bi)) {
+        std::fprintf(stderr, "FAIL: zero vertical weights should return false\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestStereoLensFlareAspectAndHalo() {
+    auto makeProj = [](float degLeft, float degRight, float degUp, float degDown) {
+        const float l = std::tan(degLeft * kDeg);
+        const float r = std::tan(degRight * kDeg);
+        const float t = std::tan(degUp * kDeg);
+        const float b = std::tan(degDown * kDeg);
+        XMFLOAT4X4 p{};
+        p._11 = 2.0f / (r - l);
+        p._22 = 2.0f / (t - b);
+        p._31 = (r + l) / (r - l);
+        p._32 = (t + b) / (t - b);
+        p._33 = 16.0f / (250000.0f - 16.0f);
+        p._34 = -1.0f;
+        p._43 = (16.0f * 250000.0f) / (250000.0f - 16.0f);
+        std::array<std::byte, 64> bytes{};
+        std::memcpy(bytes.data(), &p, sizeof(p));
+        return bytes;
+    };
+
+    // Portrait asymmetric VR eye (e.g. Left eye: L=-52, R=40, U=48, D=-52).
+    const auto vrLeft = makeProj(-52.0f, 40.0f, 48.0f, -52.0f);
+    const float expectedVrAspect =
+        (std::tan(40.0f * kDeg) - std::tan(-52.0f * kDeg)) /
+        (std::tan(48.0f * kDeg) - std::tan(-52.0f * kDeg));
+    float aspect = 0.0f;
+    if (!ComputeKatanaStereoLensFlareAspect(vrLeft, aspect) || !Near(aspect, expectedVrAspect, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaStereoLensFlareAspect mismatch (%g vs %g)\n",
+                     aspect, expectedVrAspect);
+        return false;
+    }
+
+    // Invalid/zero projection must fail cleanly without modifying outAspect.
+    std::array<std::byte, 64> badProj{};
+    float preserved = 1.7777f;
+    if (ComputeKatanaStereoLensFlareAspect(badProj, preserved) || preserved != 1.7777f) {
+        std::fprintf(stderr, "FAIL: ComputeKatanaStereoLensFlareAspect accepted invalid projection\n");
+        return false;
+    }
+
+    // NeutralizeKatanaStereoLensHalo zeroes active LensHaloInfo0 and ignores already-zero / invalid inputs.
+    std::array<float, 4> halo{0.35f, 1.2f, 0.8f, 0.05f};
+    if (!NeutralizeKatanaStereoLensHalo(vrLeft, halo) ||
+        halo[0] != 0.0f || halo[1] != 0.0f || halo[2] != 0.0f || halo[3] != 0.0f) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo did not zero active halo\n");
+        return false;
+    }
+    if (NeutralizeKatanaStereoLensHalo(vrLeft, halo)) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo returned true on already-zero halo\n");
+        return false;
+    }
+    halo = {0.2f, 0.4f, 0.6f, 0.8f};
+    if (NeutralizeKatanaStereoLensHalo(badProj, halo) || halo[0] != 0.2f) {
+        std::fprintf(stderr, "FAIL: NeutralizeKatanaStereoLensHalo mutated halo on invalid projection\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestBuildKatanaFixedBillboardViewPair() {
+    auto packEyeAtUp = [](XMFLOAT4 eye, XMFLOAT4 at, XMFLOAT4 up) {
+        std::array<std::byte, 48> bytes{};
+        std::memcpy(bytes.data(), &eye, sizeof(eye));
+        std::memcpy(bytes.data() + 16, &at, sizeof(at));
+        std::memcpy(bytes.data() + 32, &up, sizeof(up));
+        return bytes;
+    };
+
+    // Realistic angled World Map gameplay camera (elevated, pitched ~45 deg downward, zero roll).
+    const XMFLOAT4 gpEye{1200.0f, 3500.0f, 4200.0f, 1.0f};
+    const XMFLOAT4 gpAt{1200.0f, 500.0f, 1200.0f, 1.0f};
+    const XMFLOAT4 gpUp{0.0f, 1.0f, 0.0f, 0.0f};
+    const auto gpBytes = packEyeAtUp(gpEye, gpAt, gpUp);
+
+    std::array<std::byte, 64> viewA{};
+    std::array<std::byte, 64> invViewA{};
+    if (!BuildKatanaFixedBillboardViewPair(gpBytes, viewA, invViewA)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaFixedBillboardViewPair failed on valid World Map camera\n");
+        return false;
+    }
+
+    // Verify exact View * InvView == Identity and InvView row 3 == gpEye.
+    XMFLOAT4X4 v{}, iv{};
+    std::memcpy(&v, viewA.data(), sizeof(v));
+    std::memcpy(&iv, invViewA.data(), sizeof(iv));
+    XMFLOAT4X4 prod{};
+    XMStoreFloat4x4(&prod, XMLoadFloat4x4(&v) * XMLoadFloat4x4(&iv));
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            if (!Near(prod.m[r][c], expected, 1.0e-4f)) {
+                std::fprintf(stderr, "FAIL: fixed billboard View*InvView[%d][%d]=%g expected %g\n",
+                             r, c, prod.m[r][c], expected);
+                return false;
+            }
+        }
+    }
+    if (!Near(iv._41, gpEye.x, 1.0e-3f) || !Near(iv._42, gpEye.y, 1.0e-3f) ||
+        !Near(iv._43, gpEye.z, 1.0e-3f) || !Near(iv._44, 1.0f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard InvView translation mismatch\n");
+        return false;
+    }
+    // Zero roll: right axis (row 0 of InvView) must be horizontal (y == 0).
+    if (!Near(iv._12, 0.0f, 1.0e-5f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard right axis has roll y=%g\n", iv._12);
+        return false;
+    }
+    // Back axis (row 2 of InvView) must align with normalize(eye - at).
+    const float invLen = 1.0f / std::sqrt(3000.0f * 3000.0f + 3000.0f * 3000.0f);
+    if (!Near(iv._31, 0.0f, 1.0e-5f) || !Near(iv._32, 3000.0f * invLen, 1.0e-4f) ||
+        !Near(iv._33, 3000.0f * invLen, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: fixed billboard back axis mismatch (%g,%g,%g)\n",
+                     iv._31, iv._32, iv._33);
+        return false;
+    }
+
+    // Strict L/R eye parity and HMD invariance: calling for both eyes yields bit-identical output.
+    std::array<std::byte, 64> viewB{};
+    std::array<std::byte, 64> invViewB{};
+    if (!BuildKatanaFixedBillboardViewPair(gpBytes, viewB, invViewB) ||
+        viewA != viewB || invViewA != invViewB) {
+        std::fprintf(stderr, "FAIL: fixed billboard view pair not bit-identical across calls\n");
+        return false;
+    }
+
+    // Straight-down camera (fwd parallel to up) must fall back cleanly to valid orthonormal basis.
+    const auto straightDown = packEyeAtUp({0.0f, 5000.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f},
+                                          {0.0f, 1.0f, 0.0f, 0.0f});
+    std::array<std::byte, 64> downView{};
+    std::array<std::byte, 64> downInvView{};
+    if (!BuildKatanaFixedBillboardViewPair(straightDown, downView, downInvView)) {
+        std::fprintf(stderr, "FAIL: straight-down camera should fall back to valid orthonormal basis\n");
+        return false;
+    }
+
+    // Degenerate (eye == at) and NaN inputs must be rejected cleanly.
+    const auto degenerate = packEyeAtUp(gpEye, gpEye, gpUp);
+    const auto nanInput = packEyeAtUp({std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f}, gpAt, gpUp);
+    if (BuildKatanaFixedBillboardViewPair(degenerate, downView, downInvView) ||
+        BuildKatanaFixedBillboardViewPair(nanInput, downView, downInvView)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaFixedBillboardViewPair accepted degenerate/NaN input\n");
+        return false;
+    }
+
+    // Battle-mode stabilization (fullLock=false): upright cylindrical Plan-A
+    // (matching #328 overhead UI) — strictly zero roll (right.y == 0), strictly
+    // upright zero pitch (up == (0,1,0), back.y == 0 even when gameplay camera
+    // or HMD is pitched steeply), and smooth 1:1 horizontal cyclopean yaw.
+    const auto battleGp = packEyeAtUp({0.0f, 200.0f, 500.0f, 1.0f}, {0.0f, 150.0f, 0.0f, 1.0f},
+                                      {0.0f, 1.0f, 0.0f, 0.0f});
+    std::array<std::byte, 64> bView0{}, bInv0{}, bView25{}, bInv25{}, bView55{}, bInv55{}, bView90{}, bInv90{};
+    std::array<std::byte, 48> bEye0{}, bEye25{}, bEye55{}, bEye90{};
+    const std::array<float, 3> head0{0.0f, 0.0f, -1.0f};
+    // Head turned 25 deg left + pitched steeply 45 deg up -> 1:1 horizontal yaw (25 deg), strictly upright!
+    const std::array<float, 3> head25Up{-std::sin(25.0f * kDeg) * std::cos(45.0f * kDeg),
+                                        std::sin(45.0f * kDeg),
+                                        -std::cos(25.0f * kDeg) * std::cos(45.0f * kDeg)};
+    // Head turned 55 deg left -> 1:1 horizontal yaw (55 deg), zero deadzone whip!
+    const std::array<float, 3> head55{-std::sin(55.0f * kDeg), 0.3f, -std::cos(55.0f * kDeg)};
+    // Head turned 90 deg left + pitched down -> 1:1 horizontal yaw (90 deg), strictly upright!
+    const std::array<float, 3> head90{-1.0f, -0.5f, 0.0f};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head0, false, bView0, bInv0, bEye0) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head25Up, false, bView25, bInv25, bEye25) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head55, false, bView55, bInv55, bEye55) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head90, false, bView90, bInv90, bEye90)) {
+        std::fprintf(stderr, "FAIL: BuildKatanaStabilizedBillboardViewPair failed in battle mode\n");
+        return false;
+    }
+    XMFLOAT4X4 iv0{}, iv25{}, iv55{}, iv90{};
+    std::memcpy(&iv0, bInv0.data(), sizeof(iv0));
+    std::memcpy(&iv25, bInv25.data(), sizeof(iv25));
+    std::memcpy(&iv55, bInv55.data(), sizeof(iv55));
+    std::memcpy(&iv90, bInv90.data(), sizeof(iv90));
+    // Strictly upright (up == (0,1,0), right.y == 0, back.y == 0) across ALL head poses!
+    for (const auto* ivPtr : {&iv0, &iv25, &iv55, &iv90}) {
+        if (!Near(ivPtr->_12, 0.0f, 1.0e-5f) || !Near(ivPtr->_21, 0.0f, 1.0e-5f) ||
+            !Near(ivPtr->_22, 1.0f, 1.0e-5f) || !Near(ivPtr->_23, 0.0f, 1.0e-5f) ||
+            !Near(ivPtr->_32, 0.0f, 1.0e-5f)) {
+            std::fprintf(stderr, "FAIL: battle billboard lost upright cylindrical basis (roll/pitch leak)\n");
+            return false;
+        }
+    }
+    // Smooth 1:1 horizontal yaw at 25 deg, 55 deg, and 90 deg.
+    const float yaw25 = std::atan2(iv25._31, iv25._33);
+    const float yaw55 = std::atan2(iv55._31, iv55._33);
+    if (!Near(yaw25, 25.0f * kDeg, 1.0e-3f) || !Near(yaw55, 55.0f * kDeg, 1.0e-3f)) {
+        std::fprintf(stderr, "FAIL: battle billboard 1:1 yaw mismatch: got (%g, %g) deg expected (25, 55)\n",
+                     yaw25 / kDeg, yaw55 / kDeg);
+        return false;
+    }
+    if (iv90._31 <= 0.99f || !Near(iv90._33, 0.0f, 1.0e-4f)) {
+        std::fprintf(stderr, "FAIL: battle billboard did not follow 90 deg side turn: back=(%g,%g,%g)\n",
+                     iv90._31, iv90._32, iv90._33);
+        return false;
+    }
+    // Looking straight up (zero horizontal HMD vector) falls back cleanly to horizontal gameplay forward.
+    const std::array<float, 3> headStraightUp{0.0f, 1.0f, 0.0f};
+    std::array<std::byte, 64> bViewUp{}, bInvUp{};
+    std::array<std::byte, 48> bEyeUp{};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, headStraightUp, false, bViewUp, bInvUp, bEyeUp) ||
+        bViewUp != bView0 || bInvUp != bInv0) {
+        std::fprintf(stderr, "FAIL: battle billboard straight-up fallback did not match horizontal gpFwd\n");
+        return false;
+    }
+    // World Map fullLock=true stays 100% locked to gameplay camera (including gameplay pitch) even at 90 deg head turn!
+    std::array<std::byte, 64> wmView0{}, wmInv0{}, wmView90{}, wmInv90{};
+    std::array<std::byte, 48> wmEye0{}, wmEye90{};
+    if (!BuildKatanaStabilizedBillboardViewPair(battleGp, head0, true, wmView0, wmInv0, wmEye0) ||
+        !BuildKatanaStabilizedBillboardViewPair(battleGp, head90, true, wmView90, wmInv90, wmEye90) ||
+        wmView90 != wmView0 || wmInv90 != wmInv0) {
+        std::fprintf(stderr, "FAIL: World Map fullLock billboard moved under 90 deg head turn\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestVolumetricFogTemporalController() {
+    auto makePose = [](float yawDeg, XMFLOAT3 pos) {
+        const float rad = yawDeg * kDeg;
+        const XMVECTOR eye = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
+        const XMVECTOR fwd = XMVectorSet(std::sin(rad), 0.0f, -std::cos(rad), 0.0f);
+        const XMVECTOR at = XMVectorAdd(eye, fwd);
+        const XMVECTOR up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        XMFLOAT4X4 view{};
+        XMStoreFloat4x4(&view, XMMatrixLookAtRH(eye, at, up));
+        std::array<std::byte, 64> viewBytes{};
+        std::memcpy(viewBytes.data(), &view, sizeof(view));
+        XMFLOAT4 eye4{pos.x, pos.y, pos.z, 1.0f};
+        std::array<std::byte, 16> eyeBytes{};
+        std::memcpy(eyeBytes.data(), &eye4, sizeof(eye4));
+        return std::pair{viewBytes, eyeBytes};
+    };
+
+    KatanaVolumetricFogTemporalController ctrl{};
+    constexpr std::uintptr_t kLeftState = 0x100000u;
+    constexpr std::uintptr_t kRightState = 0x200000u;
+    constexpr float kNativeTemporal = 0.92f;
+
+    // 1. First frame for each independent eye returns fresh sentinel (-1.0f, no jitter).
+    const auto [v0, e0] = makePose(0.0f, {0.0f, 160.0f, 0.0f});
+    const auto f1L = ctrl.Evaluate(0, kLeftState, 1, v0, e0, kNativeTemporal);
+    const auto f1R = ctrl.Evaluate(1, kRightState, 1, v0, e0, kNativeTemporal);
+    if (f1L.temporalFactor != -1.0f || !f1L.disableJitter || f1L.sharedStateFallback ||
+        f1R.temporalFactor != -1.0f || !f1R.disableJitter || f1R.sharedStateFallback) {
+        std::fprintf(stderr, "FAIL: VolFog first frame did not return clean fresh sentinel\n");
+        return false;
+    }
+
+    // 2. Steady gaze & brisk smooth turn (4.0 deg/frame <= 4.5 deg/frame) preserve 100%
+    //    native temporal smoothing + 4x4 Halton jitter independently per eye.
+    const auto [v4, e4] = makePose(4.0f, {10.0f, 160.0f, 0.0f});
+    const auto f2L = ctrl.Evaluate(0, kLeftState, 2, v4, e4, kNativeTemporal);
+    const auto f2R = ctrl.Evaluate(1, kRightState, 2, v4, e4, kNativeTemporal);
+    if (!Near(f2L.temporalFactor, kNativeTemporal, 1.0e-5f) || f2L.disableJitter ||
+        !Near(f2R.temporalFactor, kNativeTemporal, 1.0e-5f) || f2R.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog smooth 4 deg turn did not preserve native temporal/jitter\n");
+        return false;
+    }
+
+    // 3. Fast turn (7.0 deg/frame -> midpoint of 4.5..9.5 deg ramp -> keep=0.5)
+    //    tapers temporal smoothly while keeping jitter enabled (>= 0.35).
+    const auto [vMid, eMid] = makePose(11.0f, {15.0f, 160.0f, 0.0f});
+    const auto f3L = ctrl.Evaluate(0, kLeftState, 3, vMid, eMid, kNativeTemporal);
+    if (!Near(f3L.temporalFactor, kNativeTemporal * 0.5f, 1.0e-3f) || f3L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog 7.0 deg taper mismatch (%g, jitterOff=%d)\n",
+                     f3L.temporalFactor, f3L.disableJitter ? 1 : 0);
+        return false;
+    }
+
+    // 4. Near-whip turn (8.4 deg/frame -> keep=0.22 -> effective ~0.20 < 0.35) suppresses
+    //    4x4 jitter so low temporal weight never exposes raw dither grid.
+    const auto [vNearWhip, eNearWhip] = makePose(19.4f, {15.0f, 160.0f, 0.0f});
+    const auto f4L = ctrl.Evaluate(0, kLeftState, 4, vNearWhip, eNearWhip, kNativeTemporal);
+    if (f4L.temporalFactor <= 0.0f || f4L.temporalFactor >= 0.35f || !f4L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog low-temporal jitter gate failed (%g, jitterOff=%d)\n",
+                     f4L.temporalFactor, f4L.disableJitter ? 1 : 0);
+        return false;
+    }
+
+    // 5. Extreme head whip (10.5 deg/frame >= 9.5 deg/frame) resets cleanly to -1.0f + no jitter.
+    const auto [vWhip, eWhip] = makePose(29.9f, {15.0f, 160.0f, 0.0f});
+    const auto f5L = ctrl.Evaluate(0, kLeftState, 5, vWhip, eWhip, kNativeTemporal);
+    if (f5L.temporalFactor != -1.0f || !f5L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog fast whip did not reset temporal history\n");
+        return false;
+    }
+
+    // 6. Camera teleport (>= 450 cm = 4.5 m in 1 frame) resets cleanly even with 0 deg rotation.
+    const auto [vTele, eTele] = makePose(29.9f, {600.0f, 160.0f, 0.0f});
+    const auto f6L = ctrl.Evaluate(0, kLeftState, 6, vTele, eTele, kNativeTemporal);
+    if (f6L.temporalFactor != -1.0f || !f6L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog camera teleport did not reset temporal history\n");
+        return false;
+    }
+
+    // 7. Native fresh-frame sentinel (-1.0f from Katana's Identity gPrevW2P check) is preserved
+    //    with jitter disabled.
+    const auto f7L = ctrl.Evaluate(0, kLeftState, 7, vTele, eTele, -1.0f);
+    if (f7L.temporalFactor != -1.0f || !f7L.disableJitter) {
+        std::fprintf(stderr, "FAIL: VolFog native fresh sentinel was not preserved\n");
+        return false;
+    }
+
+    // 8. Same-frame shared VolFogState across Left and Right eyes triggers safe fallback.
+    ctrl.Reset();
+    (void)ctrl.Evaluate(0, kLeftState, 10, v0, e0, kNativeTemporal);
+    const auto sharedR = ctrl.Evaluate(1, kLeftState, 10, v0, e0, kNativeTemporal);
+    if (sharedR.temporalFactor != -1.0f || !sharedR.disableJitter || !sharedR.sharedStateFallback) {
+        std::fprintf(stderr, "FAIL: VolFog shared-state safety fallback did not trigger\n");
+        return false;
+    }
+    return true;
+}
+
+bool TestBinocularCullVpCache() {
+    auto native = MakeNativeReverseDepthCamera();
+    const XrPosef anchor{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    const std::array<XrView, 2> eyes{{
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {-0.032f, 0.0f, 0.0f}},
+         {-54.0f * kDeg, 40.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+        {XR_TYPE_VIEW, nullptr, {{0.0f, 0.0f, 0.0f, 1.0f}, {+0.032f, 0.0f, 0.0f}},
+         {-40.0f * kDeg, 54.0f * kDeg, 44.0f * kDeg, -55.0f * kDeg}},
+    }};
+    const auto built = KatanaEyeCameras::Build(native, anchor, eyes, 100.0f, false);
+    if (!built) {
+        std::fprintf(stderr, "FAIL: KatanaEyeCameras::Build failed in TestBinocularCullVpCache\n");
+        return false;
+    }
+    std::array<std::byte, 64> leftView{}, rightView{}, unionVp{};
+    if (!built->CopyEyeViewMatrix(0, leftView) || !built->CopyEyeViewMatrix(1, rightView) ||
+        !built->BuildBinocularCullingViewProj(unionVp, 1.60f)) {
+        std::fprintf(stderr, "FAIL: CopyEyeViewMatrix or BuildBinocularCullingViewProj failed\n");
+        return false;
+    }
+    if (leftView == rightView) {
+        std::fprintf(stderr, "FAIL: left and right eye view matrices should differ by IPD\n");
+        return false;
+    }
+    KatanaBinocularCullVpCache cache{};
+    cache.RecordPair(leftView, rightView, unionVp);
+    std::array<std::byte, 64> foundLeft{}, foundRight{}, foundMiss{};
+    if (!cache.TryLookupUnionViewProj(leftView, foundLeft) || foundLeft != unionVp) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache missed left eye view\n");
+        return false;
+    }
+    if (!cache.TryLookupUnionViewProj(rightView, foundRight) || foundRight != unionVp) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache missed right eye view\n");
+        return false;
+    }
+    // Unrelated camera matrix (e.g. native 2D gameplay camera) must NOT match.
+    std::array<std::byte, 64> nativeView{};
+    std::memcpy(nativeView.data(), native.data() + 0x80, 64);
+    if (cache.TryLookupUnionViewProj(nativeView, foundMiss)) {
+        std::fprintf(stderr, "FAIL: BinocularCullVpCache matched unrelated camera view\n");
+        return false;
+    }
+    return true;
+}
 
 }  // namespace
 
 int main() {
-    if (!TestSymmetricBoundingFrustumAndCropEquivalence()) { std::fprintf(stderr, "FAIL: TestSymmetricBoundingFrustumAndCropEquivalence\n"); return 1; }
+    if (!TestNativeAsymmetricFrustumAndProjectionEquivalence()) { std::fprintf(stderr, "FAIL: TestNativeAsymmetricFrustumAndProjectionEquivalence\n"); return 1; }
     if (!TestExplicitAsymmetricHelpers()) { std::fprintf(stderr, "FAIL: TestExplicitAsymmetricHelpers\n"); return 1; }
     if (!TestShiftedSkyView()) { std::fprintf(stderr, "FAIL: TestShiftedSkyView\n"); return 1; }
     if (!TestZeroOriginSkyView()) { std::fprintf(stderr, "FAIL: TestZeroOriginSkyView\n"); return 1; }
@@ -1142,7 +2178,17 @@ int main() {
     if (!TestCloudVpLifetime()) { std::fprintf(stderr, "FAIL: TestCloudVpLifetime\n"); return 1; }
     if (!TestSkyCornerAlignment()) { std::fprintf(stderr, "FAIL: TestSkyCornerAlignment\n"); return 1; }
     if (!TestDepthLayerMath()) { std::fprintf(stderr, "FAIL: TestDepthLayerMath\n"); return 1; }
+    if (!TestBinocularUnionCullingFrustum()) { std::fprintf(stderr, "FAIL: TestBinocularUnionCullingFrustum\n"); return 1; }
+    if (!TestAsymmetricRadialBlurCenterNdc()) { std::fprintf(stderr, "FAIL: TestAsymmetricRadialBlurCenterNdc\n"); return 1; }
+    if (!TestPreservedProjectionAsymmetricEquivalence()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionAsymmetricEquivalence\n"); return 1; }
+    if (!TestComposite2RadialBlurViewportShift()) { std::fprintf(stderr, "FAIL: TestComposite2RadialBlurViewportShift\n"); return 1; }
     if (!TestStabilizeKatanaShadowCamera()) { std::fprintf(stderr, "FAIL: TestStabilizeKatanaShadowCamera\n"); return 1; }
+    if (!TestPreservedProjectionOldEffectMaxTan()) { std::fprintf(stderr, "FAIL: TestPreservedProjectionOldEffectMaxTan\n"); return 1; }
+    if (!TestComposite2LimbDarkenningParity()) { std::fprintf(stderr, "FAIL: TestComposite2LimbDarkenningParity\n"); return 1; }
+    if (!TestStereoLensFlareAspectAndHalo()) { std::fprintf(stderr, "FAIL: TestStereoLensFlareAspectAndHalo\n"); return 1; }
+    if (!TestBuildKatanaFixedBillboardViewPair()) { std::fprintf(stderr, "FAIL: TestBuildKatanaFixedBillboardViewPair\n"); return 1; }
+    if (!TestVolumetricFogTemporalController()) { std::fprintf(stderr, "FAIL: TestVolumetricFogTemporalController\n"); return 1; }
+    if (!TestBinocularCullVpCache()) { std::fprintf(stderr, "FAIL: TestBinocularCullVpCache\n"); return 1; }
     std::printf("katana_stereo_optics_test: all assertions passed\n");
     return 0;
 }

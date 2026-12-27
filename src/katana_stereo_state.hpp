@@ -1,5 +1,6 @@
 #pragma once
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_eye_adaptation_parity.hpp"
 #include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
@@ -90,6 +91,9 @@ struct Recording {
     std::uint32_t leftLocalLightShadowFlags{};
     StereoLocalLightListSwap rightLocalLightListSwap{};
     bool rightLocalLightsShared{};
+    bool leftComputeSkinningRan{};
+    StereoSimMeshDedupSet leftSimulatedMeshes{};
+    std::optional<std::uint64_t> leftTerrainAtlasSig{};
     const void* leftSkyAmbientTexture{};
     std::optional<float> primaryApplyDeltaTime;
     std::optional<float> primaryLuminance;
@@ -155,6 +159,11 @@ struct Recording {
     std::array<unsigned, 2> hudBlurMatUploads{};
     std::array<unsigned, 2> hudCase8Composites{};
     std::array<unsigned, 2> hudWideQuads{};
+    asym_probe::CaptureRole probeRole{};
+    std::uint32_t probeNodeFileIdx{};
+    std::uint32_t probeNodeId{};
+    std::uint32_t probeNodeClass{};
+    const void* probeLastSurface{};
 };
 
 enum class Stage : std::uint64_t {
@@ -300,5 +309,6 @@ void TryActivateRightSharedShadowWrapper(Recording& work) noexcept;
 void RestoreRightShadowWrapper(Recording& work) noexcept;
 std::span<const Site> GetKatanaStereoExposureFxSites() noexcept;
 std::span<const Site> GetKatanaStereoWaterFxSites() noexcept;
+std::span<const Site> GetKatanaStereoAsymmetricFxSites() noexcept;
 
 }  // namespace dwvr::stock_stereo_detail

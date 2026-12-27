@@ -1,7 +1,9 @@
 #include "katana_stereo_state.hpp"
 
 #include "katana_eye_adaptation_parity.hpp"
+#include "katana_native_views.hpp"
 #include "katana_stereo.hpp"
+#include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "stereo_perf.hpp"
 #include "vr_launch_mode.hpp"
@@ -21,11 +23,25 @@ thread_local std::uint64_t rearmShadowFrameSerial{};
 thread_local std::array<std::uint32_t, 2> eyeWorldShadowKeys{};
 thread_local std::array<bool, 2> eyeWorldShadowKeyInit{};
 thread_local StereoStaticShadowCacheState staticShadowCacheState{};
-thread_local std::array<const void*, 2> lastVolFogStates{};
+thread_local KatanaVolumetricFogTemporalController volFogTemporalController{};
+struct StabilizedShadowMasterEntry {
+    std::uintptr_t address{};
+    std::array<std::byte, 64> viewMatrix{};
+    bool valid{};
+};
+thread_local std::array<StabilizedShadowMasterEntry, 2> stabilizedShadowMasterCams{};
+std::atomic<bool> loggedVolFogSharedStateFallback{};
+std::atomic<bool> loggedOldEffectEmitterCullBinocular{};
 std::atomic<bool> loggedSharedStereoShadows{};
 std::atomic<bool> loggedSharedLocalLightShadows{};
+std::atomic<bool> loggedSsaoAsymmetricRays{};
+std::atomic<bool> loggedClusterAsymmetricFrustum{};
 std::atomic<bool> loggedMotionBlurHistory{};
 std::atomic<bool> loggedShadowCameraStabilized{};
+std::atomic<bool> loggedSkinningDedup{};
+std::atomic<bool> loggedSkinningShadowSkip{};
+std::atomic<bool> loggedSimMeshDedup{};
+std::atomic<bool> loggedTerrainAtlasShare{};
 SRWLOCK sunProjLock = SRWLOCK_INIT;
 KatanaSunProjBank sunProjBank{};
 SRWLOCK motionBlurLock = SRWLOCK_INIT;
@@ -123,6 +139,11 @@ void ShareStereoLocalLightShadows(SafetyHookContext& ctx) noexcept {
         ReadAt<const void*>(ctx.rbp - 0x48) != work.context) {
         return;
     }
+    // LightPass #28 legacy path (0x1FA6190) renders point/spot local-light shadow
+    // arrays into shared world-space shadow atlases already remapped to slot 0 for
+    // the right eye. Skip Right only when StereoLocalLightListSwap unified both
+    // eyes' world-space light lists (+0x3C78/+0x3C80/+0x3D50/+0x3D58) so every
+    // light index matches Left's rendered shadow atlas slice bit-for-bit.
     if (work.slot == 0u && work.colorEyes == 0u &&
         reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[0]) {
         work.leftLocalLightShadowRendered = true;
@@ -148,6 +169,11 @@ void ShareStereoLocalLightShadowsDx12(SafetyHookContext& ctx) noexcept {
         ReadAt<const void*>(ctx.rbp + 0x8) != work.context) {
         return;
     }
+    // LightPass #28 DX12 path (0x1FAA2C0, active when ([ctx+0x774] & 3) == 1)
+    // renders point/spot local-light shadows into slot 0's shared shadow atlases
+    // and populates renderContext+0xB0 shadow matrices for Left's light lists, then
+    // ORs 0x800/0x1000 into [renderContext+0x780]. Right skips duplicate rendering
+    // only after StereoLocalLightListSwap binds Left's exact light lists onto Right.
     if (work.slot == 0u && work.colorEyes == 0u &&
         reinterpret_cast<const void*>(ctx.rdx) == work.pair->views[0]) {
         work.leftLocalLightShadowRendered = true;
@@ -303,17 +329,31 @@ void EnableVolFogRightPointShadow(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void DisableVolumetricFogCrossEyeHistory(SafetyHookContext& ctx) noexcept {
-    if (!recording.pair || !ctx.rbx) {
+void ControlVolumetricFogStereoTemporal(SafetyHookContext& ctx) noexcept {
+    if (!recording.pair || !ctx.rbx || !ctx.rsi || !ctx.r14) {
         return;
     }
     const std::size_t eye = recording.slot == kKatanaStereoRightSlot ? 1u : 0u;
-    lastVolFogStates[eye] = ReadAt<const void*>(ctx.rbx + 0x28);
-    // Apply Katana's native fresh-frame sentinel (-1.0f in xmm12) unconditionally
-    // in VR stereo to prevent volumetric fog froxel temporal ghosting on rapid head turns.
-    ctx.xmm12.f32[0] = -1.0f;
-    if (FirstReport(Stage::VolumetricFogStereoFresh)) {
-        Log("Katana disabled volumetric fog temporal history blending in VR to prevent stereo/fast-turn light ghosting.");
+    const std::span<const std::byte, 64> viewMatrix{
+        reinterpret_cast<const std::byte*>(ctx.rsi + 0x70), 64};
+    const std::span<const std::byte, 16> eyePosition{
+        reinterpret_cast<const std::byte*>(ctx.rsi), 16};
+    const auto decision = volFogTemporalController.Evaluate(
+        eye, ctx.r14, recording.pair->frameSerial, viewMatrix, eyePosition, ctx.xmm12.f32[0]);
+    ctx.xmm12.f32[0] = decision.temporalFactor;
+    if (decision.disableJitter) {
+        ctx.rbp = 0xffffffffu;
+    }
+    if (decision.sharedStateFallback) {
+        if (!loggedVolFogSharedStateFallback.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana detected shared VolumetricFogState across stereo eyes and fell back to fresh-frame mode.");
+        }
+    } else if (decision.temporalFactor > 0.0f) {
+        if (FirstReport(Stage::VolFogSeparateStateKept)) {
+            Log("Katana preserved per-eye motion-adaptive VolumetricFog temporal smoothing and 4x4 Halton jitter across independent stereo VolFogStates.");
+        }
+    } else if (FirstReport(Stage::VolumetricFogStereoFresh)) {
+        Log("Katana reset VolumetricFog temporal history cleanly on rapid HMD turn or fresh frame to avoid border light ghosting.");
     }
 }
 
@@ -367,7 +407,11 @@ void FallbackRightDecalRoad(SafetyHookContext& ctx) noexcept {
 
 void MirrorVfxSlotOpacity(SafetyHookContext& ctx, std::uint32_t slot, std::uintptr_t flagsPtr,
                           std::uintptr_t effectObj) noexcept {
-    if (!recording.pair || !flagsPtr || !effectObj) {
+    // 0x2190EA0 / 0x21913F0 run on scene job worker threads (called from
+    // 0x1EA5D14 / 0x1EA63D8) where thread_local recording.pair is always null.
+    // Gate on cross-thread ready + live 3D stereo state instead.
+    if (!ready.load(std::memory_order_acquire) || IsKatanaFlat2dPresentation() ||
+        !flagsPtr || !effectObj) {
         return;
     }
     if ((ReadAt<std::uint32_t>(flagsPtr + 0x24) & 0x80u) == 0) {
@@ -379,6 +423,7 @@ void MirrorVfxSlotOpacity(SafetyHookContext& ctx, std::uint32_t slot, std::uintp
         ctx.xmm0.f32[0] = ReadAt<float>(effectObj + sourceOffset);
     } else if (slot == kKatanaEffectsRightSlot) {
         sourceOffset = 0x648 + sizeof(float);
+        // Preserve right-eye View 1 opacity if left eye faded out at the nasal edge.
         ctx.xmm0.f32[0] = std::fmax(ctx.xmm0.f32[0], ReadAt<float>(effectObj + sourceOffset));
     } else {
         return;
@@ -394,6 +439,29 @@ void MirrorVfxSlotOpacityA(SafetyHookContext& ctx) noexcept {
 
 void MirrorVfxSlotOpacityB(SafetyHookContext& ctx) noexcept {
     MirrorVfxSlotOpacity(ctx, static_cast<std::uint32_t>(ctx.rbp), ctx.rbx, ctx.rsi);
+}
+
+void WidenOldEffectEmitterCullFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rsp || ctx.rdx != ctx.rsp + 0x110) {
+        return;
+    }
+    // 0x241F100 (OldEffect::IsEmitterCulled, called at 0x21902EA, 0x2190CE4,
+    // 0x24656B3) copied headerless CameraFields onto [rsp+0x20..+0x16F] (view at
+    // [rsp+0x90], viewProj at [rsp+0x110]) and is about to extract a tight
+    // single-eye frustum via Frustum::SetFromViewProj (0x24D2740) at 0x241F23C.
+    // Substitute the shared 1.60x binocular union ViewProjection for BOTH eyes
+    // so arrow-rain barrages and wide VFX emitters never appear in only one eye
+    // or get prematurely culled at asymmetric eye edges.
+    std::array<std::byte, 64> unionVp{};
+    const std::span<const std::byte, 64> eyeView{
+        reinterpret_cast<const std::byte*>(ctx.rsp + 0x90), 64};
+    if (!TryGetKatanaBinocularCullViewProj(eyeView, unionVp)) {
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(ctx.rdx), unionVp.data(), unionVp.size());
+    if (!loggedOldEffectEmitterCullBinocular.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana widened OldEffect::IsEmitterCulled (0x241F23C) to shared binocular union frustum for both eyes.");
+    }
 }
 
 void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
@@ -413,8 +481,34 @@ void EnableRightOldEffectPass(SafetyHookContext& ctx) noexcept {
 
 void FixApplyAspect(SafetyHookContext& ctx) noexcept {
     const auto& work = recording;
-    if (!work.pair || work.applyEyes == 0 || !ctx.rbp ||
-        ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
+    constexpr float kSixteenByNine = 16.0f / 9.0f;
+    if (!ctx.rbp) {
+        return;
+    }
+    if (!work.pair) {
+        if (!IsKatanaFlat2dPresentation()) {
+            return;
+        }
+        const auto xr = GetKatanaXrRenderExtent();
+        if (xr.width == 0u || xr.height == 0u) {
+            return;
+        }
+        const auto rtWidth = ReadAt<std::uint32_t>(ctx.rbp + 0x1f88);
+        const auto rtHeight = ReadAt<std::uint32_t>(ctx.rbp + 0x1f8c);
+        if (rtWidth != xr.width || rtHeight != xr.height) {
+            return;
+        }
+        const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
+        if (std::fabs(rtAspect - kSixteenByNine) <= 0.02f) {
+            return;
+        }
+        const float current = ReadAt<float>(ctx.rbp - 0x0c);
+        if (std::fabs(current - rtAspect) <= 1.0e-4f) {
+            std::memcpy(reinterpret_cast<void*>(ctx.rbp - 0x0c), &kSixteenByNine, sizeof(kSixteenByNine));
+        }
+        return;
+    }
+    if (work.applyEyes == 0 || ReadAt<std::uint32_t>(ctx.rbp - 0x78) != work.slot) {
         return;
     }
     const auto aspect = ActiveStereoEyeAspect();
@@ -427,7 +521,6 @@ void FixApplyAspect(SafetyHookContext& ctx) noexcept {
         return;
     }
     const float rtAspect = static_cast<float>(rtWidth) / static_cast<float>(rtHeight);
-    constexpr float kSixteenByNine = 16.0f / 9.0f;
     const float current = ReadAt<float>(ctx.rbp - 0x0c);
     // Replace both RT_w/RT_h and hardcoded 16:9 viewport-aspect modes with the
     // true VR eye aspect, leaving constant modes (1.0f / 3.333f) intact.
@@ -517,6 +610,7 @@ void IsolateMotionBlurHistory(SafetyHookContext& ctx) noexcept {
     const bool switched =
         motionBlurBank.SwitchEye(ctx.rsi, eye, currentFrame, incomingVp, liveLastFrame, livePrevVp, liveCurVp);
     ReleaseSRWLockExclusive(&motionBlurLock);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::MotionBlurHistory, switched, !switched);
     if (!switched) {
         return;
     }
@@ -583,19 +677,74 @@ void EnableHelperRightPointShadow(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void FixSsaoRayParam1(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rdi || ctx.r8 != ctx.rdi + 0x1340) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    const bool applied = ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::SsaoRay1, applied, !applied);
+    if (applied) {
+        std::memcpy(reinterpret_cast<void*>(ctx.r8), ray.data(), sizeof(ray));
+        if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+void FixSsaoRayParam2(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rbp) {
+        return;
+    }
+    const auto* projection = reinterpret_cast<const std::byte*>(ctx.rbp + 0x320);
+    std::array<float, 4> ray{};
+    const bool applied = ComputeKatanaAsymmetricUvToViewRay({projection, 16 * sizeof(float)}, ray);
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::SsaoRay2, applied, !applied);
+    if (applied) {
+        std::memcpy(ctx.xmm9.f32, ray.data(), sizeof(ray));
+        if (!loggedSsaoAsymmetricRays.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana applied asymmetric VR projection rays to SSAO depth reconstruction.");
+        }
+    }
+}
+
+template <asym_probe::AsymHookId HookId>
+void FixClusterLightFrustum(SafetyHookContext& ctx) noexcept {
+    if (!ready.load(std::memory_order_acquire) || !ctx.rdi || !ctx.rbp || ctx.rdx != ctx.rbp - 0x29) {
+        return;
+    }
+    auto* tempProjection = reinterpret_cast<std::byte*>(ctx.rdx);
+    const auto* sourceProjection = reinterpret_cast<const std::byte*>(ctx.rdi + 0xb0);
+    const bool applied = ApplyKatanaAsymmetricFrustumLens({tempProjection, 16 * sizeof(float)},
+                                                          {sourceProjection, 16 * sizeof(float)});
+    RecordKatanaAsymHookEvent(HookId, applied, !applied);
+    if (applied && !loggedClusterAsymmetricFrustum.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana preserved asymmetric VR frustum offsets for clustered light culling.");
+    }
+}
+
 template <std::ptrdiff_t DstOffset>
 void StabilizeShadowMasterCamera(SafetyHookContext& ctx) noexcept {
     if (!ready.load(std::memory_order_acquire) || !ctx.rbp || !ctx.rbx) {
         return;
     }
+    constexpr std::size_t kSlotIndex = (DstOffset == 0x190) ? 0u : 1u;
+    auto& slot = stabilizedShadowMasterCams[kSlotIndex];
+    slot.valid = false;
     std::array<std::byte, 48> gameplayEyeAtUp{};
     if (!TryGetKatanaGameplayEyeAtUp(ctx.rbx, gameplayEyeAtUp)) {
         return;
     }
-    auto* dstCam = reinterpret_cast<std::byte*>(ctx.rbp + DstOffset);
-    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp, false) &&
-        !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
-        Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+    const auto dstAddr = static_cast<std::uintptr_t>(ctx.rbp + DstOffset);
+    auto* dstCam = reinterpret_cast<std::byte*>(dstAddr);
+    if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp, false)) {
+        slot.address = dstAddr;
+        std::memcpy(slot.viewMatrix.data(), dstCam + 0x80, slot.viewMatrix.size());
+        slot.valid = true;
+        if (!loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+        }
     }
 }
 
@@ -610,8 +759,17 @@ void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
     if (!srcView) {
         return;
     }
-    std::array<std::byte, 48> gameplayEyeAtUp{};
     const std::span<const std::byte, 64> srcViewMatrix{reinterpret_cast<const std::byte*>(srcView + 0x80), 64};
+    for (const auto& entry : stabilizedShadowMasterCams) {
+        if (entry.valid && entry.address == srcView &&
+            std::memcmp(srcViewMatrix.data(), entry.viewMatrix.data(), entry.viewMatrix.size()) == 0) {
+            // srcView is ShadowMaster's already-stabilized stack copy ([rbp+0x190] or
+            // [rbp+0x3c80]). Skip re-stabilizing so the yaw Hermite ramp and shadow
+            // cuboid are never applied twice.
+            return;
+        }
+    }
+    std::array<std::byte, 48> gameplayEyeAtUp{};
     if (!TryGetKatanaGameplayEyeAtUpForCamera(srcView, srcViewMatrix, gameplayEyeAtUp)) {
         return;
     }
@@ -619,6 +777,110 @@ void StabilizeShadowBuilderCamera(SafetyHookContext& ctx) noexcept {
     if (StabilizeKatanaShadowCamera({dstCam, 0x162}, gameplayEyeAtUp) &&
         !loggedShadowCameraStabilized.exchange(true, std::memory_order_acq_rel)) {
         Log("Katana stabilized ShadowMaster and CSM shadow cameras against HMD pitch, roll, and asymmetric frustum shifts.");
+    }
+}
+
+void DedupRightComputeSkinning(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || !ctx.rsp) {
+        return;
+    }
+    // #012 ComputeSkinning inner loop (0x1E8F560): main camera calls at 0x1EF6F21
+    // pass arg5 ([rsp+0xB0]) = 0, disabling Katana's native per-mesh-part
+    // lastSkinnedFrame[frame&1][part] == renderCtx->frameNumber check at 0x1E963D4.
+    // Enabling arg5 = 1 on Right Eye skips duplicate GPU compute skinning for every
+    // soldier/hero already skinned by Left Eye while still skinning right-edge-only
+    // meshes absent from Left Eye's frustum.
+    if (work.slot == 0u && work.colorEyes == 0u) {
+        work.leftComputeSkinningRan = true;
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u && work.leftComputeSkinningRan) {
+        constexpr std::size_t kCountStackOffset = 0xa8;
+        constexpr std::size_t kSkipFlagStackOffset = 0xb0;
+        if (ReadAt<std::uint32_t>(ctx.rsp + kCountStackOffset) == 0u) {
+            return;
+        }
+        auto* skipFlag = reinterpret_cast<std::uint8_t*>(ctx.rsp + kSkipFlagStackOffset);
+        if (*skipFlag == 0u) {
+            *skipFlag = 1u;
+            stereo_perf::skinningDeduped.Add();
+            if (!loggedSkinningDedup.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana enabled native per-mesh ComputeSkinning frame deduplication for the right eye.");
+            }
+        }
+    }
+}
+
+void SkipRightShadowComputeSkinning(SafetyHookContext& ctx) noexcept {
+    const auto& work = recording;
+    if (!work.pair || !work.context || ctx.rax == 0u || work.slot != kKatanaStereoRightSlot ||
+        work.colorEyes != 1u || !work.rightShadowShared ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.pair->views[1]) {
+        return;
+    }
+    // 0x1EF6F60 gates #012's 4-cascade directional sun shadow-caster skinning loop
+    // ([view+0x3A60] indices 2..5 and 15..18). When Right Eye shares Left's directional
+    // sun CSM maps, skip this loop cleanly while preserving 0x2656EA0/0x1F31B10 cleanup.
+    ctx.rax = 0u;
+    stereo_perf::skinningShadowSkipped.Add();
+    if (!loggedSkinningShadowSkip.exchange(true, std::memory_order_acq_rel)) {
+        Log("Katana skipped redundant right-eye directional shadow-caster ComputeSkinning.");
+    }
+}
+
+void DedupRightSimulationMesh(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || ctx.rcx == 0u || ctx.r13 == 0u) {
+        return;
+    }
+    // #013 SimulationMeshUpdate (0x1E96770 -> 0x25BDB90) checks only that the mesh
+    // was skinned this frame and otherwise re-dispatches GPU cloth/hair simulation
+    // a second time on Right Eye into the shared skinned vertex buffer. Deduplicate
+    // per (rcx = skinned mesh instance binding, r13 = SimulationMesh object) so
+    // shared characters simulate 1x/frame while right-edge-only meshes still run.
+    if (work.slot == 0u && work.colorEyes == 0u) {
+        work.leftSimulatedMeshes.Insert(ctx.rcx, ctx.r13);
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        work.leftSimulatedMeshes.Contains(ctx.rcx, ctx.r13)) {
+        ctx.r13 = 0u;
+        stereo_perf::simMeshesDeduped.Add();
+        if (!loggedSimMeshDedup.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana deduplicated right-eye SimulationMeshUpdate GPU cloth/hair compute dispatches.");
+        }
+    }
+}
+
+void ShareStereoTerrainAtlasA(SafetyHookContext& ctx) noexcept {
+    auto& work = recording;
+    if (!work.pair || !work.context || ctx.rax == 0u || ctx.r8 == 0u ||
+        reinterpret_cast<const void*>(ctx.rdi) != work.scene.package) {
+        return;
+    }
+    // #023 TerrainA (0x1EE9A10 -> 0x21A4350 -> 0x21A43E0) stamps world-space rect
+    // updates into 5 shared terrain render targets ([entry+0x00..+0x20]) without
+    // reading any eye camera matrix or draining the list. Skip Right Eye only when
+    // its RT pointers and rect descriptors match Left Eye bit-for-bit.
+    const auto slot = static_cast<std::uint32_t>(ctx.rsi);
+    if (work.slot == 0u && work.colorEyes == 0u && slot == 0u &&
+        reinterpret_cast<const void*>(ctx.rcx) == work.pair->views[0]) {
+        work.leftTerrainAtlasSig = ComputeTerrainAtlasSignature(reinterpret_cast<const void*>(ctx.rax));
+        return;
+    }
+    if (work.slot == kKatanaStereoRightSlot && work.colorEyes == 1u &&
+        slot == kKatanaStereoRightSlot &&
+        reinterpret_cast<const void*>(ctx.rcx) == work.pair->views[1] &&
+        work.leftTerrainAtlasSig.has_value()) {
+        const auto rightSig = ComputeTerrainAtlasSignature(reinterpret_cast<const void*>(ctx.rax));
+        if (rightSig.has_value() && *rightSig == *work.leftTerrainAtlasSig) {
+            ctx.r8 = 0u;
+            stereo_perf::terrainAtlasShared.Add();
+            if (!loggedTerrainAtlasShare.exchange(true, std::memory_order_acq_rel)) {
+                Log("Katana shared left-eye #023 TerrainA world-space atlas updates with the native right eye.");
+            }
+        }
     }
 }
 
@@ -710,11 +972,26 @@ constexpr std::uint8_t kVfxSlotOpacityABytes[]{
 constexpr std::uint8_t kVfxSlotOpacityBBytes[]{
     0x49, 0x8b, 0x47, 0x18, 0x48, 0x8d, 0xaf, 0x00, 0x01, 0x00, 0x00, 0xf3, 0x0f, 0x11, 0x80, 0x08,
 };
+constexpr std::uint8_t kOldEffectEmitterCullFrustumBytes[]{
+    0xe8, 0xff, 0x34, 0x0b, 0x00, 0x48, 0x8d, 0x94, 0x24, 0xc0, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x8c,
+};
 constexpr std::uint8_t kDeferredPointShadowGateBytes[]{
     0xff, 0xc9, 0x83, 0xf9, 0x0e, 0x76, 0x17, 0x48, 0x8b, 0x05, 0x3c, 0xb3, 0xc2, 0x01, 0x48, 0x85,
 };
 constexpr std::uint8_t kHelperPointShadowGateBytes[]{
     0x8d, 0x42, 0xff, 0x83, 0xf8, 0x0e, 0x76, 0x14, 0x48, 0x8b, 0x05, 0x3e, 0x49, 0xf0, 0x01, 0x48,
+};
+constexpr std::uint8_t kSsaoRayParam1Bytes[]{
+    0xe8, 0x13, 0xe5, 0xc0, 0xfe, 0x48, 0x8b, 0x47, 0x20, 0x48, 0x85, 0xc0, 0x74, 0x51, 0x83, 0xb8,
+};
+constexpr std::uint8_t kSsaoRayParam2Bytes[]{
+    0x44, 0x0f, 0x11, 0x49, 0x04, 0x48, 0x8b, 0xcf, 0x45, 0x0f, 0x57, 0xd7, 0xe8, 0x19, 0x5b, 0x54,
+};
+constexpr std::uint8_t kClusterCullFrustum1Bytes[]{
+    0xe8, 0x07, 0x4d, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
+};
+constexpr std::uint8_t kClusterCullFrustum2Bytes[]{
+    0xe8, 0x75, 0x48, 0xd7, 0xfd, 0x48, 0x8d, 0x8b, 0xa0, 0x13, 0x00, 0x00, 0x0f, 0x29, 0x45, 0xd7,
 };
 constexpr std::uint8_t kShadowMasterCopy1Bytes[]{
     0x4d, 0x8b, 0xa6, 0x88, 0x02, 0x00, 0x00, 0x33, 0xff, 0xf3, 0x44, 0x0f, 0x10, 0x1d, 0x63, 0x6c,
@@ -734,8 +1011,24 @@ constexpr std::uint8_t kShadowBuilderCsm2aCopyBytes[]{
 constexpr std::uint8_t kShadowBuilderCsm2cCopyBytes[]{
     0x83, 0xa5, 0x08, 0x01, 0x00, 0x00, 0xfd, 0xf3, 0x0f, 0x10, 0x96, 0x40, 0x01, 0x00, 0x00, 0xf3,
 };
+constexpr std::uint8_t kComputeSkinningDedupBytes[]{
+    0x8b, 0xb4, 0x24, 0xa8, 0x00, 0x00, 0x00, 0x33, 0xc0, 0x45, 0x33, 0xff, 0x89, 0x84, 0x24, 0xa0,
+};
+constexpr std::uint8_t kComputeSkinningShadowGateBytes[]{
+    0x48, 0x85, 0xc0, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x48, 0x20, 0x48, 0x85, 0xc9,
+};
+constexpr std::uint8_t kSimMeshDedupBytes[]{
+    0x4d, 0x85, 0xed, 0x0f, 0x84, 0xf5, 0x01, 0x00, 0x00, 0x4c, 0x8b, 0x41, 0x08, 0x48, 0x89, 0x9c,
+};
+constexpr std::uint8_t kTerrainAtlasAGateBytes[]{
+    0x4d, 0x85, 0xc0, 0x74, 0x6a, 0x8b, 0xbb, 0x18, 0x2a, 0x00, 0x00, 0x83, 0xff, 0x01, 0x74, 0x26,
+};
 
 constexpr std::array kShadowFxSites{
+    Site{0x1e8f57a, kComputeSkinningDedupBytes, &DedupRightComputeSkinning},
+    Site{0x1ef6f60, kComputeSkinningShadowGateBytes, &SkipRightShadowComputeSkinning},
+    Site{0x1e9682a, kSimMeshDedupBytes, &DedupRightSimulationMesh},
+    Site{0x1ee9a92, kTerrainAtlasAGateBytes, &ShareStereoTerrainAtlasA},
     Site{0x1fa629d, kLocalLightShadowGateBytes, &ShareStereoLocalLightShadows},
     Site{0x1faa3ba, kLocalLightShadowDx12GateBytes, &ShareStereoLocalLightShadowsDx12},
     Site{0x1fad9a2, kLocalLightShadowDx12TailBytes, &RecordLeftLocalLightShadowFlagsDx12},
@@ -757,10 +1050,14 @@ constexpr std::array kShadowFxSites{
     Site{0x1a6acd0, kSpotShadowSlot, &EnableRightSubLightShadow},
     Site{0x1f90706, kDeferredPointShadowGateBytes, &EnableDeferredRightPointShadow},
     Site{0x1cb7103, kHelperPointShadowGateBytes, &EnableHelperRightPointShadow},
+    Site{0x1cf5ad8, kSsaoRayParam1Bytes, &FixSsaoRayParam1},
+    Site{0x1cf6f96, kSsaoRayParam2Bytes, &FixSsaoRayParam2},
+    Site{0x2372df4, kClusterCullFrustum1Bytes, &FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum1>},
+    Site{0x2373286, kClusterCullFrustum2Bytes, &FixClusterLightFrustum<asym_probe::AsymHookId::ClusterFrustum2>},
     Site{0x1ed182d, kVolFogSkyLightBytes, &SupplyVolFogRightSkyLight},
     Site{0x1cab78b, kVolFogHelperSlotBytes, &EnableVolFogRightPointShadow},
-    Site{0x2661c2f, kVolumetricFogHistory1Bytes, &DisableVolumetricFogCrossEyeHistory},
-    Site{0x2662214, kVolumetricFogHistory2Bytes, &DisableVolumetricFogCrossEyeHistory},
+    Site{0x2661c2f, kVolumetricFogHistory1Bytes, &ControlVolumetricFogStereoTemporal},
+    Site{0x2662214, kVolumetricFogHistory2Bytes, &ControlVolumetricFogStereoTemporal},
     Site{0x1f9c415, kOldEffectSlot0Bytes, &EnableRightOldEffectPass},
     Site{0x1fd2757, kApplyAspectBytes, &FixApplyAspect},
     Site{0x28942a4, kLensFlareAspectBytes, &FixGlareHardcodedAspect},
@@ -776,6 +1073,7 @@ constexpr std::array kShadowFxSites{
     Site{0x1ec7c00, kDecalRoadBytes, &FallbackRightDecalRoad},
     Site{0x2190f0a, kVfxSlotOpacityABytes, &MirrorVfxSlotOpacityA},
     Site{0x2191463, kVfxSlotOpacityBBytes, &MirrorVfxSlotOpacityB},
+    Site{0x241f23c, kOldEffectEmitterCullFrustumBytes, &WidenOldEffectEmitterCullFrustum},
 };
 
 }  // namespace

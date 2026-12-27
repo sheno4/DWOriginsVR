@@ -18,6 +18,9 @@ namespace {
 
 using namespace ui_detail;
 
+constexpr std::size_t kWorldMapTownUpdatePosRva = 0x15e6270;
+constexpr std::size_t kMiscBHelperWorldGateRva = 0x15cf327;
+constexpr std::size_t kMiscBHelperWorldMergeRva = 0x15cf342;
 constexpr std::size_t kUnitApplyScreenPosRva = 0x17e8980;
 constexpr std::size_t kWorldToScreenRva = 0x184fdf0;
 
@@ -38,7 +41,26 @@ constexpr std::uintptr_t kOverworldMapCall1RetRva = 0x13853da;
 constexpr std::uintptr_t kOverworldMapCall2RetRva = 0x13854e7;
 constexpr std::uintptr_t kMiscACall1RetRva = 0x128b8c6;
 constexpr std::uintptr_t kMiscACall2RetRva = 0x128d67d;
-constexpr std::uintptr_t kMiscBCall1RetRva = 0x15f1e4d;
+
+// #334 2D HUD interact-prompt callers (widget class 0x14e2e60, whose 0x14e389b and
+// 0x14e3977 unconditionally clear SslInstance+0x194 bit 1 to force #334 2D HUD):
+// - 0x15f1e4d: World Map "按 A 进入城镇 / 进入小战斗" proximity prompt (MiscB)
+// - 0x128adfa: Battlefield interact prompt twin (MiscA)
+constexpr std::uintptr_t kMiscAFixedHudPromptRetRva = 0x128adfa;
+constexpr std::uintptr_t kMiscBFixedHudPromptRetRva = 0x15f1e4d;
+
+// Remaining #328 MiscA (0x128e020) and MiscB (0x17c5090) widget-positioning callers
+// that forward into SetRootPos (0x17e3890) -> BindUnitLayout (0x11cd2f0).
+constexpr std::uintptr_t kMiscASetRootCall1RetRva = 0x1289615;
+constexpr std::uintptr_t kMiscASetRootCall2RetRva = 0x1289761;
+constexpr std::uintptr_t kMiscASetRootCall3RetRva = 0x1289d5b;
+constexpr std::uintptr_t kMiscBSetRootCall1RetRva = 0x1605e96;
+constexpr std::uintptr_t kMiscBSetRootCall2RetRva = 0x1608e72;
+constexpr std::uintptr_t kMiscBSetRootCall3RetRva = 0x1609382;
+
+constexpr std::uintptr_t kHelper1282c90SetRootRetRva = 0x1282d00;
+constexpr std::uintptr_t kHelper1286350SetRootRetRva = 0x12863cc;
+constexpr std::uintptr_t kHelper15cf2d0SetRootRetRva = 0x15cf358;
 
 
 struct UnitProjection {
@@ -54,8 +76,19 @@ struct PendingOwnerMarker {
     std::uintptr_t callerReturn{};
     std::uintptr_t callerStack{};
     bool active{};
+    bool viaSetRootPos{};
+    std::uint8_t commits{};
 };
 thread_local PendingOwnerMarker pendingOwner{};
+
+struct OverheadHeadVpCache {
+    std::uintptr_t scene{};
+    std::array<std::byte, 64> viewProj{};
+    ULONGLONG tickMs{};
+    bool valid{};
+};
+SRWLOCK headVpLock = SRWLOCK_INIT;
+OverheadHeadVpCache cachedHeadVp{};
 
 
 
@@ -63,15 +96,58 @@ ULONGLONG MarkerTtlMs(const OverheadMarker& marker) noexcept {
     return marker.owner != 0u ? kOverheadOwnedMarkerTtlMs : kOverheadAnonMarkerTtlMs;
 }
 
+bool IsFixed2dHudPromptCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    return (sourceRva == kW2sMiscAnchorBReturnRva && callerRva == kMiscBFixedHudPromptRetRva) ||
+           (sourceRva == kW2sMiscAnchorAReturnRva && callerRva == kMiscAFixedHudPromptRetRva);
+}
+
+bool IsSetRootPosPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    if (sourceRva == kW2sMiscAnchorAReturnRva) {
+        return callerRva == kMiscASetRootCall1RetRva || callerRva == kMiscASetRootCall2RetRva ||
+               callerRva == kMiscASetRootCall3RetRva;
+    }
+    if (sourceRva == kW2sMiscAnchorBReturnRva) {
+        return callerRva == kMiscBSetRootCall1RetRva || callerRva == kMiscBSetRootCall2RetRva ||
+               callerRva == kMiscBSetRootCall3RetRva;
+    }
+    return false;
+}
+
+bool MatchesSetRootPosHelperRet(std::uintptr_t pendingCallerRva, std::uintptr_t setRootPosCallerRva) noexcept {
+    switch (pendingCallerRva) {
+        case kMiscASetRootCall1RetRva:
+        case kMiscBSetRootCall1RetRva:
+            return setRootPosCallerRva == kHelper1282c90SetRootRetRva;
+        case kMiscASetRootCall2RetRva:
+            return setRootPosCallerRva == kHelper1286350SetRootRetRva;
+        case kMiscASetRootCall3RetRva:
+            return setRootPosCallerRva == kHelper1282c90SetRootRetRva ||
+                   setRootPosCallerRva == kHelper1286350SetRootRetRva;
+        case kMiscBSetRootCall2RetRva:
+        case kMiscBSetRootCall3RetRva:
+            return setRootPosCallerRva == kHelper15cf2d0SetRootRetRva;
+        default:
+            return false;
+    }
+}
+
+std::uint8_t MaxSetRootPosCommits(std::uintptr_t pendingCallerRva) noexcept {
+    // 0x1605e96 positions two sibling widgets ([rbx+0x88] and [rbx+0x90]) from one
+    // MiscB projection, and 0x1289d5b can dispatch to both 0x1282c90 and 0x1286350.
+    return (pendingCallerRva == kMiscBSetRootCall1RetRva || pendingCallerRva == kMiscASetRootCall3RetRva)
+               ? std::uint8_t{2}
+               : std::uint8_t{1};
+}
+
 bool IsVerifiedPendingOwnerCaller(std::uintptr_t sourceRva, std::uintptr_t callerRva) noexcept {
+    if (IsSetRootPosPendingOwnerCaller(sourceRva, callerRva)) {
+        return true;
+    }
     if (sourceRva == kW2sOverworldMapReturnRva) {
         return callerRva == kOverworldMapCall1RetRva || callerRva == kOverworldMapCall2RetRva;
     }
     if (sourceRva == kW2sMiscAnchorAReturnRva) {
         return callerRva == kMiscACall1RetRva || callerRva == kMiscACall2RetRva;
-    }
-    if (sourceRva == kW2sMiscAnchorBReturnRva) {
-        return callerRva == kMiscBCall1RetRva;
     }
     return false;
 }
@@ -269,7 +345,8 @@ void FinishMiscProjection(SafetyHookContext& ctx) noexcept {
     if (!std::isfinite(z)) return;
     marker->sortZ = z;
     if (IsVerifiedPendingOwnerCaller(marker->source, callerRva)) {
-        pendingOwner = {*marker, callerRva, callerRsp, true};
+        const bool viaSetRootPos = IsSetRootPosPendingOwnerCaller(marker->source, callerRva);
+        pendingOwner = {*marker, callerRva, callerRsp, true, viaSetRootPos, 0u};
     } else {
         RecordOverheadMarker(*marker);
     }
@@ -277,7 +354,7 @@ void FinishMiscProjection(SafetyHookContext& ctx) noexcept {
 
 template <std::uintptr_t ExpectedCallerRet>
 void CommitPendingOwnerMarker(SafetyHookContext& ctx) noexcept {
-    if (!pendingOwner.active) return;
+    if (!pendingOwner.active || pendingOwner.viaSetRootPos) return;
     const bool matched =
         pendingOwner.callerReturn == ExpectedCallerRet &&
         pendingOwner.callerStack == ctx.rsp &&
@@ -287,6 +364,116 @@ void CommitPendingOwnerMarker(SafetyHookContext& ctx) noexcept {
     if (!matched) return;
     marker.owner = ctx.rcx;
     RecordOverheadMarker(marker);
+}
+
+void RecordWorldMapTownMarker(SafetyHookContext& ctx) noexcept {
+    // 0x15e6270 (WorldMapTownWidget::UpdatePos): RCX = WorldMapTownWidget* (owner),
+    // RDX = TownData* ([+0x10..+0x18] = worldPos, [+0x20] = heightOffset, [+0x38] = sortZ).
+    // In flatscreen, when walking near or focusing a World Map / DLC Inn marker
+    // ([TownData+0x98] & 0x180), 0x15e54ed clears [RCX+0x4a9] = 0 so 0x15e62b7
+    // demotes the expanded UI out of #328 onto #334 2D HUD (while still feeding
+    // HMD-tracked [TownData+0x30/+0x34] from 0x15fd280/0x15fe583, which makes it
+    // slide opposite to head turns). Since #328 already disables scene-depth
+    // clipping in VR stereo (0x1eee9b9), restore [RCX+0x4a9] = 1 whenever the
+    // widget is not center-lerping ([RCX+0x490] <= 0) and has valid in-front 3D
+    // world projection + sortZ, so it expands cleanly in place in 3D world space.
+    if (!ready.load(std::memory_order_acquire) || !ctx.rcx || !ctx.rdx) {
+        return;
+    }
+    std::uint8_t depthTested = 0u;
+    if (!TryReadU8(ctx.rcx + 0x4a9, depthTested)) {
+        return;
+    }
+    if (depthTested == 0u) {
+        float centerLerp = 1.0f;
+        if (!TryReadFloat(ctx.rcx + 0x490, centerLerp) || !std::isfinite(centerLerp) || centerLerp > 1e-4f) {
+            return;
+        }
+    }
+    std::array<float, 3> worldPos{};
+    float yOffset = 0.0f;
+    if (!TryReadFloat3(ctx.rdx + 0x10, worldPos) ||
+        !TryReadFloat(ctx.rdx + 0x20, yOffset) || !std::isfinite(yOffset)) {
+        return;
+    }
+    worldPos[1] += yOffset;
+    if (!std::isfinite(worldPos[1])) {
+        return;
+    }
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    std::uintptr_t scene{};
+    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene) || !scene) {
+        return;
+    }
+    std::array<std::byte, 64> headVp{};
+    const auto now = GetTickCount64();
+    AcquireSRWLockShared(&headVpLock);
+    const bool validVp = cachedHeadVp.valid && cachedHeadVp.scene == scene &&
+                         now - cachedHeadVp.tickMs <= kOverheadOwnedMarkerTtlMs;
+    if (validVp) {
+        headVp = cachedHeadVp.viewProj;
+    }
+    ReleaseSRWLockShared(&headVpLock);
+    if (!validVp) {
+        return;
+    }
+    float ndcX{};
+    float ndcY{};
+    if (!ProjectKatanaWorldToNdc(worldPos, headVp, ndcX, ndcY) ||
+        std::fabs(ndcX) > 4.0f || std::fabs(ndcY) > 4.0f) {
+        return;
+    }
+    float sortZ = 0.0f;
+    std::optional<float> clampedSortZ;
+    if (TryReadFloat(ctx.rdx + 0x38, sortZ)) {
+        clampedSortZ = ClampKatanaUiSortZ(sortZ);
+    }
+    if (depthTested == 0u) {
+        if (!clampedSortZ || *clampedSortZ != sortZ) {
+            return;
+        }
+        constexpr std::uint8_t kDepthTested = 1u;
+        std::memcpy(reinterpret_cast<void*>(ctx.rcx + 0x4a9), &kDepthTested, sizeof(kDepthTested));
+        static std::atomic<bool> loggedTownExpandedReroute{};
+        if (!loggedTownExpandedReroute.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept proximity-expanded World Map / Inn town UI in #328 3D stereo world space.");
+        }
+    }
+    OverheadMarker marker{worldPos, ndcX, ndcY, now, kW2sMiscAnchorBReturnRva, ctx.rcx, scene};
+    if (clampedSortZ) {
+        marker.sortZ = *clampedSortZ;
+    }
+    RecordOverheadMarker(marker);
+}
+
+void KeepMiscBHelperWorldSpace(SafetyHookContext& ctx) noexcept {
+    // 0x15cf327 (inside 0x15cf2d0, called by 0x1608e83 and 0x16094a7 for DLC Inn /
+    // World Map NPC, quest, and proximity-expanded markers): in flatscreen, when
+    // [rdi+0x20d] != 0 (quest/expanded layout flag) or [rdi+0x210] != 0 (focused
+    // closest interactable from 0x1609494), Katana clears bl=0, zeroes xmm7 (sortZ),
+    // and clears SslInstance+0x194 bit 1 at 0x15cf38c to dump the widget onto #334
+    // 2D HUD while still positioned by HMD-tracked MiscB coordinates. Keep valid
+    // in-front markers in #328 3D world space with their real sortZ so they remain
+    // anchored cleanly above the NPC/object in stereo.
+    if (!ready.load(std::memory_order_acquire) || !gameImage || !ctx.rdi) {
+        return;
+    }
+    std::uint8_t flag20d = 0u;
+    std::uint8_t flag210 = 0u;
+    if (!TryReadU8(ctx.rdi + 0x20d, flag20d) || !TryReadU8(ctx.rdi + 0x210, flag210) ||
+        (flag20d == 0u && flag210 == 0u)) {
+        return;
+    }
+    const float sortZ = ctx.xmm7.f32[0];
+    if (const auto clamped = ClampKatanaUiSortZ(sortZ); clamped && *clamped == sortZ) {
+        ctx.rbx = (ctx.rbx & ~std::uintptr_t{0xffu}) | 1u;
+        ctx.rip = reinterpret_cast<std::uintptr_t>(gameImage + kMiscBHelperWorldMergeRva);
+        static std::atomic<bool> loggedMiscBReroute{};
+        if (!loggedMiscBReroute.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept DLC Inn / World Map quest and proximity-expanded UI in #328 3D stereo world space.");
+        }
+    }
 }
 
 void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
@@ -334,28 +521,6 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
         }
         return;
     }
-    XrPosef anchor{};
-    std::array<XrView, 2> eyes{};
-    std::uintptr_t scene{};
-    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene)) {
-        return;
-    }
-    // Officer draw-priority uses conservative visibility padding; UI callers
-    // project against the 16:9-aspect cyclopean union HMD FOV so all visible
-    // units stay in-bounds and maintain 1:1 square UI pixels on portrait HMDs.
-    const bool isOverheadUiCaller = IsOverheadAnchorReturn(returnRva);
-    // W2S only reads the VP and near/far fields through camera+0x144.
-    thread_local alignas(16) KatanaCameraBasis scratch{};
-    auto& headW2sCam = pairedDepthReturn ? unit.camera : scratch;
-    std::memcpy(headW2sCam.data(), reinterpret_cast<const void*>(camPtr), headW2sCam.size());
-    const bool appliedHeadCam =
-        isOverheadUiCaller
-            ? ApplyKatanaHeadOverheadW2sCamera(headW2sCam, anchor, eyes, kUnitsPerMeter, kKatanaOverheadCanvasAspect)
-            : ApplyKatanaHeadCullingCamera(headW2sCam, anchor, eyes, kUnitsPerMeter,
-                                           returnRva == kW2sDrawPriorityReturnRva ? 1.25f : 1.0f);
-    if (!appliedHeadCam) {
-        return;
-    }
     std::uintptr_t callerRva{};
     std::uintptr_t callerRsp{};
     if (isOverworldMap) {
@@ -368,6 +533,45 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
         const auto callerAddr = ReadAt<std::uintptr_t>(ctx.rsp + 0xd0);
         if (callerAddr >= image) callerRva = callerAddr - image;
         callerRsp = ctx.rsp + 0xd8;
+    }
+
+    // W2S only reads the VP and near/far fields through camera+0x144.
+    thread_local alignas(16) KatanaCameraBasis scratch{};
+    if (IsFixed2dHudPromptCaller(returnRva, callerRva)) {
+        // Keep Katana's head-independent 2D gameplay camera (normalized to 16:9
+        // for the #334 HUD canvas) so turning/tilting the HMD never shifts the
+        // fixed #334 "Enter Town / Skirmish" prompt in the opposite direction.
+        std::memcpy(scratch.data(), reinterpret_cast<const void*>(camPtr), scratch.size());
+        if (NormalizeKatanaFlat2dAspect(scratch, kKatanaOverheadCanvasAspect)) {
+            const auto replacement = reinterpret_cast<std::uintptr_t>(scratch.data());
+            std::memcpy(reinterpret_cast<void*>(ctx.rsp + 0x28), &replacement, sizeof(replacement));
+        }
+        static std::atomic<bool> loggedFixedHudPrompt{};
+        if (!loggedFixedHudPrompt.exchange(true, std::memory_order_relaxed)) {
+            Log("Katana kept #334 2D HUD interact prompt (World Map / battle) on fixed gameplay camera.");
+        }
+        return;
+    }
+
+    XrPosef anchor{};
+    std::array<XrView, 2> eyes{};
+    std::uintptr_t scene{};
+    if (!TryGetKatanaHeadTracking(anchor, eyes, &scene)) {
+        return;
+    }
+    // Officer draw-priority uses conservative visibility padding; UI callers
+    // project against the 16:9-aspect cyclopean union HMD FOV so all visible
+    // units stay in-bounds and maintain 1:1 square UI pixels on portrait HMDs.
+    const bool isOverheadUiCaller = IsOverheadAnchorReturn(returnRva);
+    auto& headW2sCam = pairedDepthReturn ? unit.camera : scratch;
+    std::memcpy(headW2sCam.data(), reinterpret_cast<const void*>(camPtr), headW2sCam.size());
+    const bool appliedHeadCam =
+        isOverheadUiCaller
+            ? ApplyKatanaHeadOverheadW2sCamera(headW2sCam, anchor, eyes, kUnitsPerMeter, kKatanaOverheadCanvasAspect)
+            : ApplyKatanaHeadCullingCamera(headW2sCam, anchor, eyes, kUnitsPerMeter,
+                                           returnRva == kW2sDrawPriorityReturnRva ? 1.25f : 1.0f);
+    if (!appliedHeadCam) {
+        return;
     }
     if (pairedDepthReturn) {
         unit.owner = isUnit ? ctx.rsi : isOverworld ? ctx.rbp : 0u;
@@ -388,6 +592,15 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     std::array<float, 3> worldPos{};
     std::memcpy(worldPos.data(), reinterpret_cast<const void*>(ctx.r9), sizeof(worldPos));
     const std::span<const std::byte, 64> headVp{headW2sCam.data() + 0x100, 64};
+    const auto now = GetTickCount64();
+    if (scene) {
+        AcquireSRWLockExclusive(&headVpLock);
+        cachedHeadVp.scene = scene;
+        std::memcpy(cachedHeadVp.viewProj.data(), headVp.data(), headVp.size());
+        cachedHeadVp.tickMs = now;
+        cachedHeadVp.valid = true;
+        ReleaseSRWLockExclusive(&headVpLock);
+    }
     float ndcX{};
     float ndcY{};
     const bool pendingOwned = IsVerifiedPendingOwnerCaller(returnRva, callerRva);
@@ -396,11 +609,11 @@ void TrackWorldToScreenOverheadUi(SafetyHookContext& ctx) noexcept {
     if (ProjectKatanaWorldToNdc(worldPos, headVp, ndcX, ndcY) &&
         std::fabs(ndcX) <= ndcLimit && std::fabs(ndcY) <= ndcLimit) {
         const std::uintptr_t markerOwner = isUnit ? ctx.rsi : isOverworld ? ctx.rbp : 0u;
-        OverheadMarker marker{worldPos, ndcX, ndcY, GetTickCount64(), returnRva, markerOwner, scene};
+        OverheadMarker marker{worldPos, ndcX, ndcY, now, returnRva, markerOwner, scene};
         if (isUnit || isOverworld || isMiscA || isMiscB) {
             unit.marker = marker;
         } else if (isOverworldMap && pendingOwned) {
-            pendingOwner = {marker, callerRva, callerRsp, true};
+            pendingOwner = {marker, callerRva, callerRsp, true, false, 0u};
         } else {
             RecordOverheadMarker(marker);
         }
@@ -423,13 +636,22 @@ constexpr std::uint8_t kMiscBDoneBytes[]{0xf3, 0x0f, 0x11, 0x84, 0x24, 0xd0, 0x0
 constexpr std::uint8_t kOverworldMapCommitBytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xd8, 0xf3, 0x41, 0x0f, 0x5e, 0xc9, 0xf3, 0x0f};
 constexpr std::uint8_t kMiscACommit1Bytes[]{0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x0f, 0x28, 0xde, 0xf3, 0x0f, 0x5c};
 constexpr std::uint8_t kMiscACommit2Bytes[]{0xf3, 0x41, 0x0f, 0x5c, 0xcb, 0xf3, 0x0f, 0x11, 0x7c, 0x24, 0x20, 0xf3};
-constexpr std::uint8_t kMiscBCommit1Bytes[]{0x33, 0xd2, 0xf3, 0x0f, 0x59, 0xc5, 0xf3, 0x0f, 0x5c, 0xc7, 0xf3, 0x0f};
+constexpr std::uint8_t kWorldMapTownUpdateBytes[]{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xec, 0x50, 0x48, 0x8b, 0x41, 0x60, 0x48, 0x8b,
+};
+constexpr std::uint8_t kMiscBHelperWorldGateBytes[]{
+    0x80, 0xbf, 0x0d, 0x02, 0x00, 0x00, 0x00, 0x75,
+    0x0d, 0x80, 0xbf, 0x10, 0x02, 0x00, 0x00, 0x00,
+};
 constexpr std::uint8_t kUnitApplyScreenPosBytes[]{
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xec, 0x40, 0x48, 0x83, 0xb9, 0x10, 0x02, 0x00,
 };
 
 constexpr std::array kStereoUiOverheadSites{
+    Site{kWorldMapTownUpdatePosRva, kWorldMapTownUpdateBytes, &RecordWorldMapTownMarker},
+    Site{kMiscBHelperWorldGateRva, kMiscBHelperWorldGateBytes, &KeepMiscBHelperWorldSpace},
     Site{kUnitApplyScreenPosRva, kUnitApplyScreenPosBytes, &ForceUnitUiWorldSpace},
     Site{0x17e8914, kUnitDoneBytes, &FinishUnitProjection},
     Site{0x10b3747, kOverworldDoneBytes, &FinishOverworldProjection},
@@ -439,7 +661,6 @@ constexpr std::array kStereoUiOverheadSites{
     Site{0x1385548, kOverworldMapCommitBytes, &CommitPendingOwnerMarker<kOverworldMapCall2RetRva>},
     Site{0x128b8f3, kMiscACommit1Bytes, &CommitPendingOwnerMarker<kMiscACall1RetRva>},
     Site{0x128d6b2, kMiscACommit2Bytes, &CommitPendingOwnerMarker<kMiscACall2RetRva>},
-    Site{0x15f1eb9, kMiscBCommit1Bytes, &CommitPendingOwnerMarker<kMiscBCall1RetRva>},
     Site{0x17b24a9, kUnitDepthMapBytes, &ReadUnitDepthMap},
     Site{kWorldToScreenRva, kWorldToScreenBytes, &TrackWorldToScreenOverheadUi},
 };
@@ -452,6 +673,27 @@ bool IsOwnerBoundSource(std::uintptr_t sourceRva) noexcept {
     return sourceRva == kW2sUnitAnchorReturnRva || sourceRva == kW2sOverworldReturnRva ||
            sourceRva == kW2sOverworldMapReturnRva || sourceRva == kW2sMiscAnchorAReturnRva ||
            sourceRva == kW2sMiscAnchorBReturnRva;
+}
+
+void CommitPendingOwnerAtSetRootPos(std::uintptr_t owner, std::uint32_t slot,
+                                    std::uintptr_t bindRsp, std::uintptr_t setRootPosCallerRva) noexcept {
+    if (!pendingOwner.active || !pendingOwner.viaSetRootPos) {
+        return;
+    }
+    if (bindRsp >= pendingOwner.callerStack) {
+        pendingOwner = {};
+        return;
+    }
+    if (slot != 0u || !owner || (pendingOwner.callerStack - bindRsp) > 0x300u ||
+        !MatchesSetRootPosHelperRet(pendingOwner.callerReturn, setRootPosCallerRva)) {
+        return;
+    }
+    auto marker = pendingOwner.marker;
+    marker.owner = owner;
+    RecordOverheadMarker(marker);
+    if (++pendingOwner.commits >= MaxSetRootPosCommits(pendingOwner.callerReturn)) {
+        pendingOwner = {};
+    }
 }
 
 std::size_t SnapshotOverheadMarkers(std::span<OverheadMarker> outMarkers,

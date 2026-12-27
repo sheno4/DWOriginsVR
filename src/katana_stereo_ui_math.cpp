@@ -40,6 +40,25 @@ bool IsKatanaUiCanvas(std::span<const std::byte, 64> vpBytes) noexcept {
     return IsValidKatanaUiViewProj(vp);
 }
 
+float ComputeKatanaPlanAOverheadTiltRad(float elevationRad) noexcept {
+    if (!std::isfinite(elevationRad)) {
+        return 0.0f;
+    }
+    constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+    constexpr float kStartRad = kKatanaOverheadTiltStartDeg * kDegToRad;
+    constexpr float kFullRad = kKatanaOverheadTiltFullDeg * kDegToRad;
+    constexpr float kMaxTiltRad = kKatanaOverheadMaxTiltDeg * kDegToRad;
+    if (elevationRad <= kStartRad) {
+        return 0.0f;
+    }
+    if (elevationRad >= kFullRad) {
+        return kMaxTiltRad;
+    }
+    const float t = (elevationRad - kStartRad) / (kFullRad - kStartRad);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return kMaxTiltRad * smooth;
+}
+
 bool BuildKatanaInSceneHudTransform(std::span<const std::byte, 64> vpOrigBytes,
                                     std::span<const std::byte, 64> anchorViewBytes,
                                     std::span<const std::byte, 64> headToWorldBytes,
@@ -346,11 +365,21 @@ bool BuildKatanaOverheadViewProjection(std::span<const std::byte> camera, const 
     }
     CameraFields fields{};
     std::memcpy(&fields, camera.data() + cameraFieldsOffset, sizeof(fields));
-    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields) || !SetProjection(fields, fov) ||
-        !MatchesKatanaProjectionIgnoringJitter(camera.subspan(0xc0, 64),
-            std::as_bytes(std::span{&fields.projection, 1u}))) {
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields)) {
         return false;
     }
+    CameraFields asym = fields;
+    const bool matchAsym = SetProjection(asym, fov, false) &&
+                           MatchesKatanaProjectionIgnoringJitter(
+                               camera.subspan(0xc0, 64), std::as_bytes(std::span{&asym.projection, 1u}));
+    CameraFields sym = fields;
+    const bool matchSym = !matchAsym && SetProjection(sym, fov, true) &&
+                          MatchesKatanaProjectionIgnoringJitter(
+                              camera.subspan(0xc0, 64), std::as_bytes(std::span{&sym.projection, 1u}));
+    if (!matchAsym && !matchSym) {
+        return false;
+    }
+    fields = matchAsym ? asym : sym;
     XMStoreFloat4x4(&fields.viewProjection, XMLoadFloat4x4(&fields.view) * XMLoadFloat4x4(&fields.projection));
     if (!IsFinite(fields.viewProjection)) {
         return false;
@@ -639,11 +668,22 @@ bool BuildKatanaOverheadRayElement(std::span<const std::byte, 64> elem,
         const auto toHead = XMVectorSubtract(head.r[3], pivot);
         const float distance = XMVectorGetX(XMVector3Length(toHead));
         if (!(distance > 1.e-4f && XMVectorGetX(XMVector3Dot(toHead, head.r[2])) > 0)) return false;
-        const auto back = XMVector3Normalize(toHead);
-        const auto horizontal = XMVector3Cross(XMVectorSet(0, 1, 0, 0), back);
-        if (XMVectorGetX(XMVector3LengthSq(horizontal)) >= 1.e-6f) {
-            right = XMVector3Normalize(horizontal);
-            up = XMVector3Normalize(XMVector3Cross(back, right));
+        const float hx = XMVectorGetX(toHead);
+        const float hy = XMVectorGetY(toHead);
+        const float hz = XMVectorGetZ(toHead);
+        const float horizDist = std::hypot(hx, hz);
+        if (std::isfinite(horizDist) && horizDist >= 1.e-3f * distance) {
+            // Plan-A world-locked axes: rotate strictly around world +Y to face the
+            // viewer's horizontal position (0% HMD yaw/pitch/roll coupling). Keep
+            // up == (0, 1, 0) strictly vertical for all battlefield elevations <= 30 deg
+            // (so vertical objective beacons never lean toward the camera), and apply a
+            // smooth world-space 22 deg cap only at steep top-down World Map angles.
+            const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+            const XMVECTOR backHoriz = XMVectorSet(hx / horizDist, 0.0f, hz / horizDist, 0.0f);
+            right = XMVector3Normalize(XMVector3Cross(worldUp, backHoriz));
+            const float tiltRad = ComputeKatanaPlanAOverheadTiltRad(std::atan2(hy, horizDist));
+            up = XMVectorSubtract(XMVectorScale(worldUp, std::cos(tiltRad)),
+                                  XMVectorScale(backHoriz, std::sin(tiltRad)));
         } else {
             UprightOverheadAxes(head, right, up);
         }

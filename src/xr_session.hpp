@@ -17,6 +17,7 @@ struct StereoFrame {
     XrPosef head{};
     std::array<XrView, 2> views{};
     std::array<XrExtent2Di, 2> renderExtents{};
+    bool symmetricProjection{};
 };
 
 struct EyeRenderSource {

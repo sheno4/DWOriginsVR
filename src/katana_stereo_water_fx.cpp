@@ -419,11 +419,31 @@ void PreserveOceanSimMeshProjection(SafetyHookContext& ctx) noexcept {
     if (!eye || !ctx.rbp || !ctx.r14) {
         return;
     }
-    if (ApplyKatanaAsymmetricFrustumLens({reinterpret_cast<std::byte*>(ctx.rbp + 0x100), 64},
-                                         {reinterpret_cast<const std::byte*>(ctx.r14 + 0xc0), 64})) {
+    const bool applied = ApplyKatanaAsymmetricFrustumLens(
+        {reinterpret_cast<std::byte*>(ctx.rbp + 0x100), 64},
+        {reinterpret_cast<const std::byte*>(ctx.r14 + 0xc0), 64});
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OceanSimMesh, applied, !applied);
+    if (applied) {
         static std::atomic<bool> loggedOceanMeshProj{};
         if (!loggedOceanMeshProj.exchange(true, std::memory_order_acq_rel)) {
             Log("Katana preserved stereo VR asymmetric frustum lens in OceanSim surface projection.");
+        }
+    }
+}
+
+void PreserveOceanSimSecondaryProjection(SafetyHookContext& ctx) noexcept {
+    const auto eye = ActiveStereoWaterEye();
+    if (!eye || !ctx.rbp || !ctx.r15) {
+        return;
+    }
+    const bool applied = ApplyKatanaAsymmetricFrustumLens(
+        {reinterpret_cast<std::byte*>(ctx.rbp + 0xd0), 64},
+        {reinterpret_cast<const std::byte*>(ctx.r15 + 0xc0), 64});
+    RecordKatanaAsymHookEvent(asym_probe::AsymHookId::OceanSimSecondary, applied, !applied);
+    if (applied) {
+        static std::atomic<bool> loggedOceanSecondaryProj{};
+        if (!loggedOceanSecondaryProj.exchange(true, std::memory_order_acq_rel)) {
+            Log("Katana preserved stereo VR asymmetric frustum lens in OceanSim secondary projection.");
         }
     }
 }
@@ -480,6 +500,9 @@ constexpr std::uint8_t kOceanSimDrawWaveRtBindBytes[]{
 constexpr std::uint8_t kOceanSimMeshProjBytes[]{
     0x0f, 0x28, 0x85, 0xc0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x95, 0x00, 0x01, 0x00, 0x00,
 };
+constexpr std::uint8_t kOceanSimSecondaryProjBytes[]{
+    0x0f, 0x28, 0x85, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x95, 0xd0, 0x00, 0x00, 0x00, 0x0f, 0x28,
+};
 
 
 constexpr std::array kWaterFxSites{
@@ -500,6 +523,7 @@ constexpr std::array kWaterFxSites{
     Site{0x2668610, kOceanSimDrawFftBindBytes, &BindLeftOceanFftTexture},
     Site{0x26697a4, kOceanSimDrawWaveRtBindBytes, &BindLeftOceanWaveRtTexture},
     Site{0x2668b13, kOceanSimMeshProjBytes, &PreserveOceanSimMeshProjection},
+    Site{0x266b4b2, kOceanSimSecondaryProjBytes, &PreserveOceanSimSecondaryProjection},
 };
 
 }  // namespace

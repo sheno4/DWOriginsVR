@@ -132,7 +132,7 @@ inline bool ReadPose(const XrPosef& pose, float unitsPerMeter,
     return true;
 }
 
-inline bool SetProjection(CameraFields& camera, const XrFovf& fov) noexcept {
+inline bool SetProjection(CameraFields& camera, const XrFovf& fov, bool symmetric = false) noexcept {
     constexpr float rightAngle = std::numbers::pi_v<float> / 2.0f;
     const auto validAngle = [](float value) {
         return std::isfinite(value) && std::fabs(value) < rightAngle;
@@ -147,31 +147,83 @@ inline bool SetProjection(CameraFields& camera, const XrFovf& fov) noexcept {
     const float top = std::tan(fov.angleUp);
     const float horizontalSpan = right - left;
     const float verticalSpan = top - bottom;
-    if (horizontalSpan <= 0.0f || verticalSpan <= 0.0f) {
-        return false;
-    }
-
-    const float tanHalfX = std::fmax(std::fabs(left), std::fabs(right));
-    const float tanHalfY = std::fmax(std::fabs(bottom), std::fabs(top));
-    if (!std::isfinite(tanHalfX) || !std::isfinite(tanHalfY) ||
-        tanHalfX <= 0.0f || tanHalfY <= 0.0f) {
+    if (!std::isfinite(horizontalSpan) || !std::isfinite(verticalSpan) ||
+        horizontalSpan <= 0.0f || verticalSpan <= 0.0f) {
         return false;
     }
 
     auto& p = camera.projection;
     const float clipWScale = -p._34;
-    // Render Katana with a strictly symmetric bounding projection so every
-    // engine shader and frustum builder that assumes _31 == 0 and _32 == 0
-    // (deferred lighting, shadows, sky, volumetric fog, SSAO, post-effects)
-    // matches the geometry pass pixel-for-pixel. XrBlit crops the exact
-    // asymmetric OpenXR sub-rectangle when transferring to the headset.
-    p._11 = clipWScale / tanHalfX;
-    p._22 = clipWScale / tanHalfY;
-    p._31 = 0.0f;
-    p._32 = 0.0f;
+    if (symmetric) {
+        const float maxTanX = std::fmax(std::fabs(left), std::fabs(right));
+        const float maxTanY = std::fmax(std::fabs(bottom), std::fabs(top));
+        if (!std::isfinite(maxTanX) || !std::isfinite(maxTanY) || maxTanX <= 0.0f || maxTanY <= 0.0f) {
+            return false;
+        }
+        p._11 = clipWScale / maxTanX;
+        p._22 = clipWScale / maxTanY;
+        p._31 = 0.0f;
+        p._32 = 0.0f;
+        camera.verticalFov = 2.0f * std::atan(maxTanY);
+        camera.aspect = maxTanX / maxTanY;
+    } else {
+        // Render Katana directly with the exact asymmetric OpenXR eye frustum so
+        // 100% of rendered pixels map 1:1 to the headset swapchain with zero UV crop.
+        // Engine passes that reconstruct rays or frusta from (verticalFov, aspect)
+        // are synchronized via dedicated hooks (SSAO, cluster culling, CSM, sky,
+        // horizon clip, and OceanSim).
+        p._11 = 2.0f * clipWScale / horizontalSpan;
+        p._22 = 2.0f * clipWScale / verticalSpan;
+        p._31 = clipWScale * (right + left) / horizontalSpan;
+        p._32 = clipWScale * (top + bottom) / verticalSpan;
 
-    camera.verticalFov = 2.0f * std::atan(tanHalfY);
-    camera.aspect = tanHalfX / tanHalfY;
+        camera.verticalFov = 2.0f * std::atan(verticalSpan * 0.5f);
+        camera.aspect = horizontalSpan / verticalSpan;
+    }
+    return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f &&
+           std::isfinite(camera.verticalFov) && camera.verticalFov > 0.0f &&
+           std::isfinite(camera.aspect) && camera.aspect > 0.0f;
+}
+
+inline bool SetPreservedProjection(CameraFields& camera, const XrFovf& fov, bool symmetric) noexcept {
+    auto& p = camera.projection;
+    if (symmetric) {
+        p._31 = 0.0f;
+        p._32 = 0.0f;
+        return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f;
+    }
+    constexpr float rightAngle = std::numbers::pi_v<float> / 2.0f;
+    const auto validAngle = [](float value) {
+        return std::isfinite(value) && std::fabs(value) < rightAngle;
+    };
+    if (!validAngle(fov.angleLeft) || !validAngle(fov.angleRight) ||
+        !validAngle(fov.angleDown) || !validAngle(fov.angleUp)) {
+        return false;
+    }
+    const float left = std::tan(fov.angleLeft);
+    const float right = std::tan(fov.angleRight);
+    const float bottom = std::tan(fov.angleDown);
+    const float top = std::tan(fov.angleUp);
+    const float horizontalSpan = right - left;
+    const float verticalSpan = top - bottom;
+    const float maxTanX = std::fmax(std::fabs(left), std::fabs(right));
+    const float maxTanY = std::fmax(std::fabs(bottom), std::fabs(top));
+    if (!std::isfinite(horizontalSpan) || !std::isfinite(verticalSpan) ||
+        horizontalSpan <= 0.0f || verticalSpan <= 0.0f ||
+        !std::isfinite(maxTanX) || !std::isfinite(maxTanY) ||
+        maxTanX <= 0.0f || maxTanY <= 0.0f) {
+        return false;
+    }
+    // Crop-equivalent asymmetric adjustment for preserved-projection VFX cameras
+    // (View 1): matches main's symmetric render + OpenXR UV crop pixel-for-pixel
+    // so screen-edge speed lines / dash VFX stay centered on each eye's optical axis.
+    const float clipWScale = -p._34;
+    p._11 *= (2.0f * maxTanX) / horizontalSpan;
+    p._22 *= (2.0f * maxTanY) / verticalSpan;
+    p._31 = clipWScale * (right + left) / horizontalSpan;
+    p._32 = clipWScale * (top + bottom) / verticalSpan;
+    camera.verticalFov = 2.0f * std::atan(clipWScale / p._22);
+    camera.aspect = p._22 / p._11;
     return IsFinite(p) && p._11 > 0.0f && p._22 > 0.0f &&
            std::isfinite(camera.verticalFov) && camera.verticalFov > 0.0f &&
            std::isfinite(camera.aspect) && camera.aspect > 0.0f;

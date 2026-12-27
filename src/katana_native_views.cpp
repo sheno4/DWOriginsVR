@@ -1,11 +1,14 @@
 #include "katana_native_views_internal.hpp"
 
+#include "katana_asymmetric_probe.hpp"
 #include "katana_right_slot.hpp"
+#include "katana_xr_resolution.hpp"
 #include "log.hpp"
 #include "mod.hpp"
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -33,14 +36,14 @@ constexpr std::size_t kPostBuildViewParamRva = 0x1d00e01;
 constexpr std::size_t kPostBuildLightCameraRva = 0x1ea47f9;
 constexpr std::size_t kPostBuildLightMutateRva = 0x1ea4ada;
 constexpr std::size_t kPostBuildLightMutateSkipTargetRva = 0x1ea4c0e;
-constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
 constexpr std::size_t kOcclUpdateAllRva = 0x1eb8b80;
+constexpr std::size_t kWrite3A7CAfterRva = 0x1cfff6c;
 constexpr std::size_t kEffectSubmitViewSelectRva = 0x42b57c;
 constexpr std::size_t kEffectInstanceFlagsOffset = 0x180;
 constexpr std::size_t kEffectInstanceIdOffset = 0x1c8;
 constexpr std::uint32_t kEffectView1FlagBit = 0x02u;
-constexpr std::size_t kViewCullingFrustumOffset = 0x3980;
 constexpr std::size_t kViewHdriFogMaskOffset = 0x3a7c;
+constexpr std::size_t kViewCullingFrustumOffset = 0x3980;
 constexpr std::size_t kCameraRollOffset = 0x150;
 constexpr std::size_t kViewRect = 0x1e9c;
 constexpr std::size_t kCameraShadowGroup = 0xdcc;
@@ -56,9 +59,6 @@ constexpr std::uint8_t kBeginBytes[]{0xe8, 0xeb, 0x55, 0x22, 0x00, 0x4c, 0x8b, 0
 constexpr std::uint8_t kCameraHdriBytes[]{0x48, 0x89, 0x45, 0xd0, 0x48, 0x8b, 0x43, 0x20};
 constexpr std::uint8_t kSavedCameraHistoryBytes[]{0x4d, 0x85, 0xed, 0x0f, 0x84, 0x27, 0x01, 0x00, 0x00};
 constexpr std::uint8_t kCameraBytes[]{0x8b, 0x45, 0x88, 0xf7, 0xd0, 0x21, 0x45, 0x8c};
-constexpr std::uint8_t kOcclUpdateAllBytes[]{
-    0x48, 0x89, 0x6c, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xea, 0x48, 0x8b, 0xf9,
-};
 constexpr std::uint8_t kPublishViewBytes[]{0xe8, 0x92, 0x34, 0x01, 0x00, 0x48, 0x8b, 0x5d, 0xd0};
 constexpr std::uint8_t kWrite3A7CAfterBytes[]{0x48, 0x8b, 0x95, 0x78, 0x24, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x08, 0x48, 0x8b};
 constexpr std::uint8_t kPostBuildViewParamBytes[]{0x48, 0x8b, 0x48, 0x20, 0x32, 0xc0, 0x8b, 0x51, 0x08};
@@ -135,6 +135,9 @@ constexpr std::uint8_t kViewParamReadBytes[]{
 constexpr std::uint8_t kEffectSubmitViewSelectBytes[]{
     0x8b, 0x86, 0x80, 0x01, 0x00, 0x00, 0xd1, 0xe8, 0xa8, 0x01, 0x4c, 0x8b, 0x0d, 0x93, 0x95, 0x7c,
 };
+constexpr std::uint8_t kOcclUpdateAllBytes[]{
+    0x48, 0x89, 0x6c, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xea, 0x48, 0x8b, 0xf9,
+};
 
 struct PrimaryCameraClone {
     alignas(16) std::array<std::byte, kStackCameraSize> storage{};
@@ -162,6 +165,7 @@ struct PrimaryCameraClone {
 
 std::atomic<std::uint32_t> reportedStages{};
 std::atomic<std::uint64_t> moraleHudEffectLastTickMs{};
+std::atomic<std::uint64_t> edgeHudEffectLastTickMs{};
 constexpr std::uint32_t kEmptyEffectLogSlot = 0xffffffffu;
 std::array<std::atomic<std::uint32_t>, 16> loggedView1EffectIds{
     kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot, kEmptyEffectLogSlot,
@@ -187,11 +191,13 @@ enum class Stage : std::uint32_t {
     RightPostBuildViewParamSynced,
     RightHdriFogMaskSynced,
     MoraleHudEffectAligned,
+    EdgeHudEffectAligned,
     BinocularCullFrustumWidened,
     BinocularEffectsFrustumWidened,
     OcclUpdateAllBinocularWidened,
     PostBuildLightCameraStabilized,
     PostBuildLightDeduped,
+    Flat2dAspectNormalized,
 };
 
 void LogUniqueView1Effect(std::uint32_t effectId, bool hudAligned) noexcept {
@@ -223,11 +229,13 @@ void ObserveEffectViewSubmit(SafetyHookContext& ctx) noexcept {
         return;
     }
     const auto effectId = Read<std::uint32_t>(ctx.rsi + kEffectInstanceIdOffset);
-    const bool hudAligned = IsKatanaMoraleHudEffectId(effectId);
-    if (hudAligned) {
-        moraleHudEffectLastTickMs.store(GetTickCount64(), std::memory_order_release);
+    const auto nowMs = GetTickCount64();
+    if (IsKatanaMoraleHudEffectId(effectId)) {
+        moraleHudEffectLastTickMs.store(nowMs, std::memory_order_release);
+    } else {
+        edgeHudEffectLastTickMs.store(nowMs, std::memory_order_release);
     }
-    LogUniqueView1Effect(effectId, hudAligned);
+    LogUniqueView1Effect(effectId, true);
 }
 
 bool FirstReport(Stage stage) noexcept {
@@ -266,11 +274,13 @@ void BeginJob(SafetyHookContext& ctx) noexcept {
     if (selectedScene.load(std::memory_order_acquire) != ctx.rcx) {
         return;
     }
-    AcquireSRWLockShared(&handoff);
-    if (tracking && tracking->scene == job.scene && TrackingClock::now() - tracking->sampledAt <= kMaxTrackingAge) {
-        job.request = tracking;
+    if (!IsKatanaFlat2dPresentation()) {
+        AcquireSRWLockShared(&handoff);
+        if (tracking && tracking->scene == job.scene && TrackingClock::now() - tracking->sampledAt <= kMaxTrackingAge) {
+            job.request = tracking;
+        }
+        ReleaseSRWLockShared(&handoff);
     }
-    ReleaseSRWLockShared(&handoff);
     if (FirstReport(Stage::RightOwnerAttempt)) {
         char message[144]{};
         std::snprintf(message, sizeof(message), "Katana view job matched the selected battle scene (active package=%p).",
@@ -396,24 +406,34 @@ void PrepareEffectsCamera(SafetyHookContext& ctx) noexcept {
     const auto& frame = job.request->frame;
     if (slot == kKatanaEffectsLeftSlot) {
         const auto nowMs = GetTickCount64();
-        const auto lastMoraleMs = moraleHudEffectLastTickMs.load(std::memory_order_acquire);
-        if (IsKatanaMoraleHudEffectActive(nowMs, lastMoraleMs)) {
-            // Morale-change VFX (0x280/0x281) live on View 1 and belong on the
-            // bottom-right corner of the world-locked 4:3 curved HUD rather than
-            // head-locked in front of the player's eyes.
-            job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
-                camera, job.request->anchor, frame.views, kUnitsPerMeter);
-            if (job.effectsCameras && FirstReport(Stage::MoraleHudEffectAligned)) {
-                Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
+        const bool moraleActive = IsKatanaMoraleHudEffectActive(
+            nowMs, moraleHudEffectLastTickMs.load(std::memory_order_acquire));
+        const bool edgeActive = IsKatanaMoraleHudEffectActive(
+            nowMs, edgeHudEffectLastTickMs.load(std::memory_order_acquire));
+        const auto layout = SelectKatanaView1HudEffectsLayout(moraleActive, edgeActive);
+        // Route ALL View 1 (#322 OldEffect) screen-edge VFX (winter frost 0x1B77,
+        // dizzy/status borders, speed lines 0x2CC/0x2CD/0x2DB, foreground VFX
+        // 0x1F40/0x1F41, and morale 0x280/0x281) onto the world-locked 4:3 curved
+        // HUD instead of head-locked eye space.
+        job.effectsCameras = KatanaEyeCameras::BuildHudAligned(
+            camera, job.request->anchor, frame.views, kUnitsPerMeter, layout,
+            frame.symmetricProjection);
+        if (job.effectsCameras) {
+            if (moraleActive && !edgeActive) {
+                if (FirstReport(Stage::MoraleHudEffectAligned)) {
+                    Log("Katana aligned View 1 morale-change VFX (0x280/0x281) onto the world-locked 4:3 curved HUD.");
+                }
+            } else if (FirstReport(Stage::EdgeHudEffectAligned)) {
+                Log("Katana aligned View 1 screen-edge VFX onto the world-locked 4:3 curved HUD (centered).");
             }
         }
         if (!job.effectsCameras) {
-            // views[1]/views[7] is Katana's screen-space edge VFX camera (authored at
-            // fixed 56.1 deg 16:9 FOV so edge effects align to NDC [-1, +1]). Preserve its
-            // authored projection and apply only head-relative IPD displacement so
-            // screen-edge VFX stay on the VR perimeter instead of shrinking to center.
+            // Defensive fallback if anchor orientation is temporarily invalid.
             job.effectsCameras = KatanaEyeCameras::BuildPreservingProjection(
-                camera, frame.head, frame.views, kUnitsPerMeter);
+                camera, frame.head, frame.views, kUnitsPerMeter, frame.symmetricProjection);
+        }
+        if (job.effectsCameras) {
+            RecordBinocularCullViewProj(*job.effectsCameras, 1.65f);
         }
     }
     if (job.effectsCameras && job.effectsCameras->Write(slot == kKatanaEffectsLeftSlot ? 0 : 1, camera)) {
@@ -445,11 +465,36 @@ void SkipRightGlobalSceneUpdate(SafetyHookContext& ctx) noexcept {
 }
 
 void PrepareView(SafetyHookContext& ctx) noexcept {
-    if (!job.request || ctx.r14 != job.request->scene || ctx.rsi == 0 ||
+    if (!ready.load(std::memory_order_acquire) || !ctx.r14 || ctx.rsi == 0 ||
         Read<std::uintptr_t>(ctx.r14 + kActivePackage) != ctx.rsi) {
         return;
     }
     const auto slot = Read<std::uint32_t>(ctx.rbp - 0x80);
+    const bool stereoJob =
+        job.request && ctx.r14 == job.request->scene &&
+        (job.captureRequested || !IsKatanaFlat2dPresentation());
+    if (!stereoJob) {
+        // 2D flat-screen mode (Title, Briefing, Pause, Result, Camp/HomeCommand,
+        // Loading, Movie, stalled-stereo transitions): Katana builds mono 3D cameras
+        // with the portrait XR render extent (e.g. 3072x3264), which HdrOutput Mode=3
+        // then blits fullscreen onto the 16:9 desktop backbuffer. Normalize slot 0
+        // and slot 1 symmetric 3D cameras to 16:9 for exact 1:1 square proportions.
+        if (IsKatanaFlat2dPresentation() && (slot == 0 || slot == kKatanaEffectsLeftSlot)) {
+            const auto xr = GetKatanaXrRenderExtent();
+            if (xr.width != 0u && xr.height != 0u) {
+                const float xrAspect = static_cast<float>(xr.width) / static_cast<float>(xr.height);
+                constexpr float kFlat2dTargetAspect = 16.0f / 9.0f;
+                if (std::fabs(xrAspect - kFlat2dTargetAspect) > 0.02f) {
+                    auto* camera = reinterpret_cast<std::byte*>(ctx.rbp + 0xd0);
+                    if (NormalizeKatanaFlat2dAspect({camera, 0x162}, kFlat2dTargetAspect, xrAspect) &&
+                        FirstReport(Stage::Flat2dAspectNormalized)) {
+                        Log("Katana normalized 2D flat-screen 3D camera aspect from XR render target to 16:9.");
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (slot != 0 && (slot != kKatanaStereoRightSlot || !job.captureRequested)) {
         return;
     }
@@ -465,8 +510,23 @@ void PrepareView(SafetyHookContext& ctx) noexcept {
         job.package = ctx.rsi;
         std::memcpy(job.gameplayEyeAtUp.data(), camera + kCameraPayload, job.gameplayEyeAtUp.size());
         job.hasGameplayEyeAtUp = true;
+        std::array<std::byte, 64> headToWorld{};
+        if (DeriveKatanaHeadToWorld(std::span<const std::byte, 64>{camera + 0x80, 64},
+                                    job.request->anchor, job.request->frame.views,
+                                    kUnitsPerMeter, headToWorld)) {
+            float bx{}, by{}, bz{};
+            std::memcpy(&bx, headToWorld.data() + 0x20, sizeof(bx));
+            std::memcpy(&by, headToWorld.data() + 0x24, sizeof(by));
+            std::memcpy(&bz, headToWorld.data() + 0x28, sizeof(bz));
+            job.cyclopeanHeadForward = {-bx, -by, -bz};
+        } else {
+            job.cyclopeanHeadForward = {};
+        }
         job.cameras = KatanaEyeCameras::Build(storage, job.request->anchor, job.request->frame.views,
-                                              kUnitsPerMeter);
+                                              kUnitsPerMeter, job.request->frame.symmetricProjection);
+        if (job.cameras) {
+            RecordBinocularCullViewProj(*job.cameras, 1.60f);
+        }
     }
     if (slot == kKatanaStereoRightSlot && job.cameras && job.package == ctx.rsi && job.hasPrimaryCamera) {
         primaryCameraClone.owner = imageModule;
@@ -613,7 +673,8 @@ void WidenOcclUpdateAllCamera(SafetyHookContext& ctx) noexcept {
     // OcclUpdateAll (0x1EB8B80 -> 0x23FEF00) builds software occluder frustums
     // from slot 0's CameraFields ([rbp+0xE0], with reverse-Z flag at +0x148).
     // Feed a pulled-back binocular union camera (1.25x FOV padding) so software
-    // occlusion never clips walls/props during rapid head rotation.
+    // occlusion never clips walls/props visible on the right eye's outer edge
+    // or during rapid head rotation.
     thread_local alignas(16) std::array<std::byte, 0x160> binocularOcclCam{};
     std::memcpy(binocularOcclCam.data(), reinterpret_cast<const void*>(ctx.rdx), binocularOcclCam.size());
     if (job.cameras->BuildBinocularCullingCameraFields(
@@ -636,6 +697,10 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         const auto* view = reinterpret_cast<const std::byte*>(ctx.r8);
         if (job.effectsCameras->MatchesView(eye, {view, KatanaCameraBasis{}.size()})) {
             if (job.captureRequested) {
+                // Widen BOTH View 1 (slot 1 & slot 7) culling frustums (+0x3980) to
+                // a generous 1.60x binocular union so HUD-aligned morale VFX (0x280/0x281)
+                // and screen-edge VFX are never prematurely culled at either eye's nasal
+                // or outer asymmetric boundary.
                 const bool widened = job.effectsCameras->WriteBinocularCullingFrustum(
                     std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
                     true, true, 1.60f);
@@ -658,11 +723,18 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         Read<std::uint32_t>(ctx.r8 + kCameraShadowGroup) == job.shadowGroup &&
         Read<std::uint32_t>(ctx.r8 + kShadowmapType) == job.shadowmapType) {
         if (job.captureRequested) {
+            // Widen BOTH views[0]+0x3980 and views[6]+0x3980 to a pulled-back
+            // binocular union (1.20x) so neither hardcoded slot-0 cullers nor
+            // per-eye frustum cullers pop walls/models at the right eye's outer
+            // asymmetric edge or during rapid head turns; render matrices stay exact.
             const bool widened = job.cameras->WriteBinocularCullingFrustum(
                 std::span<std::byte, 0x80>{const_cast<std::byte*>(view) + kViewCullingFrustumOffset, 0x80},
                 true, true, 1.20f);
+            if (eye == 0) {
+                RecordKatanaAsymHookEvent(asym_probe::AsymHookId::BinocularCullFrustum, widened, !widened);
+            }
             if (widened && FirstReport(Stage::BinocularCullFrustumWidened)) {
-                Log("Katana widened stereo views[0/6]+0x3980 culling frustums to binocular union for VR coverage.");
+                Log("Katana widened stereo views[0/6]+0x3980 culling frustums to binocular union for asymmetric VR coverage.");
             }
         }
         if (eye == 1 && IsFullViewRect(job.views[0])) {
@@ -675,7 +747,8 @@ void VerifyConstructedView(SafetyHookContext& ctx) noexcept {
         StoreRenderedCameraHistory(slot, eye, view);
         if (job.hasGameplayEyeAtUp) {
             RecordPostBuildLightCamera(view, job.package, eye == 0, job.gameplayEyeAtUp,
-                                       std::span<const std::byte, 64>{view + 0x80, 64});
+                                       std::span<const std::byte, 64>{view + 0x80, 64},
+                                       job.cyclopeanHeadForward);
         }
         job.views[eye] = view;
     }

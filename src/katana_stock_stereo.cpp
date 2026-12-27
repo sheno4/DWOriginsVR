@@ -279,6 +279,7 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             pair->views[1] == View(package, kKatanaStereoRightSlot) &&
             IsFullView(pair->views[1]) && BeginKatanaEyeCapture(*pair)) {
             recording.pair = pair;
+            recording.probeRole = OnKatanaAsymmetricProbeEnterFrame(*recording.pair);
         }
         return;
     }
@@ -299,6 +300,10 @@ void EnterChild(SafetyHookContext& ctx) noexcept {
             recording.worldDepthStackIndex = -1;
             recording.worldDepthColorSurface = nullptr;
             recording.worldDepthSurface = nullptr;
+            recording.probeLastSurface = nullptr;
+            recording.probeNodeFileIdx = 0;
+            recording.probeNodeId = 0;
+            recording.probeNodeClass = 0;
             TryActivateRightSharedShadowWrapper(recording);
         }
     }
@@ -430,13 +435,14 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
     const auto shadowFxSites = GetKatanaStereoShadowFxSites();
     const auto exposureFxSites = GetKatanaStereoExposureFxSites();
     const auto waterFxSites = GetKatanaStereoWaterFxSites();
+    const auto asymmetricFxSites = GetKatanaStereoAsymmetricFxSites();
     const auto uiSites = GetKatanaStereoUiSites();
     const auto uiOverheadSites = GetKatanaStereoUiOverheadSites();
     const auto uiPacketSites = GetKatanaStereoUiPacketSites();
     const auto uiSslSites = GetKatanaStereoUiSslSites();
-    const std::array<std::span<const Site>, 11> siteGroups{
+    const std::array<std::span<const Site>, 12> siteGroups{
         std::span{kCoreSites}, passSites, skySites, shadowFxSites, exposureFxSites, waterFxSites,
-        uiSites, uiOverheadSites, uiPacketSites, uiSslSites, std::span{kSelectSites},
+        asymmetricFxSites, uiSites, uiOverheadSites, uiPacketSites, uiSslSites, std::span{kSelectSites},
     };
     auto* image = reinterpret_cast<std::byte*>(game);
     constexpr std::array<std::uint32_t, 2> authoredViews{0, kKatanaStereoRightSlot};
@@ -487,9 +493,9 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         packetTrackingActive.store(true, std::memory_order_release);
         auto hooks = std::make_unique<std::vector<SafetyHookMid>>();
         hooks->reserve(kCoreSites.size() + passSites.size() + skySites.size() + shadowFxSites.size() +
-                       exposureFxSites.size() + waterFxSites.size() + uiSites.size() +
-                       uiOverheadSites.size() + uiPacketSites.size() + uiSslSites.size() +
-                       kSelectSites.size() + kDlssSites.size());
+                       exposureFxSites.size() + waterFxSites.size() + asymmetricFxSites.size() +
+                       uiSites.size() + uiOverheadSites.size() + uiPacketSites.size() +
+                       uiSslSites.size() + kSelectSites.size() + kDlssSites.size());
         for (const auto group : siteGroups) {
             for (const auto& site : group) {
                 auto hook = safetyhook::create_mid(image + site.rva, site.callback);
@@ -518,6 +524,7 @@ bool InstallKatanaStockStereoGraph(HMODULE game) noexcept {
         if (!InstallKatanaStereoUiInlineHooks(game)) {
             Log("Katana did not install dual-background 2D HUD matting hook.");
         }
+        InstallKatanaAsymmetricProbe(game);
         hooks.release();
         ready.store(true, std::memory_order_release);
         return true;

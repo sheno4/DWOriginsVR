@@ -1,6 +1,7 @@
 #include "katana_eye_capture.hpp"
 
 #include "color_formats.hpp"
+#include "katana_asymmetric_probe.hpp"
 #include "katana_capture_pool.hpp"
 #include "katana_eye_output.hpp"
 #include "katana_present_source.hpp"
@@ -643,6 +644,7 @@ void FailKatanaHudCapture(const KatanaNativeViewPair& pair) noexcept {
 }
 
 void ConfirmKatanaEyeCapture(ID3D12CommandQueue* queue, ID3D12CommandList* list) noexcept {
+    ConfirmKatanaAsymmetricProbe(queue, list);
     auto* installed = captureState.load(std::memory_order_acquire);
     if (installed == nullptr || queue == nullptr || list == nullptr) {
         return;

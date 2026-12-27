@@ -14,7 +14,8 @@ namespace {
 bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
                         const XrView& eye, float unitsPerMeter,
                         const KatanaCameraBasis* sharedBasis,
-                        bool preserveAuthoredProjection) noexcept {
+                        bool preserveAuthoredProjection,
+                        bool symmetricProjection) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
         return false;
@@ -57,9 +58,10 @@ bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
         return false;
     }
     if (preserveAuthoredProjection) {
-        fields.projection._31 = 0.0f;
-        fields.projection._32 = 0.0f;
-    } else if (!SetProjection(fields, eye.fov)) {
+        if (!SetPreservedProjection(fields, eye.fov, symmetricProjection)) {
+            return false;
+        }
+    } else if (!SetProjection(fields, eye.fov, symmetricProjection)) {
         return false;
     }
 
@@ -99,13 +101,65 @@ bool ApplyKatanaEyeImpl(std::span<std::byte> camera, const XrPosef& anchor,
 
 bool ApplyKatanaEye(std::span<std::byte> camera, const XrPosef& anchor,
                     const XrView& eye, float unitsPerMeter,
-                    const KatanaCameraBasis* sharedBasis) noexcept {
-    return ApplyKatanaEyeImpl(camera, anchor, eye, unitsPerMeter, sharedBasis, false);
+                    const KatanaCameraBasis* sharedBasis,
+                    bool symmetricProjection) noexcept {
+    return ApplyKatanaEyeImpl(camera, anchor, eye, unitsPerMeter, sharedBasis, false, symmetricProjection);
 }
 
 bool IsKatanaGameplayDepthRange(float nearPlane, float farPlane) noexcept {
     return std::isfinite(nearPlane) && std::isfinite(farPlane) && nearPlane > 0.0f &&
            farPlane >= 1000.0f && farPlane > nearPlane;
+}
+
+bool NormalizeKatanaFlat2dAspect(std::span<std::byte> camera, float targetAspect,
+                                 float expectedSourceAspect) noexcept {
+    if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
+        !std::isfinite(targetAspect) || targetAspect < 0.5f || targetAspect > 4.0f ||
+        !std::isfinite(expectedSourceAspect) || expectedSourceAspect < 0.0f) {
+        return false;
+    }
+
+    auto* bytes = camera.data() + cameraFieldsOffset;
+    CameraFields fields{};
+    std::memcpy(&fields, bytes, sizeof(fields));
+    if (!IsUsableView(fields) || !IsReverseDepthPerspective(fields) ||
+        !(fields.nearPlane > 0.0f && fields.farPlane >= 500.0f && fields.farPlane > fields.nearPlane)) {
+        return false;
+    }
+    if (std::fabs(fields.projection._31) > 0.05f || std::fabs(fields.projection._32) > 0.05f) {
+        return false;
+    }
+
+    const float currentAspect = fields.projection._22 / fields.projection._11;
+    if (!std::isfinite(currentAspect) || currentAspect <= 0.1f || currentAspect > 10.0f) {
+        return false;
+    }
+    if (expectedSourceAspect > 0.0f && std::fabs(currentAspect - expectedSourceAspect) > 0.025f) {
+        return false;
+    }
+    if (std::fabs(currentAspect - targetAspect) <= 0.01f) {
+        return false;
+    }
+
+    fields.projection._11 = fields.projection._22 / targetAspect;
+    fields.aspect = targetAspect;
+    XMStoreFloat4x4(&fields.viewProjection,
+                    XMLoadFloat4x4(&fields.view) * XMLoadFloat4x4(&fields.projection));
+    if (!IsFinite(fields.projection) || !IsFinite(fields.viewProjection) ||
+        !std::isfinite(fields.aspect)) {
+        return false;
+    }
+
+    std::memcpy(bytes + offsetof(CameraFields, projection), &fields.projection,
+                sizeof(fields.projection) + sizeof(fields.viewProjection));
+    std::memcpy(bytes + offsetof(CameraFields, aspect), &fields.aspect, sizeof(fields.aspect));
+    // Clear view/proj dirty flags without wiping any intentional 2D cutscene roll at +0x150.
+    constexpr std::size_t kCameraDirtyFlagOffset = 0x160;
+    if (camera.size() >= kCameraDirtyFlagOffset + 2) {
+        camera[kCameraDirtyFlagOffset] = std::byte{0};
+        camera[kCameraDirtyFlagOffset + 1] = std::byte{0};
+    }
+    return true;
 }
 
 bool KatanaHeadTangents(const std::array<XrView, 2>& eyes, float fovPadding,
@@ -304,7 +358,8 @@ bool BuildZeroRollRayFrame(XMVECTOR unitRay, XMMATRIX& outFrame) noexcept {
 
 bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& leveledAnchorPose,
                                   const XrView& eye, const XrVector3f& headMidPosition,
-                                  float unitsPerMeter, const KatanaHudEffectsLayout& layout) noexcept {
+                                  float unitsPerMeter, const KatanaHudEffectsLayout& layout,
+                                  bool symmetricProjection) noexcept {
     if (camera.size() < cameraFieldsOffset + sizeof(CameraFields) ||
         !std::isfinite(unitsPerMeter) || unitsPerMeter <= 0.0f ||
         !std::isfinite(layout.distanceMeters) || layout.distanceMeters <= 0.1f ||
@@ -382,7 +437,7 @@ bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& le
 
     // Rigid zero-roll rotation mapping View 1's authored corner ray directly
     // onto this eye's ray to the 3D curved HUD point (refU, refV). Combined
-    // with the unscaled symmetric OpenXR projection, this yields exact HUD
+    // with the exact asymmetric OpenXR projection, this yields exact HUD
     // convergence in both eyes at every head yaw/pitch/roll with zero particle
     // stretching, zero angular swimming, and zero sensitivity to .g1e depth.
     XMMATRIX authFrame{};
@@ -392,7 +447,7 @@ bool ApplyKatanaHudAlignedEyeImpl(std::span<std::byte> camera, const XrPosef& le
     }
     const XMMATRIX alignRot = XMMatrixTranspose(authFrame) * hudFrame;
 
-    if (!SetProjection(fields, eye.fov)) {
+    if (!SetProjection(fields, eye.fov, symmetricProjection)) {
         return false;
     }
 
@@ -508,9 +563,11 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR hmdFwd = XMVectorScale(hmdFwdRaw, 1.0f / hmdDist);
 
-    // Follow horizontal HMD yaw only beyond a 15 deg deadzone, smoothly
-    // catching up by 45 deg so normal looking/nodding keeps CSM cascades 100%
-    // stationary while 90..180 deg roomscale turns retain full shadow coverage.
+    // Follow horizontal HMD yaw beyond a compact 5 deg deadzone via a gentle C1
+    // cubic Hermite ramp (5..25 deg, max slope 1.68x, max angular lag 7.1 deg)
+    // so micro head tremor keeps CSM cascades 100% stationary while keeping the
+    // shadow frustum cuboid tight enough to preserve flatscreen-grade shadow
+    // texel density and avoid SlopeScaledDepthBias silhouette erosion on soldiers.
     float appliedYaw = 0.0f;
     const float gpHx = XMVectorGetX(gpFwd);
     const float gpHz = XMVectorGetZ(gpFwd);
@@ -523,15 +580,17 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         const float crossH = gpHz * hmdHx - gpHx * hmdHz;
         const float deltaYaw = std::atan2(crossH, dotH);
         constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
-        constexpr float kYawDeadzoneRad = 15.0f * kDegToRad;
-        constexpr float kYawFullTrackRad = 30.0f * kDegToRad;
+        constexpr float kYawDeadzoneRad = 5.0f * kDegToRad;
+        constexpr float kYawFullTrackRad = 25.0f * kDegToRad;
+        constexpr float kYawSpanRad = kYawFullTrackRad - kYawDeadzoneRad;
         const float absYaw = std::fabs(deltaYaw);
         if (absYaw >= kYawFullTrackRad) {
             appliedYaw = deltaYaw;
         } else if (absYaw > kYawDeadzoneRad) {
-            const float t = (absYaw - kYawDeadzoneRad) / (kYawFullTrackRad - kYawDeadzoneRad);
-            const float smooth = t * t * (3.0f - 2.0f * t);
-            appliedYaw = deltaYaw * smooth;
+            const float t = (absYaw - kYawDeadzoneRad) / kYawSpanRad;
+            const float mag = t * t * ((3.0f * kYawFullTrackRad - kYawSpanRad) -
+                                       (2.0f * kYawFullTrackRad - kYawSpanRad) * t);
+            appliedYaw = (deltaYaw < 0.0f) ? -mag : mag;
         }
     }
 
@@ -556,20 +615,30 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
     }
     const XMVECTOR stabAt = XMVectorAdd(stabEye, XMVectorScale(stabFwd, gpDist));
 
-    // Normalize shadow frustum to a symmetric bounding lens covering the input
-    // projection's worst-case half-tangents (so symmetric and asymmetric VR
-    // projections yield identical shadow cascades and culling boxes).
+    // Normalize shadow frustum to a tight, strictly idempotent symmetric lens.
+    // Katana's Csm2a_1 (0x1f09fda) fits directional WorldShadow cascades around
+    // a non-tapered cuboid [-far*tanX, +far*tanX] x [-far*tanY, +far*tanY] x
+    // [-far, -near] (flatscreen uses tanX=0.736, tanY=0.414; only CharaShadow
+    // for the protagonist overrides this with a tight ~2m world AABB at
+    // 0x1f0a0ec). Multiplying VR eye tangents by 1.80x/1.45x blew the cuboid up
+    // to 17x-28x flatscreen area, stretching shadow texels 4x-5x and causing
+    // WorldShadowRenderer's SlopeScaledDepthBias to erode soldier shadows into
+    // razor-thin sticks. Bounding tanX to [1.35, 1.45] (covering full outer VR
+    // FOV + 7.1 deg max yaw lag) and capping tanY to 0.78 (76 deg full vertical
+    // box, nearly 2x flatscreen without wasting texels on empty sky/bedrock)
+    // cuts cuboid area 5x-8x while remaining bit-identical on repeated calls and
+    // across symmetric vs asymmetric projections.
     const float clipWScale = -fields.projection._34;
     const float maxTanX = (1.0f + std::fabs(fields.projection._31)) * clipWScale / fields.projection._11;
     const float maxTanY = (1.0f + std::fabs(fields.projection._32)) * clipWScale / fields.projection._22;
     if (!std::isfinite(maxTanX) || maxTanX <= 0.0f || !std::isfinite(maxTanY) || maxTanY <= 0.0f) {
         return false;
     }
-    constexpr float kShadowHorizPad = 1.65f;
-    constexpr float kShadowVertPad = 1.45f;
-    constexpr float kMaxShadowTan = 2.75f;
-    const float shadowTanX = std::fmin(maxTanX * kShadowHorizPad, kMaxShadowTan);
-    const float shadowTanY = std::fmin(maxTanY * kShadowVertPad, kMaxShadowTan);
+    constexpr float kMinShadowTanX = 1.35f;
+    constexpr float kMaxShadowTanX = 1.45f;
+    constexpr float kMaxShadowTanY = 0.78f;
+    const float shadowTanX = std::clamp(maxTanX, kMinShadowTanX, kMaxShadowTanX);
+    const float shadowTanY = std::fmin(maxTanY, kMaxShadowTanY);
 
     fields.projection._11 = clipWScale / shadowTanX;
     fields.projection._22 = clipWScale / shadowTanY;
@@ -613,6 +682,113 @@ bool StabilizeKatanaShadowCamera(std::span<std::byte> camera,
         camera[kCameraDirtyFlagOffset + 1] = flag;
     }
     return true;
+}
+
+bool BuildKatanaStabilizedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                            std::span<const float, 3> cyclopeanHeadForward,
+                                            bool fullLock,
+                                            std::span<std::byte, 64> outView,
+                                            std::span<std::byte, 64> outInvView,
+                                            std::span<std::byte, 48> outStabilizedEyeAtUp) noexcept {
+    XMFLOAT4 gpEye{};
+    XMFLOAT4 gpAt{};
+    XMFLOAT4 gpUp{};
+    std::memcpy(&gpEye, gameplayEyeAtUp.data(), sizeof(gpEye));
+    std::memcpy(&gpAt, gameplayEyeAtUp.data() + 16, sizeof(gpAt));
+    std::memcpy(&gpUp, gameplayEyeAtUp.data() + 32, sizeof(gpUp));
+    if (!IsFinite(gpEye) || !IsFinite(gpAt) || !IsFinite(gpUp)) {
+        return false;
+    }
+
+    const XMVECTOR gpEyeVec = XMVectorSet(gpEye.x, gpEye.y, gpEye.z, 1.0f);
+    const XMVECTOR gpAtVec = XMVectorSet(gpAt.x, gpAt.y, gpAt.z, 1.0f);
+    const XMVECTOR gpFwdRaw = XMVectorSubtract(gpAtVec, gpEyeVec);
+    const float gpDist = XMVectorGetX(XMVector3Length(gpFwdRaw));
+    if (!std::isfinite(gpDist) || gpDist <= 1.0e-3f) {
+        return false;
+    }
+    const XMVECTOR gpFwd = XMVectorScale(gpFwdRaw, 1.0f / gpDist);
+
+    const XMVECTOR gpUpRaw = XMVectorSet(gpUp.x, gpUp.y, gpUp.z, 0.0f);
+    const float gpUpLen = XMVectorGetX(XMVector3Length(gpUpRaw));
+    XMVECTOR gpUpVec = (std::isfinite(gpUpLen) && gpUpLen > 1.0e-3f)
+                           ? XMVectorScale(gpUpRaw, 1.0f / gpUpLen)
+                           : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+
+    XMVECTOR stabFwd = gpFwd;
+    XMVECTOR stabUp = gpUpVec;
+    if (!fullLock) {
+        // Upright cylindrical Plan-A billboarding (matching #328 overhead UI):
+        // strictly zero roll, strictly zero pitch (up = +Y, horizontal forward),
+        // and smooth 1:1 cyclopean horizontal yaw. This prevents both head-tilt
+        // spin / downward deck-clipping pitch and sudden deadzone yaw whips that
+        // sliced soft-particle fire-glow quads behind nearby geometry.
+        stabUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        float fwdX = 0.0f;
+        float fwdZ = -1.0f;
+        bool resolved = false;
+        if (std::isfinite(cyclopeanHeadForward[0]) && std::isfinite(cyclopeanHeadForward[2])) {
+            const float hmdHLen = std::hypot(cyclopeanHeadForward[0], cyclopeanHeadForward[2]);
+            if (std::isfinite(hmdHLen) && hmdHLen > 1.0e-3f) {
+                fwdX = cyclopeanHeadForward[0] / hmdHLen;
+                fwdZ = cyclopeanHeadForward[2] / hmdHLen;
+                resolved = true;
+            }
+        }
+        if (!resolved) {
+            const float gpHx = XMVectorGetX(gpFwd);
+            const float gpHz = XMVectorGetZ(gpFwd);
+            const float gpHLen = std::hypot(gpHx, gpHz);
+            if (std::isfinite(gpHLen) && gpHLen > 1.0e-3f) {
+                fwdX = gpHx / gpHLen;
+                fwdZ = gpHz / gpHLen;
+            }
+        }
+        stabFwd = XMVectorSet(fwdX, 0.0f, fwdZ, 0.0f);
+    } else if (std::fabs(XMVectorGetX(XMVector3Dot(stabFwd, stabUp))) > 0.999f) {
+        stabUp = std::fabs(XMVectorGetY(stabFwd)) < 0.99f
+                     ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                     : XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f);
+    }
+
+    const XMVECTOR stabAtVec = XMVectorAdd(gpEyeVec, XMVectorScale(stabFwd, gpDist));
+    const XMMATRIX fixedViewMat = XMMatrixLookAtRH(gpEyeVec, stabAtVec, stabUp);
+    XMFLOAT4X4 fixedView{};
+    XMStoreFloat4x4(&fixedView, fixedViewMat);
+    if (!IsRigid(fixedView, fixedViewMat)) {
+        return false;
+    }
+
+    const XMMATRIX fixedInvViewMat = InvertRigid(fixedViewMat);
+    XMFLOAT4X4 fixedInvView{};
+    XMStoreFloat4x4(&fixedInvView, fixedInvViewMat);
+    if (!IsRigid(fixedInvView, fixedInvViewMat)) {
+        return false;
+    }
+
+    XMFLOAT4 outEye = gpEye;
+    XMFLOAT4 outAt{};
+    XMFLOAT4 outUp{};
+    StoreXyz(outAt, stabAtVec);
+    outAt.w = gpAt.w;
+    StoreXyz(outUp, stabUp);
+    outUp.w = gpUp.w;
+
+    std::memcpy(outView.data(), &fixedView, sizeof(fixedView));
+    std::memcpy(outInvView.data(), &fixedInvView, sizeof(fixedInvView));
+    std::memcpy(outStabilizedEyeAtUp.data(), &outEye, sizeof(outEye));
+    std::memcpy(outStabilizedEyeAtUp.data() + 16, &outAt, sizeof(outAt));
+    std::memcpy(outStabilizedEyeAtUp.data() + 32, &outUp, sizeof(outUp));
+    return true;
+}
+
+bool BuildKatanaFixedBillboardViewPair(std::span<const std::byte, 48> gameplayEyeAtUp,
+                                       std::span<std::byte, 64> outView,
+                                       std::span<std::byte, 64> outInvView) noexcept {
+    constexpr std::array<float, 3> kUnusedHeadFwd{};
+    std::array<std::byte, 48> ignoredEyeAtUp{};
+    return BuildKatanaStabilizedBillboardViewPair(gameplayEyeAtUp, kUnusedHeadFwd, true,
+                                                  outView, outInvView, ignoredEyeAtUp);
 }
 
 bool DeriveKatanaAnchorView(std::span<const std::byte, 64> eyeViewBytes,
@@ -724,7 +900,8 @@ void KatanaCommittedCameraHistory::Reset() noexcept {
 std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byte> nativeCamera,
                                                       const XrPosef& anchor,
                                                       const std::array<XrView, 2>& eyes,
-                                                      float unitsPerMeter) noexcept {
+                                                      float unitsPerMeter,
+                                                      bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -732,7 +909,7 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byt
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, false)) {
+        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, false, symmetricProjection)) {
             return std::nullopt;
         }
     }
@@ -741,7 +918,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::Build(std::span<const std::byt
 
 std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
     std::span<const std::byte> nativeCamera, const XrPosef& anchor,
-    const std::array<XrView, 2>& eyes, float unitsPerMeter) noexcept {
+    const std::array<XrView, 2>& eyes, float unitsPerMeter,
+    bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -749,7 +927,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true)) {
+        if (!ApplyKatanaEyeImpl(out, anchor, eyes[eye], unitsPerMeter, nullptr, true,
+                                symmetricProjection)) {
             return std::nullopt;
         }
     }
@@ -759,7 +938,7 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildPreservingProjection(
 std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildHudAligned(
     std::span<const std::byte> nativeCamera, const XrPosef& anchor,
     const std::array<XrView, 2>& eyes, float unitsPerMeter,
-    const KatanaHudEffectsLayout& layout) noexcept {
+    const KatanaHudEffectsLayout& layout, bool symmetricProjection) noexcept {
     KatanaEyeCameras pair;
     if (nativeCamera.size() < pair.cameras_[0].size()) {
         return std::nullopt;
@@ -784,7 +963,8 @@ std::optional<KatanaEyeCameras> KatanaEyeCameras::BuildHudAligned(
     for (std::size_t eye = 0; eye < eyes.size(); ++eye) {
         auto& out = pair.cameras_[eye];
         std::memcpy(out.data(), nativeCamera.data(), out.size());
-        if (!ApplyKatanaHudAlignedEyeImpl(out, leveledAnchorPose, eyes[eye], headMid, unitsPerMeter, layout)) {
+        if (!ApplyKatanaHudAlignedEyeImpl(out, leveledAnchorPose, eyes[eye], headMid, unitsPerMeter, layout,
+                                         symmetricProjection)) {
             return std::nullopt;
         }
     }
@@ -987,6 +1167,54 @@ bool KatanaEyeCameras::BuildBinocularCullingCameraFields(std::span<std::byte, 0x
     return true;
 }
 
+bool KatanaEyeCameras::CopyEyeViewMatrix(std::size_t eye, std::span<std::byte, 64> outView) const noexcept {
+    if (eye >= cameras_.size()) {
+        return false;
+    }
+    constexpr std::size_t kViewOffset = cameraFieldsOffset + offsetof(CameraFields, view);
+    std::memcpy(outView.data(), cameras_[eye].data() + kViewOffset, outView.size());
+    return true;
+}
+
+bool KatanaEyeCameras::BuildBinocularCullingViewProj(std::span<std::byte, 64> outViewProj,
+                                                     float fovPadding) const noexcept {
+    return BuildKatanaBinocularUnionViewProj(cameras_[0], cameras_[1], outViewProj, fovPadding);
+}
+
+void KatanaBinocularCullVpCache::RecordPair(std::span<const std::byte, 64> leftView,
+                                            std::span<const std::byte, 64> rightView,
+                                            std::span<const std::byte, 64> unionViewProj) noexcept {
+    auto& slot = entries_[nextSlot_];
+    std::memcpy(slot.leftView.data(), leftView.data(), slot.leftView.size());
+    std::memcpy(slot.rightView.data(), rightView.data(), slot.rightView.size());
+    std::memcpy(slot.unionViewProj.data(), unionViewProj.data(), slot.unionViewProj.size());
+    slot.valid = true;
+    nextSlot_ = (nextSlot_ + 1u) % kCapacity;
+}
+
+bool KatanaBinocularCullVpCache::TryLookupUnionViewProj(
+    std::span<const std::byte, 64> eyeView,
+    std::array<std::byte, 64>& outUnionViewProj) const noexcept {
+    for (std::size_t step = 0; step < kCapacity; ++step) {
+        const std::size_t idx = (nextSlot_ + kCapacity - 1u - step) % kCapacity;
+        const auto& entry = entries_[idx];
+        if (!entry.valid) {
+            continue;
+        }
+        if (std::memcmp(entry.leftView.data(), eyeView.data(), eyeView.size()) == 0 ||
+            std::memcmp(entry.rightView.data(), eyeView.data(), eyeView.size()) == 0) {
+            outUnionViewProj = entry.unionViewProj;
+            return true;
+        }
+    }
+    return false;
+}
+
+void KatanaBinocularCullVpCache::Reset() noexcept {
+    entries_ = {};
+    nextSlot_ = 0u;
+}
+
 bool BuildKatanaBinocularUnionViewProj(std::span<const std::byte> leftCamera,
                                        std::span<const std::byte> rightCamera,
                                        std::span<std::byte, 64> outViewProj,
@@ -1030,10 +1258,10 @@ bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
     const std::array<float, 4> zMaxPlane = sub(c2, c3);
 
     std::array<std::array<float, 4>, 6> planes{{
-        negAdd(c3, c0),                        // 0: Left   (-(Col3 + Col0))
-        sub(c0, c3),                           // 1: Right  (Col0 - Col3)
-        negAdd(c3, c1),                        // 2: Bottom (-(Col3 + Col1))
-        sub(c1, c3),                           // 3: Top    (Col1 - Col3)
+        negAdd(c3, c0),                      // 0: Left   (-(Col3 + Col0))
+        sub(c0, c3),                         // 1: Right  (Col0 - Col3)
+        negAdd(c3, c1),                      // 2: Bottom (-(Col3 + Col1))
+        sub(c1, c3),                         // 3: Top    (Col1 - Col3)
         reverseDepth ? zMaxPlane : zMinPlane,  // 4: Near (reverse-Z: z <= w)
         reverseDepth ? zMinPlane : zMaxPlane,  // 5: Far  (reverse-Z: z >= 0)
     }};
@@ -1061,6 +1289,113 @@ bool WriteKatanaCullingFrustumFromViewProj(std::span<std::byte, 0x80> frustum,
     std::memcpy(frustum.data(), planes.data(), sizeof(planes));
     std::memcpy(frustum.data() + 0x60, signBytes.data(), signBytes.size());
     return true;
+}
+
+KatanaVolumetricFogTemporalDecision KatanaVolumetricFogTemporalController::Evaluate(
+    std::size_t eye,
+    std::uintptr_t volFogState,
+    std::uint64_t frameSerial,
+    std::span<const std::byte, 64> viewMatrix,
+    std::span<const std::byte, 16> eyePosition,
+    float nativeTemporalFactor) noexcept {
+    KatanaVolumetricFogTemporalDecision fresh{};
+    if (eye >= eyes_.size() || volFogState == 0u) {
+        return fresh;
+    }
+
+    XMFLOAT4X4 view{};
+    XMFLOAT4 pos{};
+    std::memcpy(&view, viewMatrix.data(), sizeof(view));
+    std::memcpy(&pos, eyePosition.data(), sizeof(pos));
+    if (!IsFinite(view) || !IsFinite(pos)) {
+        return fresh;
+    }
+
+    // Column 2 of row-vector right-handed View is the world-space camera back axis (-forward).
+    const float bx = view._13;
+    const float by = view._23;
+    const float bz = view._33;
+    const float bLen = std::sqrt(bx * bx + by * by + bz * bz);
+    if (!std::isfinite(bLen) || bLen <= 1.0e-4f) {
+        return fresh;
+    }
+    const std::array<float, 3> curBack{bx / bLen, by / bLen, bz / bLen};
+    const std::array<float, 3> curEye{pos.x, pos.y, pos.z};
+
+    const auto& other = eyes_[eye ^ 1u];
+    const bool sharedWithOtherEye =
+        other.valid && other.volFogState == volFogState &&
+        frameSerial != 0u && other.frameSerial == frameSerial;
+
+    auto& self = eyes_[eye];
+    const bool hasPrevious = self.valid && self.volFogState == volFogState;
+    const std::array<float, 3> prevBack = self.backDir;
+    const std::array<float, 3> prevEye = self.eyePos;
+
+    self.volFogState = volFogState;
+    self.frameSerial = frameSerial;
+    self.backDir = curBack;
+    self.eyePos = curEye;
+    self.valid = true;
+
+    if (sharedWithOtherEye) {
+        fresh.sharedStateFallback = true;
+        return fresh;
+    }
+
+    if (!std::isfinite(nativeTemporalFactor) || nativeTemporalFactor <= 0.0f) {
+        return KatanaVolumetricFogTemporalDecision{
+            std::isfinite(nativeTemporalFactor) ? nativeTemporalFactor : -1.0f,
+            true,
+            false};
+    }
+
+    if (!hasPrevious) {
+        return fresh;
+    }
+
+    const float dx = curEye[0] - prevEye[0];
+    const float dy = curEye[1] - prevEye[1];
+    const float dz = curEye[2] - prevEye[2];
+    const float moveDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    constexpr float kTeleportDistUnits = 450.0f;  // 4.5 m per frame -> camera cut/teleport
+    if (!std::isfinite(moveDist) || moveDist >= kTeleportDistUnits) {
+        return fresh;
+    }
+
+    const float dotBack = std::clamp(
+        curBack[0] * prevBack[0] + curBack[1] * prevBack[1] + curBack[2] * prevBack[2],
+        -1.0f, 1.0f);
+    constexpr float kRadToDeg = 180.0f / std::numbers::pi_v<float>;
+    const float angleDeg = std::acos(dotBack) * kRadToDeg;
+
+    // Preserve 100% of Katana's native 16-frame 4x4 temporal super-sampling for
+    // steady viewing and smooth/brisk HMD or stick rotation (<= 4.5 deg/frame,
+    // ~320-400 deg/s at 72-90 Hz — keeping >95% of the screen inside prevUV [0,1]
+    // so distant fire halos stay smooth while turning), taper over 4.5..9.5 deg/frame,
+    // and cleanly reset to -1.0f on rapid head whips (>= 9.5 deg/frame) so
+    // out-of-frustum clamp-to-edge sunbeams never smear.
+    constexpr float kFullTemporalMaxDeg = 4.5f;
+    constexpr float kZeroTemporalMinDeg = 9.5f;
+    constexpr float kMinTemporalForJitter = 0.35f;
+    if (angleDeg >= kZeroTemporalMinDeg) {
+        return fresh;
+    }
+    const float keep = (angleDeg <= kFullTemporalMaxDeg)
+                           ? 1.0f
+                           : (kZeroTemporalMinDeg - angleDeg) / (kZeroTemporalMinDeg - kFullTemporalMaxDeg);
+    const float effective = nativeTemporalFactor * keep;
+    if (effective <= 0.0f) {
+        return fresh;
+    }
+    return KatanaVolumetricFogTemporalDecision{
+        effective,
+        effective < kMinTemporalForJitter,
+        false};
+}
+
+void KatanaVolumetricFogTemporalController::Reset() noexcept {
+    eyes_ = {};
 }
 
 }  // namespace dwvr

@@ -475,6 +475,106 @@ bool ApplyKatanaAsymmetricFrustumLens(std::span<std::byte> targetProjection,
     return true;
 }
 
+bool ApplyKatanaAsymmetricFarNormalizedLens(std::span<std::byte> targetProjection,
+                                            std::span<const std::byte> sourceProjection) noexcept {
+    if (targetProjection.size() < sizeof(XMFLOAT4X4) || sourceProjection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 dst{};
+    XMFLOAT4X4 src{};
+    std::memcpy(&dst, targetProjection.data(), sizeof(dst));
+    std::memcpy(&src, sourceProjection.data(), sizeof(src));
+    if (!IsFinite(dst) || !IsFinite(src) || src._34 != -1.0f ||
+        src._11 <= 0.0f || src._22 <= 0.0f || (src._31 == 0.0f && src._32 == 0.0f)) {
+        return false;
+    }
+    const float invFar = -dst._34;
+    if (!std::isfinite(invFar) || invFar <= 0.0f || invFar > 1.0f) {
+        return false;
+    }
+    const float m11 = src._11 * invFar;
+    const float m22 = src._22 * invFar;
+    const float m31 = src._31 * invFar;
+    const float m32 = src._32 * invFar;
+    if (!std::isfinite(m11) || !std::isfinite(m22) || !std::isfinite(m31) || !std::isfinite(m32)) {
+        return false;
+    }
+    dst._11 = m11;
+    dst._22 = m22;
+    dst._31 = m31;
+    dst._32 = m32;
+    std::memcpy(targetProjection.data(), &dst, sizeof(dst));
+    return true;
+}
+
+bool ApplyKatanaAsymmetricInvViewShear(std::span<const float, 4> row0,
+                                       std::span<const float, 4> row1,
+                                       std::span<float, 4> row2,
+                                       std::span<const std::byte> sourceProjection) noexcept {
+    if (sourceProjection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, sourceProjection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (std::fabs(p._31) <= 1.0e-5f && std::fabs(p._32) <= 1.0e-5f)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (!std::isfinite(row0[i]) || !std::isfinite(row1[i]) || !std::isfinite(row2[i])) {
+            return false;
+        }
+    }
+    const float sx = -p._31 / p._11;
+    const float sy = -p._32 / p._22;
+    if (!std::isfinite(sx) || !std::isfinite(sy)) {
+        return false;
+    }
+    std::array<float, 4> sheared{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        sheared[i] = row2[i] + sx * row0[i] + sy * row1[i];
+        if (!std::isfinite(sheared[i])) {
+            return false;
+        }
+    }
+    sheared[3] = row2[3];
+    for (std::size_t i = 0; i < 4; ++i) {
+        row2[i] = sheared[i];
+    }
+    return true;
+}
+
+bool ApplyKatanaAsymmetricInvViewShearMatrix(std::span<std::byte> invViewMatrix,
+                                             std::span<const std::byte> sourceProjection) noexcept {
+    if (invViewMatrix.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    std::array<float, 16> m{};
+    std::memcpy(m.data(), invViewMatrix.data(), sizeof(m));
+    if (!ApplyKatanaAsymmetricInvViewShear(std::span<const float, 4>{m.data() + 0, 4},
+                                           std::span<const float, 4>{m.data() + 4, 4},
+                                           std::span<float, 4>{m.data() + 8, 4},
+                                           sourceProjection)) {
+        return false;
+    }
+    std::memcpy(invViewMatrix.data() + 8 * sizeof(float), m.data() + 8, 4 * sizeof(float));
+    return true;
+}
+
+bool ComputeKatanaAsymmetricSsaoRadiusScale(float rayX, float rayY, float rayZ,
+                                            float& outScale) noexcept {
+    if (!std::isfinite(rayX) || !std::isfinite(rayY) || !std::isfinite(rayZ) ||
+        rayX <= 1.0e-4f || rayY >= -1.0e-4f) {
+        return false;
+    }
+    const float symScale = -0.5f * rayX;
+    if (!std::isfinite(symScale) || std::fabs(rayZ - symScale) <= 1.0e-5f) {
+        return false;
+    }
+    outScale = symScale;
+    return true;
+}
+
 bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
                                    float& outTanX, float& outTanY) noexcept {
     if (projection.size() < sizeof(XMFLOAT4X4)) {
@@ -494,6 +594,174 @@ bool ComputeKatanaAsymmetricMaxTan(std::span<const std::byte> projection,
     outTanX = tx;
     outTanY = ty;
     return true;
+}
+
+bool ComputeKatanaAsymmetricWidenTanY(std::span<const std::byte> projection,
+                                      float aspect, float currentTanY,
+                                      float& outTanY) noexcept {
+    if (!std::isfinite(aspect) || aspect <= 1.0e-4f || !std::isfinite(currentTanY) || currentTanY <= 0.0f) {
+        return false;
+    }
+    float maxTanX = 0.0f;
+    float maxTanY = 0.0f;
+    if (!ComputeKatanaAsymmetricMaxTan(projection, maxTanX, maxTanY)) {
+        return false;
+    }
+    const float needed = std::fmax(maxTanY, maxTanX / aspect);
+    if (!std::isfinite(needed) || needed <= currentTanY + 1.0e-6f) {
+        return false;
+    }
+    outTanY = needed;
+    return true;
+}
+
+bool ComputeKatanaAsymmetricRadialBlurCenterNdc(std::span<const std::byte> projection,
+                                                float inNdcX, float inNdcY,
+                                                float& outNdcX, float& outNdcY) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(inNdcX) || !std::isfinite(inNdcY)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (std::fabs(p._31) <= 1.0e-5f && std::fabs(p._32) <= 1.0e-5f)) {
+        return false;
+    }
+    const float shiftedX = inNdcX - p._31;
+    const float shiftedY = inNdcY - p._32;
+    if (!std::isfinite(shiftedX) || !std::isfinite(shiftedY)) {
+        return false;
+    }
+    outNdcX = shiftedX;
+    outNdcY = shiftedY;
+    return true;
+}
+
+bool ShiftKatanaAsymmetricComposite2RadialBlurCenter(std::span<const std::byte> projection,
+                                                     float uScale, float vScale,
+                                                     float& inOutCenterX,
+                                                     float& inOutCenterY) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(uScale) || uScale <= 0.0f || uScale > 4.0f ||
+        !std::isfinite(vScale) || vScale <= 0.0f || vScale > 4.0f ||
+        !std::isfinite(inOutCenterX) || !std::isfinite(inOutCenterY)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        (std::fabs(p._31) <= 1.0e-5f && std::fabs(p._32) <= 1.0e-5f)) {
+        return false;
+    }
+    const float shiftedX = inOutCenterX - p._31 * uScale;
+    const float shiftedY = inOutCenterY + p._32 * vScale;
+    if (!std::isfinite(shiftedX) || !std::isfinite(shiftedY)) {
+        return false;
+    }
+    inOutCenterX = shiftedX;
+    inOutCenterY = shiftedY;
+    return true;
+}
+
+bool NeutralizeKatanaStereoLimbDarkenningWeight(std::span<const std::byte> projection,
+                                                float& inOutWeight) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) || !std::isfinite(inOutWeight) || inOutWeight <= 0.0f) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    inOutWeight = 0.0f;
+    return true;
+}
+
+bool ComputeKatanaStereoLensFlareAspect(std::span<const std::byte> projection,
+                                        float& outAspect) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    const float aspect = p._22 / p._11;
+    if (!std::isfinite(aspect) || aspect < 0.25f || aspect > 4.0f) {
+        return false;
+    }
+    outAspect = aspect;
+    return true;
+}
+
+bool NeutralizeKatanaStereoLensHalo(std::span<const std::byte> projection,
+                                    std::span<float, 4> inOutHaloInfo) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4)) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f) {
+        return false;
+    }
+    bool anyNonZero = false;
+    for (float v : inOutHaloInfo) {
+        if (!std::isfinite(v) || v != 0.0f) {
+            anyNonZero = true;
+            break;
+        }
+    }
+    if (!anyNonZero) {
+        return false;
+    }
+    for (float& v : inOutHaloInfo) {
+        v = 0.0f;
+    }
+    return true;
+}
+
+bool RemapKatanaAsymmetricComposite2VerticalLimbDarkenning(
+    std::span<const std::byte> projection,
+    float vOffset, float vScale,
+    float topWeight, float& inOutTopStart, float& inOutTopInvSpan,
+    float botWeight, float& inOutBotStart, float& inOutBotInvSpan) noexcept {
+    if (projection.size() < sizeof(XMFLOAT4X4) ||
+        !std::isfinite(vOffset) || !std::isfinite(vScale) || vScale <= 0.0f || vScale > 4.0f) {
+        return false;
+    }
+    XMFLOAT4X4 p{};
+    std::memcpy(&p, projection.data(), sizeof(p));
+    if (!IsFinite(p) || p._11 <= 0.0f || p._22 <= 0.0f || p._34 != -1.0f ||
+        std::fabs(p._32) <= 1.0e-5f) {
+        return false;
+    }
+    const float absP32 = std::fabs(p._32);
+    const float k = 1.0f + absP32;
+    const float negP32 = std::fmax(0.0f, -p._32);
+    bool applied = false;
+    if (std::isfinite(topWeight) && topWeight > 0.0f &&
+        std::isfinite(inOutTopStart) && std::isfinite(inOutTopInvSpan)) {
+        const float newStart = inOutTopStart * k - absP32 * (1.0f - vOffset) + vScale * negP32;
+        const float newInvSpan = inOutTopInvSpan / k;
+        if (std::isfinite(newStart) && std::isfinite(newInvSpan)) {
+            inOutTopStart = newStart;
+            inOutTopInvSpan = newInvSpan;
+            applied = true;
+        }
+    }
+    if (std::isfinite(botWeight) && botWeight > 0.0f &&
+        std::isfinite(inOutBotStart) && std::isfinite(inOutBotInvSpan)) {
+        const float newStart = inOutBotStart * k - absP32 * vOffset - vScale * negP32;
+        const float newInvSpan = inOutBotInvSpan / k;
+        if (std::isfinite(newStart) && std::isfinite(newInvSpan)) {
+            inOutBotStart = newStart;
+            inOutBotInvSpan = newInvSpan;
+            applied = true;
+        }
+    }
+    return applied;
 }
 
 bool MatchesKatanaProjectionIgnoringJitter(std::span<const std::byte> a,

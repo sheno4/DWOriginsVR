@@ -29,6 +29,18 @@ inline constexpr float kKatanaOverheadTanHalfY = 0.42f;
 inline constexpr float kKatanaOverheadCanvasAspect = 16.0f / 9.0f;
 inline constexpr float kOverheadFallbackDistanceMeters = 2.5f;
 
+// Plan-A upright overhead billboard tilt schedule:
+// - elevation <= 30 deg (battlefield units & vertical objective beacons):
+//   tilt == 0 deg -> strictly vertical up == (0, 1, 0), never leaning toward the viewer.
+// - elevation >= 45 deg (steep top-down World Map):
+//   fixed world-space tilt == 22 deg -> readable without HMD pitch/roll wobble.
+// - 30 deg < elevation < 45 deg: smooth C1 Hermite transition.
+inline constexpr float kKatanaOverheadTiltStartDeg = 30.0f;
+inline constexpr float kKatanaOverheadTiltFullDeg = 45.0f;
+inline constexpr float kKatanaOverheadMaxTiltDeg = 22.0f;
+
+float ComputeKatanaPlanAOverheadTiltRad(float elevationRad) noexcept;
+
 
 bool IsKatanaUiCanvas(std::span<const std::byte, 64> vpBytes) noexcept;
 

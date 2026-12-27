@@ -312,7 +312,11 @@ struct StereoDirectionalShadowSwap {
 // (+0x3C78 point list, +0x3C80 spot list, +0x3D50 shadow-caster linked list,
 // +0x3D58 special/volumetric linked list) to point to Left Eye's binocular-culled
 // lists while Right Eye executes its render graph, then restores Right's original
-// pointers on LeaveWrapper before any view destruction.
+// pointers on LeaveWrapper before any view destruction. Because Katana builds
+// these lists in pure world space (0x1EA3435 -> 0x1EFEE30/0x1EF9C70/0x1EFA680)
+// and indexes #28 LightPass shadow atlas slices sequentially by list order,
+// unifying Right Eye's light lists with Left Eye makes sharing #28 LightPass
+// local point/spot shadows bit-exact without light-index/shadow-slice mismatch.
 inline constexpr std::size_t kViewPointLightListOffset = 0x3c78;
 inline constexpr std::size_t kViewSpotLightListOffset = 0x3c80;
 inline constexpr std::size_t kViewShadowLightListOffset = 0x3d50;
@@ -365,5 +369,156 @@ struct StereoLocalLightListSwap {
         saved = {};
     }
 };
+
+// Fixed-capacity, allocation-free per-frame set of (skinBinding, simObject) pairs
+// used to deduplicate #013 SimulationMeshUpdate (0x1E96770 -> 0x25BDB90) across
+// eyes. Katana's #013 checks only that the mesh was skinned this frame (true for
+// both eyes) and unconditionally dispatches GPU cloth/hair simulation a second
+// time on Right Eye into the shared skinned vertex buffer. Keying on the pair
+// (rcx = per-instance skinned mesh binding, r13 = SimulationMesh object) ensures
+// distinct instances sharing a simulation template are never conflated, while
+// right-edge-only characters absent from Left Eye still simulate once normally.
+struct StereoSimMeshDedupSet {
+    static constexpr std::size_t kCapacity = 512;
+    static constexpr std::size_t kMask = kCapacity - 1;
+    static constexpr std::size_t kMaxProbes = 16;
+
+    struct Entry {
+        std::uintptr_t skinBinding{};
+        std::uintptr_t simObject{};
+    };
+
+    std::array<Entry, kCapacity> entries{};
+    std::size_t count{};
+
+    static std::size_t Hash(std::uintptr_t a, std::uintptr_t b) noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(a) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<std::uint64_t>(b) * 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebull;
+        h ^= h >> 31;
+        return static_cast<std::size_t>(h);
+    }
+
+    void Reset() noexcept {
+        entries = {};
+        count = 0;
+    }
+
+    bool Insert(std::uintptr_t skinBinding, std::uintptr_t simObject) noexcept {
+        if (skinBinding == 0u || simObject == 0u) {
+            return false;
+        }
+        const std::size_t base = Hash(skinBinding, simObject);
+        for (std::size_t step = 0; step < kMaxProbes; ++step) {
+            auto& slot = entries[(base + step) & kMask];
+            if (slot.skinBinding == 0u) {
+                slot = {skinBinding, simObject};
+                ++count;
+                return true;
+            }
+            if (slot.skinBinding == skinBinding && slot.simObject == simObject) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool Contains(std::uintptr_t skinBinding, std::uintptr_t simObject) const noexcept {
+        if (skinBinding == 0u || simObject == 0u || count == 0u) {
+            return false;
+        }
+        const std::size_t base = Hash(skinBinding, simObject);
+        for (std::size_t step = 0; step < kMaxProbes; ++step) {
+            const auto& slot = entries[(base + step) & kMask];
+            if (slot.skinBinding == 0u) {
+                return false;
+            }
+            if (slot.skinBinding == skinBinding && slot.simObject == simObject) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// Computes a deterministic content signature for Katana's #023 TerrainA update
+// chain ([View+0x3D28], node size 0xF0: up to 4 entries of 0x38 bytes, next
+// node pointer at +0xE0, entry count at +0xE8). Because 0x1CFC249 clones the
+// 0x78-byte rect array per slot (0x1E27CE0) while pointing both eyes to the same
+// 5 world-space terrain render targets (+0x00..+0x20), this signature hashes the
+// RT pointers, rect counts, and rect contents (not the cloned rect array pointer)
+// so Right Eye skips #023 A only when its draws are provably bit-identical.
+inline std::optional<std::uint64_t> ComputeTerrainAtlasSignature(const void* headNode) noexcept {
+    if (!headNode) {
+        return std::nullopt;
+    }
+    constexpr std::size_t kEntryStride = 0x38;
+    constexpr std::size_t kMaxEntriesPerNode = 4;
+    constexpr std::size_t kPrevNodeOffset = 0xe0;
+    constexpr std::size_t kEntryCountOffset = 0xe8;
+    constexpr std::size_t kEntryRtCount = 5;
+    constexpr std::size_t kEntryRectPtrOffset = 0x28;
+    constexpr std::size_t kEntryRectCountOffset = 0x30;
+    constexpr std::size_t kRectStride = 0x78;
+    constexpr std::size_t kMaxNodes = 16;
+    constexpr std::uint32_t kMaxRectsPerEntry = 64;
+
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&hash](std::uint64_t v) noexcept {
+        hash ^= v;
+        hash *= 0x100000001b3ull;
+    };
+
+    const auto* node = static_cast<const std::byte*>(headNode);
+    std::size_t visited = 0;
+    while (node != nullptr) {
+        if (++visited > kMaxNodes) {
+            return std::nullopt;
+        }
+        std::uint32_t entryCount{};
+        std::memcpy(&entryCount, node + kEntryCountOffset, sizeof(entryCount));
+        if (entryCount > kMaxEntriesPerNode) {
+            return std::nullopt;
+        }
+        mix(entryCount);
+        for (std::uint32_t i = 0; i < entryCount; ++i) {
+            const auto* entry = node + static_cast<std::size_t>(i) * kEntryStride;
+            for (std::size_t r = 0; r < kEntryRtCount; ++r) {
+                std::uintptr_t rt{};
+                std::memcpy(&rt, entry + r * sizeof(std::uintptr_t), sizeof(rt));
+                mix(static_cast<std::uint64_t>(rt));
+            }
+            const void* rectArray{};
+            std::uint32_t rectCount{};
+            std::memcpy(&rectArray, entry + kEntryRectPtrOffset, sizeof(rectArray));
+            std::memcpy(&rectCount, entry + kEntryRectCountOffset, sizeof(rectCount));
+            if (rectCount > kMaxRectsPerEntry || (rectCount > 0u && !rectArray)) {
+                return std::nullopt;
+            }
+            mix(rectCount);
+            const auto* rects = static_cast<const std::byte*>(rectArray);
+            for (std::uint32_t j = 0; j < rectCount; ++j) {
+                const auto* rect = rects + static_cast<std::size_t>(j) * kRectStride;
+                for (std::size_t s = 0; s < kEntryRtCount; ++s) {
+                    std::uintptr_t srcTex{};
+                    std::memcpy(&srcTex, rect + s * sizeof(std::uintptr_t), sizeof(srcTex));
+                    mix(static_cast<std::uint64_t>(srcTex));
+                }
+                std::array<std::uint32_t, 4> box{};
+                std::memcpy(box.data(), rect + 0x28, sizeof(box));
+                for (std::uint32_t coord : box) {
+                    mix(coord);
+                }
+            }
+        }
+        const void* prev{};
+        std::memcpy(&prev, node + kPrevNodeOffset, sizeof(prev));
+        node = static_cast<const std::byte*>(prev);
+    }
+    return hash;
+}
 
 }  // namespace dwvr
